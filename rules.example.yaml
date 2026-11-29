@@ -1,0 +1,72 @@
+# 使用前复制为自己的规则文件，替换演示标识，然后执行 fwd-cli apply -f <文件>。
+# 这是完整快照：省略既有客户、源或规则会将其停用；不要用局部文件更新。
+# 校验失败整批不生效。时间戳、水位线、会话状态及版本由系统维护，不能填写。
+customers:
+  - {customer_id: demo_alpha, customer_name: 演示甲, status: ENABLED}
+  - {customer_id: demo_beta, customer_name: 演示乙, status: ENABLED}
+
+# 以下均为逻辑标识或路径占位，不是可直接投产的地址。改为部署侧绑定的端点；
+# 小众 API 与浏览器各自需要协议工厂，浏览器和飞书会话需要独立受保护的登录目录。
+sources:
+  - source_id: demo_api
+    source_type: NICHE_WEB_API
+    target_endpoint: REPLACE_API_ENDPOINT
+    heartbeat_interval_sec: 30
+    active_window: "MON-FRI 08:00-23:00"
+    silent_alert_hours: 4
+  - source_id: demo_page
+    source_type: NICHE_WEB_BROWSER
+    target_endpoint: REPLACE_PAGE_ENDPOINT
+    auth_profile_path: REPLACE_PRIVATE_PAGE_PROFILE
+  - source_id: demo_chat
+    source_type: FEISHU_CHAT
+    target_endpoint: REPLACE_SOURCE_CHAT
+    auth_profile_path: REPLACE_PRIVATE_CHAT_PROFILE
+    own_account_ids: [demo_bot, demo_account]
+
+# 每个目标的 target_id 与 sender_account_id 对应部署绑定。不要填写 Webhook URL、
+# Cookie、Token、SMTP 密码或应用密钥；用部署模块和受保护环境变量/.env 注入。
+# 真人发送须在环境中提供跨重启不变的 FEISHU_RECEIPT_HMAC_KEY（至少 32 个 UTF-8 字节）。
+# 管理员告警使用独立凭据，不要将管理员通知通道配置成业务目标。
+rules:
+  - rule_id: demo_chat_research
+    customer_id: demo_alpha
+    source_id: demo_chat
+    # 白名单非空时仅放行其中身份；再按内容过滤。关键词为区分大小写的字面子串。
+    # 包含优先于排除；允许纯图时不要求纯图命中关键词。名单和词表均不得交叉冲突。
+    speaker_whitelist: [demo_analyst]
+    include_keywords: [BTC]
+    exclude_keywords: [广告]
+    allow_image: true
+    dispatch_mode: PARALLEL
+    targets:
+      - {target_id: demo_alpha_research, sender_type: FEISHU_APP_BOT, sender_account_id: demo_bot}
+  - rule_id: demo_chat_digest
+    customer_id: demo_beta
+    source_id: demo_chat
+    # 空白名单放行黑名单以外的身份；图文只保留正文，纯图不发送。
+    speaker_whitelist: []
+    speaker_blacklist: [demo_blocked]
+    allow_image: false
+    dispatch_mode: PARALLEL
+    targets:
+      - {target_id: demo_beta_digest, sender_type: FEISHU_WEBHOOK, sender_account_id: ""}
+  - rule_id: demo_api_fanout
+    customer_id: demo_alpha
+    source_id: demo_api
+    # 无发言人概念的网页不设发言人过滤。并行模式向独立文本目标分发。
+    dispatch_mode: PARALLEL
+    allow_image: false
+    targets:
+      - {target_id: demo_alpha_news, sender_type: FEISHU_WEBHOOK, sender_account_id: ""}
+      - {target_id: demo_alpha_brief, sender_type: FEISHU_WEBHOOK, sender_account_id: ""}
+  - rule_id: demo_page_serial
+    customer_id: demo_beta
+    source_id: demo_page
+    # 同一真人账号串行发送，两次投递间隔至少 1500 毫秒。
+    dispatch_mode: SERIAL_SAFE
+    serial_interval_ms: 1500
+    allow_image: true
+    targets:
+      - {target_id: demo_beta_room, sender_type: FEISHU_REAL_ACCOUNT, sender_account_id: demo_account}
+      - {target_id: demo_beta_private, sender_type: FEISHU_REAL_ACCOUNT, sender_account_id: demo_account}

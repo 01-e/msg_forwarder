@@ -1,0 +1,1085 @@
+"""Feishu chat capture. Site-specific evidence and durable recovery are injected."""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import hashlib
+import math
+import secrets
+import threading
+import time
+from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine
+from dataclasses import dataclass
+from functools import wraps
+from importlib import import_module
+from pathlib import Path
+from typing import TYPE_CHECKING, Literal, ParamSpec, Protocol, TypeVar
+from urllib.parse import urlsplit
+
+from fwd.domain.formatter import format_card, format_quote
+from fwd.domain.models import (
+    ImageAsset,
+    MessageType,
+    SessionStatus,
+    SourceChannel,
+    SourceType,
+)
+from fwd.ports.source_adapter import EditedMessage, IncomingMessage, SourceCallbacks
+
+if TYPE_CHECKING:
+    from playwright.async_api import BrowserContext, ElementHandle, Page, Playwright
+
+_psutil = import_module("psutil")
+_HOUR_MS = 3_600_000
+_profiles: set[Path] = set()
+_profile_lock = threading.Lock()
+_P = ParamSpec("_P")
+_T = TypeVar("_T")
+_Ready = asyncio.Future[str | asyncio.CancelledError | None]
+
+
+class SourceError(Exception):
+    """Public errors contain only fixed local reason codes."""
+
+
+class _Disconnected(Exception):
+    pass
+
+
+def _private_io(
+    fn: Callable[_P, Awaitable[_T]],
+) -> Callable[_P, Coroutine[object, object, _T]]:
+    """Keep driver exceptions (including their implicit context) inside the boundary."""
+
+    @wraps(fn)
+    async def safe(*args: _P.args, **kwargs: _P.kwargs) -> _T:
+        try:
+            return await fn(*args, **kwargs)
+        except Exception:
+            pass
+        raise _Disconnected("browser_io_failed")
+
+    return safe
+
+
+class _Private:
+    def __repr__(self) -> str:
+        return f"<{type(self).__name__}>"
+
+
+class _PrivatePort(Protocol):
+    def __repr__(self) -> str:
+        return f"<{type(self).__name__}>"
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class RootProcess(_Private):
+    pid: int
+    create_time: float
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class SessionChange(_Private):
+    source_id: str
+    to_status: SessionStatus
+    reason: str
+    occurred_at_ms: int
+    offline_since_ms: int | None
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class RecoveryState(_Private):
+    last_watermark_ms: int
+    offline_since_ms: int | None
+    skipped: tuple[tuple[int, int], ...] = ()
+
+
+class RecoveryHooks(_PrivatePort, Protocol):
+    """Per-source durable storage. Successful ingestion owns the watermark transaction."""
+
+    async def read(self, source_id: str) -> RecoveryState: ...
+    async def has_message(self, source_id: str, native_msg_id: str) -> bool: ...
+    async def checkpoint_ingested(self, source_id: str, native_msg_id: str) -> None:
+        """Advance only from the stored row. No-op for skipped or already checkpointed input."""
+        ...
+
+    async def session_changed(self, change: SessionChange) -> None: ...
+
+    async def backfill_skipped(
+        self, source_id: str, start_ms: int, end_ms: int
+    ) -> None:
+        """Atomically extend the exclusion and enqueue BACKFILL_SKIPPED once per outage."""
+        ...
+
+    async def parse_error(self, source_id: str, reason: str) -> None: ...
+
+
+@dataclass(frozen=True, slots=True, repr=False, kw_only=True)
+class DOMImage(_Private):
+    url: str
+    mode: Literal["http", "fetch", "screenshot", "browser"] = "http"
+    # Stable content/version identity if the site rotates the access URL.
+    asset_key: str = ""
+    # The site must bind a screenshot to the image occurrence, not a recycled row.
+    element: ElementHandle | None = None
+    captured: ImageAsset | None = None
+
+
+@dataclass(frozen=True, slots=True, repr=False, kw_only=True)
+class MessageSnapshot(_Private):
+    source_created_ms: int
+    native_msg_id: str
+    sender_id: str
+    sender_name: str
+    msg_type: MessageType | Literal["RICH", "QUOTE", "CARD", "FILE"]
+    raw_text: str = ""
+    images: tuple[DOMImage, ...] = ()
+    quoted_text: str | None = None
+    card_title: str | None = None
+    card_summary: str | None = None
+    card_link: str | None = None
+    # Opaque parser reference for a partially rendered row with no native ID yet.
+    reference: str = ""
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class Edit(_Private):
+    native_msg_id: str
+    updated_at_ms: int
+    reference: str = ""
+    snapshot: MessageSnapshot | None = None
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class Recall(_Private):
+    """The parser emits this only for a positively identified native tombstone."""
+
+    native_msg_id: str
+    updated_at_ms: int
+
+
+Event = MessageSnapshot | Edit | Recall
+PageHealth = Literal[
+    "ready", "container_missing", "qr_login", "expired", "disconnected"
+]
+
+
+class LiveObservation(_PrivatePort, Protocol):
+    async def poll(self) -> tuple[Event, ...]:
+        """Drain buffered events promptly. Remounts and recycled rows produce no events."""
+        ...
+
+    async def close(self) -> None: ...
+
+
+class FeishuPageProtocol(_PrivatePort, Protocol):
+    async def open_chat(self, page: Page, target_endpoint: str) -> None:
+        """Open the configured chat and verify its identity before returning."""
+        ...
+
+    async def probe(self, page: Page) -> PageHealth: ...
+
+    async def observe(self, page: Page) -> LiveObservation:
+        """Install a lossless observer and mark the initial visible baseline atomically.
+
+        Keep buffering during history reads and transient container replacements.
+        Report only certified new arrivals, edits and explicit recalls.
+        """
+        ...
+
+    def history(
+        self, page: Page, *, start_ms: int, end_ms: int
+    ) -> AsyncIterator[MessageSnapshot]: ...
+
+    async def read_snapshot(self, page: Page, reference: str) -> MessageSnapshot:
+        """Resolve an ID/opaque row reference to its complete current message."""
+        ...
+
+
+class BrowserSession(_PrivatePort, Protocol):
+    async def start(self) -> None: ...
+    async def root_process(self) -> RootProcess: ...
+    async def page(self) -> Page: ...
+    async def close(self) -> bool: ...
+
+
+class BrowserSessionFactory(_PrivatePort, Protocol):
+    def create(self, directory: Path) -> BrowserSession:
+        """Return an unstarted handle; start() owns all resource acquisition."""
+        ...
+
+
+class ContextMemoryProbe(_PrivatePort, Protocol):
+    async def rss(self, root: RootProcess) -> int: ...
+
+
+class BrowserMedia(_PrivatePort, Protocol):
+    async def fetch_http(
+        self,
+        url: str,
+        *,
+        referer: str | None = None,
+        cookie: str | None = None,
+        user_agent: str | None = None,
+    ) -> ImageAsset: ...
+
+    async def from_browser(
+        self,
+        *,
+        orig_url: str,
+        data: bytes | Callable[[], Awaitable[bytes]],
+    ) -> ImageAsset: ...
+
+
+def _find_root(directory: Path, tag: str) -> RootProcess | None:
+    matches = []
+    for proc in _psutil.Process().children(recursive=True):
+        try:
+            args = proc.cmdline()
+            if tag not in args or any(arg.startswith("--type=") for arg in args):
+                continue
+            if any(
+                Path(arg.removeprefix("--user-data-dir=")).resolve() == directory
+                for arg in args
+                if arg.startswith("--user-data-dir=")
+            ):
+                matches.append(RootProcess(proc.pid, proc.create_time()))
+        except _psutil.NoSuchProcess:
+            continue
+    if len(matches) > 1:
+        raise SourceError("ambiguous_browser_root")
+    return matches[0] if matches else None
+
+
+def _exited(root: RootProcess) -> bool:
+    try:
+        return bool(_psutil.Process(root.pid).create_time() != root.create_time)
+    except _psutil.NoSuchProcess:
+        return True
+
+
+class PsutilMemoryProbe(_Private):
+    @staticmethod
+    def _measure(root: RootProcess) -> int:
+        proc = _psutil.Process(root.pid)
+        if proc.create_time() != root.create_time:
+            raise SourceError("stale_browser_root")
+        sizes: dict[tuple[int, float], int] = {}
+        for child in (proc, *proc.children(recursive=True)):
+            identity = child.pid, child.create_time()
+            if identity not in sizes:
+                sizes[identity] = child.memory_info().rss
+                if not child.is_running():
+                    raise SourceError("unstable_browser_tree")
+        if not proc.is_running():
+            raise SourceError("stale_browser_root")
+        return sum(sizes.values())
+
+    @_private_io
+    async def rss(self, root: RootProcess) -> int:
+        return await asyncio.to_thread(self._measure, root)
+
+
+class PlaywrightSession(_Private):
+    def __init__(self, directory: Path) -> None:
+        self.directory = directory
+        self._tag = "--fwd-session=" + secrets.token_hex(16)
+        self._driver: Playwright | None = None
+        self._context: BrowserContext | None = None
+        self._driver_start: asyncio.Task[Playwright] | None = None
+        self._launch: asyncio.Task[BrowserContext] | None = None
+        self._root: RootProcess | None = None
+
+    @_private_io
+    async def start(self) -> None:
+        from playwright.async_api import async_playwright
+
+        self._driver_start = asyncio.create_task(async_playwright().start())
+        self._driver = await asyncio.shield(self._driver_start)
+        self._launch = asyncio.create_task(
+            self._driver.chromium.launch_persistent_context(
+                self.directory, headless=True, args=[self._tag]
+            )
+        )
+        self._context = await asyncio.shield(self._launch)
+        await self.root_process()
+
+    @_private_io
+    async def root_process(self) -> RootProcess:
+        if self._root is None:
+            self._root = await asyncio.to_thread(_find_root, self.directory, self._tag)
+        if self._root is None:
+            raise SourceError("browser_root_unavailable")
+        return self._root
+
+    @_private_io
+    async def page(self) -> Page:
+        assert self._context is not None
+        pages = self._context.pages
+        page = pages[0] if pages else await self._context.new_page()
+        return page
+
+    @_private_io
+    async def close(self) -> bool:
+        # A caller can cancel either handshake before start() receives its result.
+        no_root_before_shutdown = False
+        try:
+            if self._driver is None and self._driver_start is not None:
+                self._driver = await asyncio.shield(self._driver_start)
+            if self._launch is not None and self._context is None:
+                try:
+                    self._context = await asyncio.shield(self._launch)
+                except Exception:
+                    pass
+            if self._launch is not None and self._root is None:
+                self._root = await asyncio.to_thread(
+                    _find_root, self.directory, self._tag
+                )
+                no_root_before_shutdown = self._root is None
+        except Exception:
+            pass
+        finally:
+            try:
+                if self._context is not None:
+                    await self._context.close()
+            except Exception:
+                # A crashed context can already be closed. The root exit check
+                # below is decisive after we have stopped the owning driver.
+                pass
+            finally:
+                if self._driver is not None:
+                    await self._driver.stop()
+        if self._root is not None:
+            return await asyncio.to_thread(_exited, self._root)
+        return self._launch is None or (
+            self._context is None
+            and no_root_before_shutdown
+            and await asyncio.to_thread(_find_root, self.directory, self._tag) is None
+        )
+
+
+class PlaywrightSessionFactory(_Private):
+    def create(self, directory: Path) -> BrowserSession:
+        return PlaywrightSession(directory)
+
+
+def _origin(url: str) -> tuple[str, str, int]:
+    if not isinstance(url, str) or any(
+        c == "\\" or c.isspace() or not c.isprintable() for c in url
+    ):
+        raise SourceError("invalid_url")
+    try:
+        parts = urlsplit(url)
+        if (
+            parts.scheme in ("http", "https")
+            and parts.hostname
+            and parts.username is None
+        ):
+            port = parts.port
+            return (
+                parts.scheme,
+                parts.hostname,
+                port if port is not None else (443 if parts.scheme == "https" else 80),
+            )
+    except ValueError:
+        pass
+    raise SourceError("invalid_url")
+
+
+# Only the current document can supply credentials. Refuse redirects before
+# sending another request, and bound the body before serializing it across CDP.
+_FETCH = """async ({url, pageOrigin, credentials}) => {
+    if (location.origin !== pageOrigin) throw Error();
+    const response = await fetch(url, {credentials, redirect: "error",
+        referrerPolicy: credentials === "omit" ? "no-referrer" : "strict-origin-when-cross-origin"});
+    if (!response.ok || !response.body) throw Error();
+    const reader = response.body.getReader();
+    const chunks = [];
+    let size = 0;
+    try {
+        while (true) {
+            const {value, done} = await reader.read();
+            if (done) break;
+            size += value.length;
+            if (size > 32 * 1024 * 1024) throw Error();
+            for (let i = 0; i < value.length; i += 16384) {
+                chunks.push(String.fromCharCode(...value.subarray(i, i + 16384)));
+            }
+        }
+        return btoa(chunks.join(""));
+    } finally { await reader.cancel(); }
+}"""
+
+
+def _timestamp(value: object) -> bool:
+    return type(value) is int and value >= 0
+
+
+def _private_media_url(url: str) -> str:
+    # Task 18 hashes fragment-bearing locators for diagnostics and cached metadata.
+    # Fragments never enter the HTTP request target. Keep existing image fragments.
+    return url if urlsplit(url).fragment else url.rstrip("#") + "#fwd-private"
+
+
+async def _page_local_asset(
+    media: BrowserMedia, page: Page, image: DOMImage, expected: tuple[str, str, int]
+) -> ImageAsset:
+    @_private_io
+    async def acquire() -> bytes:
+        if _origin(page.url) != expected:
+            raise SourceError("untrusted_document")
+        if image.url.startswith("blob:"):
+            if _origin(image.url.removeprefix("blob:")) != expected:
+                raise SourceError("untrusted_blob")
+        elif not image.url.startswith("data:image/png;base64,"):
+            raise SourceError("invalid_browser_image")
+        parts = urlsplit(page.url)
+        result = await page.evaluate(
+            _FETCH,
+            {
+                "url": image.url,
+                "pageOrigin": f"{parts.scheme}://{parts.netloc}",
+                "credentials": "omit",
+            },
+        )
+        return base64.b64decode(result, validate=True)
+
+    return await media.from_browser(orig_url=_private_media_url(image.url), data=acquire)
+
+
+async def _finish(operation: Awaitable[_T]) -> _T:
+    task = asyncio.ensure_future(operation)
+    try:
+        return await asyncio.shield(task)
+    except asyncio.CancelledError:
+        await asyncio.gather(task, return_exceptions=True)
+        raise
+
+
+class _Fault(Exception):
+    """Fixed internal codes; never construct from an injected exception."""
+
+
+class _Parse(_Fault):
+    pass
+
+
+class FeishuWebSource(_Private):
+    def __init__(
+        self,
+        *,
+        parser: FeishuPageProtocol,
+        media: BrowserMedia,
+        recovery: RecoveryHooks,
+        sessions: BrowserSessionFactory | None = None,
+        memory: ContextMemoryProbe | None = None,
+        media_origins: tuple[str, ...] = (),
+        memory_limit_bytes: int = 800_000_000,
+        memory_check_s: float = 30.0,
+        poll_interval_s: float = 0.5,
+        timeout_s: float = 30.0,
+        clock_ms: Callable[[], int] = lambda: time.time_ns() // 1_000_000,
+        monotonic: Callable[[], float] = time.monotonic,
+        sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+    ) -> None:
+        if type(memory_limit_bytes) is not int or memory_limit_bytes <= 0:
+            raise ValueError("invalid_memory_limit")
+        for interval in (memory_check_s, poll_interval_s, timeout_s):
+            if (
+                type(interval) not in (int, float)
+                or interval <= 0
+                or not math.isfinite(interval)
+            ):
+                raise ValueError("invalid_interval")
+        self._origins = {_origin(url) for url in media_origins}
+        if any(origin[0] != "https" for origin in self._origins):
+            raise ValueError("invalid_media_origin")
+        self._parser, self._media, self._hooks = parser, media, recovery
+        self._factory = sessions if sessions is not None else PlaywrightSessionFactory()
+        self._memory = memory if memory is not None else PsutilMemoryProbe()
+        self._memory_limit = memory_limit_bytes
+        self._check, self._poll, self._timeout = (
+            memory_check_s,
+            poll_interval_s,
+            timeout_s,
+        )
+        self._clock, self._now, self._sleep = clock_ms, monotonic, sleep
+        self._lock = asyncio.Lock()
+        self._owner: asyncio.Task[None] | None = None
+        self._page: Page | None = None
+        self._offline: int | None = None
+        self._skipped: tuple[tuple[int, int], ...] = ()
+        self._last_window: tuple[int, int] | None = None
+        self._known: dict[str, int] = {}
+        self._pending: dict[str, list[Edit | Recall]] = {}
+        self._recalled: set[str] = set()
+        self._images: dict[str, tuple[tuple[bytes, ...], tuple[ImageAsset, ...]]] = {}
+        self._document_origin: tuple[str, str, int]
+        self._isolated = False
+
+    async def start(self, channel: SourceChannel, callbacks: SourceCallbacks) -> None:
+        if self._owner is not None and not self._owner.done():
+            raise SourceError("already_running")
+        if (
+            channel.source_type != SourceType.FEISHU_CHAT
+            or not channel.auth_profile_path.strip()
+            or not channel.target_endpoint.strip()
+            or type(channel.heartbeat_interval_sec) is not int
+            or channel.heartbeat_interval_sec <= 0
+        ):
+            raise SourceError("invalid_channel")
+        try:
+            directory = Path(channel.auth_profile_path).resolve()
+        except Exception:
+            directory = None
+        if directory is None:
+            raise SourceError("invalid_profile")
+        self._channel, self._callbacks = channel, callbacks
+        self._known.clear()
+        self._pending.clear()
+        self._recalled.clear()
+        self._images.clear()
+        self._last_window = None
+        ready: _Ready = asyncio.get_running_loop().create_future()
+        owner = asyncio.create_task(self._run(directory, ready))
+        self._owner = owner
+
+        def finished(_: asyncio.Task[None]) -> None:
+            if not ready.done():
+                ready.set_result("source_stopped")
+
+        owner.add_done_callback(finished)
+        try:
+            result = await asyncio.shield(ready)
+        except asyncio.CancelledError:
+            await self.stop()
+            raise
+        if isinstance(result, asyncio.CancelledError):
+            raise result
+        if result is not None:
+            raise SourceError(result)
+
+    async def stop(self) -> None:
+        task = self._owner
+        if task is not None:
+            if not task.done() and not task.cancelling():
+                task.cancel()
+            await _finish(asyncio.gather(task, return_exceptions=True))
+
+    async def _state(
+        self, status: SessionStatus, reason: str, at: int | None = None
+    ) -> None:
+        await _finish(
+            self._hooks.session_changed(
+                SessionChange(
+                    self._channel.source_id,
+                    status,
+                    reason,
+                    self._clock() if at is None else at,
+                    None if status == SessionStatus.ONLINE else self._offline,
+                )
+            )
+        )
+
+    async def _run(self, directory: Path, ready: _Ready) -> None:
+        with _profile_lock:
+            if directory in _profiles:
+                ready.set_result("profile_in_use")
+                return
+            _profiles.add(directory)
+        self._isolated = False
+        reason = "source_stopped"
+        try:
+            state = await self._hooks.read(self._channel.source_id)
+            self._offline = state.offline_since_ms
+            await self._listen(directory, ready)
+        except asyncio.CancelledError as exc:
+            if not ready.done():
+                ready.set_result(exc)
+            raise
+        except _Fault as fault:
+            reason = str(fault)
+        except Exception:
+            reason = "source_service_failed"
+        finally:
+            if not self._isolated:
+                with _profile_lock:
+                    _profiles.discard(directory)
+            if not ready.done():
+                ready.set_result(reason)
+
+    async def _listen(self, directory: Path, ready: _Ready) -> None:
+        retries = 0
+        while True:
+            self._online = False
+            self._gap_at: int | None = None
+            try:
+                await self._attempt(directory, ready)
+                reason = "memory_restart"
+            except _Fault as fault:
+                reason = str(fault)
+            except Exception:
+                reason = "session_interrupted"
+            if self._online:
+                retries = 0
+            if self._offline is None:
+                self._offline = (
+                    self._gap_at if self._gap_at is not None else self._clock()
+                )
+            if self._isolated or retries == 3:
+                code = "browser_exit_unconfirmed" if self._isolated else reason
+                await self._state(SessionStatus.OFFLINE_ALERTED, code)
+                raise _Fault(code)
+            if retries == 0:
+                await self._state(SessionStatus.RECONNECTING, reason)
+            if reason != "memory_restart":
+                retries += 1
+                await self._sleep(10.0)
+
+    async def _healthy(self, page: Page) -> None:
+        since = self._now()
+        first_ms = self._clock()
+        while True:
+            async with asyncio.timeout(self._timeout):
+                state = await self._parser.probe(page)
+            if state == "ready":
+                return
+            if state != "container_missing":
+                self._gap_at = first_ms
+                raise _Fault(
+                    "login_required"
+                    if state in ("qr_login", "expired")
+                    else "disconnected"
+                )
+            remaining = 60 - (self._now() - since)
+            if remaining <= 0:
+                self._gap_at = first_ms
+                raise _Fault("container_missing")
+            await self._sleep(min(remaining, self._poll))
+
+    async def _heartbeat(self, page: Page) -> None:
+        while True:
+            await self._sleep(self._channel.heartbeat_interval_sec)
+            await self._healthy(page)
+
+    async def _watch_memory(self, session: BrowserSession) -> None:
+        while True:
+            try:
+                async with asyncio.timeout(self._timeout):
+                    size = await self._memory.rss(await session.root_process())
+                if type(size) is int and size > self._memory_limit:
+                    return
+            except Exception:
+                pass  # An unverifiable process tree cannot authorize a restart.
+            await self._sleep(self._check)
+
+    async def _close(
+        self, session: BrowserSession, observer: LiveObservation | None
+    ) -> None:
+        async with self._lock:
+            self._page = None
+            try:
+                if observer is not None:
+                    async with asyncio.timeout(self._timeout):
+                        await observer.close()
+            except Exception:
+                pass  # Closing the context also disposes the observer.
+            finally:
+                self._isolated = True
+                try:
+                    async with asyncio.timeout(self._timeout):
+                        self._isolated = not await session.close()
+                except Exception:
+                    pass  # Keep ownership until exit is positively confirmed.
+
+    async def _attempt(self, directory: Path, ready: _Ready) -> None:
+        session = self._factory.create(directory)
+        observer = None
+        watches: list[asyncio.Task[None]] = []
+        try:
+            async with asyncio.timeout(self._timeout):
+                await session.start()
+                page = await session.page()
+                await self._parser.open_chat(page, self._channel.target_endpoint)
+            await self._healthy(page)
+            async with self._lock:
+                async with asyncio.timeout(self._timeout):
+                    observer = await self._parser.observe(page)
+                self._document_origin = _origin(page.url)
+                self._page = page
+                watches = [
+                    asyncio.create_task(self._heartbeat(page)),
+                    asyncio.create_task(self._watch_memory(session)),
+                ]
+                recovered = self._clock()
+                state = await self._hooks.read(self._channel.source_id)
+                self._skipped = state.skipped
+                if state.offline_since_ms is not None:
+                    self._offline = state.offline_since_ms
+                if self._offline is not None:
+                    await self._recover(
+                        page, state.last_watermark_ms, recovered, self._offline
+                    )
+                await asyncio.sleep(0)
+                for watch in watches:
+                    if watch.done():
+                        watch.result()
+                if watches[1].done():
+                    return
+                await self._state(SessionStatus.ONLINE, "live_ready", recovered)
+                self._offline = None
+                self._online = True
+                if not ready.done():
+                    ready.set_result(None)
+            await self._stream(page, observer, watches)
+        finally:
+            if self._gap_at is None:
+                self._gap_at = self._clock()
+            self._page = None
+            for watch in watches:
+                watch.cancel()
+            try:
+                await asyncio.gather(*watches, return_exceptions=True)
+            finally:
+                await _finish(self._close(session, observer))
+
+    async def _stream(
+        self, page: Page, observer: LiveObservation, watches: list[asyncio.Task[None]]
+    ) -> None:
+        while not any(watch.done() for watch in watches):
+            async with self._lock:
+                async with asyncio.timeout(self._timeout):
+                    events = await observer.poll()
+                for event in events:
+                    await self._handoff(page, event)
+            if events:
+                await asyncio.sleep(0)
+            else:
+                delay = asyncio.ensure_future(self._sleep(self._poll))
+                try:
+                    await asyncio.wait(
+                        [delay, *watches], return_when=asyncio.FIRST_COMPLETED
+                    )
+                    if delay.done():
+                        delay.result()
+                finally:
+                    delay.cancel()
+                    await asyncio.gather(delay, return_exceptions=True)
+        for watch in watches:
+            if watch.done():
+                watch.result()
+
+    async def backfill(self, *, last_watermark_ms: int, recovered_at_ms: int) -> None:
+        if not _timestamp(last_watermark_ms) or not _timestamp(recovered_at_ms):
+            raise SourceError("invalid_recovery_window")
+        reason = "backfill_failed"
+        try:
+            async with self._lock:
+                if self._page is None or not self._online:
+                    raise _Fault("source_not_ready")
+                if self._last_window == (last_watermark_ms, recovered_at_ms):
+                    return
+                state = await self._hooks.read(self._channel.source_id)
+                self._skipped = state.skipped
+                await self._recover(
+                    self._page,
+                    last_watermark_ms,
+                    recovered_at_ms,
+                    state.offline_since_ms,
+                )
+                return
+        except _Fault as fault:
+            reason = str(fault)
+        except Exception:
+            pass
+        raise SourceError(reason)
+
+    async def _recover(
+        self, page: Page, watermark: int, recovered: int, since: int | None
+    ) -> None:
+        if since is not None and recovered < since:
+            raise _Fault("invalid_recovery_window")
+        if since is not None and recovered - since > _HOUR_MS:
+            await _finish(
+                self._hooks.backfill_skipped(self._channel.source_id, since, recovered)
+            )
+            self._skipped = (*self._skipped, (since, recovered))
+        else:
+            start = watermark or since
+            if start is not None:
+                if start > recovered:
+                    raise _Fault("invalid_recovery_window")
+                history = self._parser.history(page, start_ms=start, end_ms=recovered)
+                async with asyncio.timeout(self._timeout):
+                    rows = [
+                        row
+                        async for row in history
+                        if start <= row.source_created_ms <= recovered
+                    ]
+                for row in sorted(rows, key=lambda item: item.source_created_ms):
+                    await self._handoff(page, row)
+        self._last_window = (watermark, recovered)
+
+    async def _handoff(self, page: Page, event: Event) -> None:
+        if asyncio.current_task() is not self._owner:
+            # Explicit callers own retries. The public boundary sanitizes their error.
+            await self._event(page, event)
+            return
+        while True:
+            try:
+                await self._event(page, event)
+                return
+            except Exception:
+                # Keep the drained event, its order, and the original recovery instant.
+                # A transient local transaction failure is not a new browser outage.
+                await self._sleep(self._poll)
+
+    async def _event(self, page: Page, event: Event) -> None:
+        try:
+            if isinstance(event, MessageSnapshot):
+                await self._new(page, event)
+            elif isinstance(event, (Edit, Recall)):
+                mid = event.native_msg_id
+                if not mid.strip() and isinstance(event, Edit) and event.reference:
+                    resolved = await self._snapshot(page, event.reference, "")
+                    mid = resolved.native_msg_id
+                    event = Edit(mid, event.updated_at_ms)
+                if not mid.strip() or not _timestamp(event.updated_at_ms):
+                    raise _Parse("invalid_change")
+                if mid in self._recalled:
+                    return
+                if mid in self._known or await self._hooks.has_message(
+                    self._channel.source_id, mid
+                ):
+                    await self._mutation(page, event)
+                else:
+                    # A live change may arrive before the add in another queued batch.
+                    self._pending.setdefault(mid, []).append(event)
+            else:
+                raise _Parse("invalid_event")
+        except _Parse as fault:
+            await _finish(self._hooks.parse_error(self._channel.source_id, str(fault)))
+
+    async def _snapshot(
+        self, page: Page, ref: str, expected_id: str
+    ) -> MessageSnapshot:
+        if not ref.strip():
+            raise _Parse("missing_message_reference")
+        try:
+            async with asyncio.timeout(self._timeout):
+                row = await self._parser.read_snapshot(page, ref)
+        except Exception:
+            row = None
+        if row is None or (expected_id and row.native_msg_id != expected_id):
+            raise _Parse("snapshot_unavailable")
+        return row
+
+    @staticmethod
+    def _identity(row: MessageSnapshot) -> bool:
+        return all(
+            isinstance(v, str) and v.strip()
+            for v in (row.native_msg_id, row.sender_id, row.sender_name)
+        )
+
+    async def _new(self, page: Page, row: MessageSnapshot) -> None:
+        if not _timestamp(row.source_created_ms):
+            raise _Parse("invalid_message_time")
+        if any(lo <= row.source_created_ms <= hi for lo, hi in self._skipped):
+            self._pending.pop(row.native_msg_id, None)
+            return
+        if not self._identity(row):
+            original_time = row.source_created_ms
+            row = await self._snapshot(
+                page, row.native_msg_id or row.reference, row.native_msg_id
+            )
+            if not self._identity(row):
+                raise _Parse("missing_message_identity")
+            if (
+                not _timestamp(row.source_created_ms)
+                or row.source_created_ms != original_time
+            ):
+                raise _Parse("invalid_message_time")
+        mid = row.native_msg_id
+        source = self._channel.source_id
+        if mid not in self._known and not await self._hooks.has_message(source, mid):
+            msg = IncomingMessage(
+                source_id=source,
+                native_msg_id=mid,
+                msg_uid=f"{source}:{mid}",
+                source_created_ms=row.source_created_ms,
+                msg_type=self._kind(row),
+                sender_id=row.sender_id,
+                sender_name=row.sender_name,
+                raw_text=row.raw_text,
+                image_assets=await self._assets(page, row),
+                quoted_text=row.quoted_text,
+                card_title=row.card_title,
+                card_summary=row.card_summary,
+                card_link=row.card_link,
+            )
+            await _finish(self._callbacks.on_message(msg))
+        if mid not in self._known:
+            await _finish(self._hooks.checkpoint_ingested(source, mid))
+            self._known[mid] = -1
+        changes = self._pending.get(mid, [])
+        while changes:
+            await self._event(page, changes[0])
+            changes.pop(0)
+        self._pending.pop(mid, None)
+
+    @staticmethod
+    def _kind(row: MessageSnapshot) -> MessageType | Literal["QUOTE", "CARD", "FILE"]:
+        if row.msg_type == "RICH":
+            if row.images:
+                return MessageType.MIXED if row.raw_text else MessageType.IMAGE
+            return MessageType.TEXT
+        if isinstance(row.msg_type, MessageType) or row.msg_type in (
+            "QUOTE",
+            "CARD",
+            "FILE",
+        ):
+            return row.msg_type
+        raise _Parse("invalid_message_kind")
+
+    async def _mutation(self, page: Page, change: Edit | Recall) -> None:
+        mid, at = change.native_msg_id, change.updated_at_ms
+        if mid in self._recalled:
+            return
+        source = self._channel.source_id
+        if isinstance(change, Recall):
+            await _finish(
+                self._callbacks.on_recall(
+                    source_id=source,
+                    native_msg_id=mid,
+                    updated_at_ms=at,
+                )
+            )
+            self._recalled.add(mid)
+            self._images.pop(mid, None)
+            return
+        if at <= self._known.get(mid, -1):
+            return
+        row = change.snapshot or await self._snapshot(page, change.reference or mid, mid)
+        if row.native_msg_id != mid or not self._identity(row):
+            raise _Parse("missing_message_identity")
+        kind = self._kind(row)
+        text = row.raw_text
+        if kind == "CARD":
+            formatted = format_card(row.card_title, row.card_summary, row.card_link)
+            if formatted is None:
+                raise _Parse("empty_edited_card")
+            kind, text = MessageType.CARD_DOWNGRADED, formatted
+        elif kind == "QUOTE":
+            kind, text = (
+                MessageType.QUOTE_DOWNGRADED,
+                format_quote(row.quoted_text, text),
+            )
+        elif kind == "FILE":
+            raise _Parse("unsupported_file_edit")
+        edit = EditedMessage(
+            source_id=source,
+            native_msg_id=mid,
+            updated_at_ms=at,
+            msg_type=kind,
+            sender_id=row.sender_id,
+            sender_name=row.sender_name,
+            raw_text=text,
+            image_assets=await self._assets(page, row),
+        )
+        await _finish(self._callbacks.on_edit(edit))
+        self._known[mid] = at
+
+    async def _assets(self, page: Page, row: MessageSnapshot) -> tuple[ImageAsset, ...]:
+        if row.msg_type in ("FILE", "QUOTE", "CARD") or not row.images:
+            self._images.pop(row.native_msg_id, None)
+            return ()
+        # Cache verified locators, never live element handles or credential-bearing URLs.
+        # A screenshot with no stable identity must be captured again on the next edit.
+        keys = tuple(
+            hashlib.sha256(
+                (image.asset_key or image.url).encode("utf-8", "surrogatepass")
+            ).digest()
+            for image in row.images
+            if image.asset_key or image.mode != "screenshot"
+        )
+        cached = self._images.get(row.native_msg_id)
+        if cached is not None and len(keys) == len(row.images) and keys == cached[0]:
+            return cached[1]
+        assets = []
+        for image in row.images:
+            try:
+                asset = await self._asset(page, image)
+            except Exception:
+                digest = hashlib.sha256(
+                    image.url.encode("utf-8", "surrogatepass")
+                ).hexdigest()
+                asset = ImageAsset(
+                    orig_url="opaque:sha256:" + digest, local_path="", status="failed"
+                )
+            assets.append(asset)
+        result = tuple(assets)
+        if len(keys) == len(row.images):
+            self._images[row.native_msg_id] = (keys, result)
+        else:
+            self._images.pop(row.native_msg_id, None)
+        return result
+
+    async def _asset(self, page: Page, image: DOMImage) -> ImageAsset:
+        endpoint = self._document_origin
+        if _origin(page.url) != endpoint:
+            raise SourceError("untrusted_document")
+        if image.mode == "browser":
+            if image.captured is not None:
+                return image.captured
+            return await _page_local_asset(self._media, page, image, endpoint)
+        if image.mode == "http":
+            target = _origin(image.url)
+            if target != endpoint and target not in self._origins:
+                raise SourceError("untrusted_image")
+            cookie = referer = ua = None
+            if endpoint[0] == target[0] == "https":
+                cookies = await page.context.cookies([image.url])
+                cookie = "; ".join(f"{c['name']}={c['value']}" for c in cookies) or None
+                parts = urlsplit(page.url)
+                referer = (
+                    parts._replace(query="", fragment="").geturl()
+                    if target == endpoint
+                    else (f"{parts.scheme}://{parts.netloc}/")
+                )
+                ua = await page.evaluate("() => navigator.userAgent")
+            return await self._media.fetch_http(
+                _private_media_url(image.url),
+                cookie=cookie,
+                referer=referer,
+                user_agent=ua,
+            )
+
+        @_private_io
+        async def acquire() -> bytes:
+            if _origin(page.url) != endpoint:
+                raise SourceError("untrusted_document")
+            if image.mode == "screenshot" and image.element is not None:
+                return await image.element.screenshot(type="png")
+            if image.mode != "fetch":
+                raise SourceError("invalid_image_mode")
+            target = _origin(image.url.removeprefix("blob:"))
+            if image.url.startswith("blob:") and target != endpoint:
+                raise SourceError("untrusted_blob")
+            trusted = endpoint[0] == target[0] == "https" and (
+                target == endpoint or target in self._origins
+            )
+            page_origin = urlsplit(page.url)
+            data = await page.evaluate(
+                _FETCH,
+                {
+                    "url": image.url,
+                    "pageOrigin": f"{page_origin.scheme}://{page_origin.netloc}",
+                    "credentials": "include" if trusted else "omit",
+                },
+            )
+            return base64.b64decode(data, validate=True)
+
+        return await self._media.from_browser(
+            orig_url=_private_media_url(image.url), data=acquire
+        )

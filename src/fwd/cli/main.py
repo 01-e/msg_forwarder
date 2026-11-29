@@ -1,0 +1,1329 @@
+"""Composition root and local operations for a single forwarder database."""
+
+import asyncio
+import hashlib
+import json
+import logging
+import os
+import re
+import signal
+import time
+from collections.abc import (
+    AsyncGenerator,
+    AsyncIterator,
+    Callable,
+    Coroutine,
+    Mapping,
+    Sequence,
+)
+from contextlib import (
+    AbstractAsyncContextManager,
+    AsyncExitStack,
+    aclosing,
+    asynccontextmanager,
+)
+from dataclasses import dataclass, field, replace
+from importlib import import_module
+from pathlib import Path
+from types import FrameType
+from typing import Annotated, Any, Literal, TextIO, TypeVar, cast
+from urllib.parse import unquote_plus
+
+import httpx
+import structlog
+import typer
+from pydantic_settings import BaseSettings, DotEnvSettingsSource
+from structlog.stdlib import ProcessorFormatter
+from structlog.typing import EventDict, Processor
+
+from fwd.adapters.alerts.admin_feishu import AdminFeishuAlertAdapter
+from fwd.adapters.alerts.admin_smtp import AdminSmtpAlertAdapter, AdminSmtpConfig
+from fwd.adapters.db.connection import open_database
+from fwd.adapters.db.sqlite_repos import SQLiteMaintenanceStore, SQLiteRepositoryStore
+from fwd.adapters.feishu_dom import feishu_origin, messenger_url, native_id
+from fwd.adapters.maintenance_io import LocalMaintenanceIO
+from fwd.adapters.media.media_manager import MediaManager
+from fwd.adapters.senders.feishu_app_bot import (
+    AppBotDestination,
+    AppCredentials,
+    FeishuAppBotSender,
+)
+from fwd.adapters.senders.feishu_real_acct import (
+    AccountProfile,
+    ConversationTarget,
+    FeishuRealAccountSender,
+    FeishuWebUI,
+)
+from fwd.adapters.senders.feishu_real_ui import PlaywrightFeishuWebUI
+from fwd.adapters.senders.feishu_webhook import FeishuWebhookSender, WebhookEndpoint
+from fwd.adapters.sources.feishu_web_protocol import PlaywrightFeishuPageProtocol
+from fwd.adapters.sources.feishu_web_source import (
+    FeishuPageProtocol,
+    FeishuWebSource,
+    RecoveryState,
+    SessionChange,
+)
+from fwd.adapters.sources.niche_web_api import (
+    CredentialProvider,
+    NicheWebApiSource,
+    SiteProtocol,
+)
+from fwd.adapters.sources.niche_web_api import SessionChange as ApiChange
+from fwd.adapters.sources.niche_web_browser import NicheWebBrowserSource, SiteDOM
+from fwd.adapters.sources.niche_web_browser import SessionChange as BrowserChange
+from fwd.application.alert_service import AlertCategory, AlertEvent, AlertService
+from fwd.application.config_service import ConfigError, ConfigService, ConfigSnapshot
+from fwd.application.dispatcher import Dispatcher
+from fwd.application.ingestion_service import IngestionService, route_identity
+from fwd.application.maintenance_service import MaintenanceService
+from fwd.application.mutation_service import MutationService
+from fwd.application.recovery_scanner import RecoveryScanner
+from fwd.domain.masking import mask_secret, mask_text
+from fwd.domain.models import (
+    DeliveryStatus,
+    DeliveryTask,
+    EnableStatus,
+    ForwardTarget,
+    SenderType,
+    SessionStatus,
+    SourceChannel,
+    SourceType,
+)
+from fwd.ports.repositories import Repositories
+from fwd.ports.sender_adapter import SenderAdapter
+from fwd.ports.source_adapter import (
+    EditedMessage,
+    HistorySourceAdapter,
+    IncomingMessage,
+    SourceAdapter,
+)
+
+app = typer.Typer(pretty_exceptions_enable=False, add_completion=False)
+dlq = typer.Typer()
+app.add_typer(dlq, name="dlq")
+_T = TypeVar("_T")
+_SECRET = re.compile(
+    r"cookie|token|secret|password|passwd|authoriz|credential|signature|webhook|expires|api.?key|(?:^|[_-])(?:sig|sign|key|policy|auth|se|sp|sv)(?:$|[_-])",
+    re.I,
+)
+_QUERY = re.compile(r"([?&])([^=&\s]+)=([^&#\s\"'<>]*)")
+
+
+def _safe_text(value: str) -> str:
+    def query(match: re.Match[str]) -> str:
+        if _SECRET.search(unquote_plus(match[2])):
+            return match[1] + match[2] + "=" + mask_secret(match[3])
+        return match[0]
+
+    return mask_text(_QUERY.sub(query, value))
+
+
+def _safe(value: object) -> object:
+    if isinstance(value, Mapping):
+        return {
+            _safe_text(str(key)): (
+                mask_secret(item) if isinstance(item, str) else "****"
+            )
+            if _SECRET.search(str(key))
+            else _safe(item)
+            for key, item in value.items()
+        }
+    if isinstance(value, (tuple, list)):
+        return [_safe(item) for item in value]
+    if isinstance(value, str):
+        return _safe_text(value)
+    if value is None or isinstance(value, (bool, float, int)):
+        return value
+    return f"<{type(value).__name__}>"
+
+
+def _redact(logger: object, method: str, event: EventDict) -> EventDict:
+    return cast(EventDict, _safe(event))
+
+
+def configure_logging(stream: TextIO | None = None) -> Callable[[], None]:
+    root = logging.getLogger()
+    old_handlers, old_level = root.handlers[:], root.level
+    previous, configured = structlog.get_config().copy(), structlog.is_configured()
+    metadata: list[Processor] = [
+        structlog.stdlib.add_logger_name,
+        structlog.stdlib.add_log_level,
+        structlog.processors.TimeStamper(fmt="iso", utc=True),
+    ]
+    formatter = ProcessorFormatter(
+        foreign_pre_chain=[*metadata, structlog.stdlib.ExtraAdder()],
+        processors=[
+            ProcessorFormatter.remove_processors_meta,
+            _redact,
+            structlog.processors.JSONRenderer(),
+        ],
+    )
+    handler = logging.StreamHandler(stream)
+    handler.setFormatter(formatter)
+    root.handlers[:] = [handler]
+    root.setLevel(logging.INFO)
+    structlog.configure(
+        processors=[
+            structlog.stdlib.filter_by_level,
+            *metadata,
+            ProcessorFormatter.wrap_for_formatter,
+        ],
+        logger_factory=structlog.stdlib.LoggerFactory(),
+        wrapper_class=structlog.stdlib.BoundLogger,
+        cache_logger_on_first_use=False,
+    )
+
+    def restore() -> None:
+        root.handlers[:] = old_handlers
+        root.setLevel(old_level)
+        handler.close()
+        if configured:
+            structlog.configure(**previous)
+        else:
+            structlog.reset_defaults()
+
+    return restore
+
+
+def _now() -> int:
+    return time.time_ns() // 1_000_000
+
+
+def _sample(path: Path) -> tuple[float, float]:
+    psutil = import_module("psutil")
+    return psutil.virtual_memory().percent, psutil.disk_usage(str(path)).percent
+
+
+@dataclass
+class SourceBindings:
+    store: SQLiteRepositoryStore
+    checkpoints: SQLiteMaintenanceStore
+    alerts: AlertService
+    media: MediaManager
+    client: httpx.AsyncClient
+
+    async def state(
+        self,
+        source_id: str,
+        to_status: SessionStatus,
+        reason: str,
+        occurred_at_ms: int,
+        offline_since_ms: int | None = None,
+    ) -> None:
+        entity = f"source:{source_id}"
+        key = None
+        async with self.store.transaction() as repo:
+            source = await repo.get_source(source_id)
+            if source is None:
+                raise ConfigError("Unknown source")
+            since = (
+                source.offline_since_ms
+                if source.offline_since_ms is not None
+                else offline_since_ms
+            )
+            await repo.record_session_change(
+                source_id=source_id,
+                account_id="",
+                from_status=source.session_status,
+                to_status=to_status,
+                offline_since_ms=None
+                if to_status == SessionStatus.ONLINE
+                else (since if since is not None else occurred_at_ms),
+                reason=reason,
+                created_at_ms=occurred_at_ms,
+            )
+            if to_status == SessionStatus.OFFLINE_ALERTED:
+                key = await self.alerts.record(
+                    repo,
+                    AlertEvent(
+                        category=AlertCategory.OFFLINE,
+                        entity_key=entity,
+                        text=reason,
+                        occurred_at_ms=occurred_at_ms,
+                    ),
+                )
+        if key is not None:
+            await self.alerts.after_commit(key)
+        if to_status == SessionStatus.ONLINE:
+            await self.alerts.clear_offline(entity)
+
+    async def read(self, source_id: str) -> RecoveryState:
+        async with self.checkpoints.transaction() as repo:
+            source = await repo.get_source(source_id)
+            if source is None:
+                raise ConfigError("Unknown source")
+            windows = []
+            count = await repo.get_checkpoint("skip_count", source_id) or 0
+            for index in range(count):
+                begin = await repo.get_checkpoint(f"skip_start/{index}", source_id)
+                end = await repo.get_checkpoint(f"skip_end/{index}", source_id)
+                if begin is None or end is None:
+                    raise RuntimeError("Incomplete recovery checkpoint")
+                windows.append((begin, end))
+            return RecoveryState(
+                source.last_watermark_ms, source.offline_since_ms, tuple(windows)
+            )
+
+    async def backfill_skipped(
+        self, source_id: str, start_ms: int, end_ms: int
+    ) -> None:
+        async with self.checkpoints.transaction() as repo:
+            count = await repo.get_checkpoint("skip_count", source_id) or 0
+            if (
+                count
+                and await repo.get_checkpoint(f"skip_start/{count - 1}", source_id)
+                == start_ms
+            ):
+                old_end = await repo.get_checkpoint(f"skip_end/{count - 1}", source_id)
+                await repo.set_checkpoint(
+                    f"skip_end/{count - 1}", source_id, max(end_ms, old_end or 0)
+                )
+                return
+            await repo.set_checkpoint(f"skip_start/{count}", source_id, start_ms)
+            await repo.set_checkpoint(f"skip_end/{count}", source_id, end_ms)
+            await repo.set_checkpoint("skip_count", source_id, count + 1)
+            key = await self.alerts.record(
+                repo,
+                AlertEvent(
+                    category=AlertCategory.BACKFILL_SKIPPED,
+                    entity_key=f"source:{source_id}",
+                    text=f"离线超时未自动补发（Unix 毫秒）：离线开始时间={start_ms}，恢复时间={end_ms}",
+                    occurred_at_ms=end_ms,
+                ),
+            )
+        await self.alerts.after_commit(key)
+
+    async def has_message(self, source_id: str, native_msg_id: str) -> bool:
+        async with self.store.transaction() as repo:
+            return await repo.find_native_message(source_id, native_msg_id) is not None
+
+    async def sequence_for(self, *, source_id: str, occurrence_key: str) -> int:
+        occurrence = "occurrence/" + hashlib.sha256(occurrence_key.encode()).hexdigest()
+        async with self.checkpoints.transaction() as repo:
+            existing = await repo.get_checkpoint(occurrence, source_id)
+            if existing is not None:
+                return existing
+            number = (await repo.get_checkpoint("sequence", source_id) or 0) + 1
+            await repo.set_checkpoint("sequence", source_id, number)
+            await repo.set_checkpoint(occurrence, source_id, number)
+            return number
+
+    async def checkpoint_ingested(self, source_id: str, native_msg_id: str) -> None:
+        """IngestionService commits the watermark together with every stored message."""
+
+    async def parse_error(self, source_id: str, reason: str) -> None:
+        structlog.get_logger().warning(
+            "source parse error", source_id=source_id, reason=reason
+        )
+
+    async def session_changed(
+        self, change: SessionChange | ApiChange | BrowserChange
+    ) -> None:
+        await self.state(
+            change.source_id,
+            change.to_status,
+            change.reason,
+            change.occurred_at_ms,
+            change.offline_since_ms if isinstance(change, SessionChange) else None,
+        )
+
+
+@dataclass
+class Deployment:
+    """Installed deployments supply site-specific adapters and credentials here.
+
+    FWD_DEPLOYMENT names a trusted Python module exporting a Deployment as deployment.
+    The sender factory owns its resources through the supplied daemon exit stack.
+    The optional history factory yields a ready adapter and releases its own resources.
+    """
+
+    sources: dict[
+        SourceType, Callable[[SourceChannel, SourceBindings], SourceAdapter]
+    ] = field(default_factory=dict)
+    senders: dict[
+        SenderType,
+        Callable[[httpx.AsyncClient, Path, bytes, AsyncExitStack], SenderAdapter],
+    ] = field(default_factory=dict)
+    history: (
+        Callable[[SourceChannel], AbstractAsyncContextManager[HistorySourceAdapter]]
+        | None
+    ) = None
+    webhooks: dict[tuple[str, str], WebhookEndpoint] = field(default_factory=dict)
+    real_accounts: dict[str, AccountProfile] = field(default_factory=dict)
+    conversations: dict[tuple[str, str], ConversationTarget] = field(
+        default_factory=dict
+    )
+    web_ui: Callable[[bytes], FeishuWebUI] | None = None
+    api_sites: dict[
+        str, tuple[Literal["http", "ws"], SiteProtocol, CredentialProvider]
+    ] = field(default_factory=dict)
+    browser_sites: dict[str, SiteDOM] = field(default_factory=dict)
+    feishu_pages: dict[str, FeishuPageProtocol] = field(default_factory=dict)
+    feishu_home_url: str | None = None
+    source_conversations: dict[str, str] = field(default_factory=dict)
+    target_conversations: dict[tuple[SenderType, str], str] = field(default_factory=dict)
+    app_bot_destinations: dict[str, AppBotDestination] = field(default_factory=dict)
+
+    def identify_source(self, channel: SourceChannel) -> str:
+        kind, sid = channel.source_type, channel.source_id
+        custom = kind in self.sources
+        if kind == SourceType.FEISHU_CHAT:
+            endpoint = channel.target_endpoint
+            chat = self.source_conversations.get(sid, endpoint if native_id(endpoint) else "")
+            if not chat or any(char.isspace() for char in chat) or (native_id(endpoint) and chat != endpoint):
+                raise ConfigError("Missing or conflicting Feishu source conversation identity")
+            if custom or sid in self.feishu_pages:
+                return chat
+            if not self.feishu_home_url or not native_id(endpoint):
+                raise ConfigError(
+                    "Missing source factory for FEISHU_CHAT: configure "
+                    "FEISHU_WEB_HOME_URL and a 19-digit target_endpoint"
+                )
+            if not channel.auth_profile_path.strip():
+                raise ConfigError("Missing Feishu source browser profile binding")
+            try:
+                messenger_url(self.feishu_home_url)
+            except ValueError:
+                raise ConfigError("Invalid FEISHU_WEB_HOME_URL") from None
+            return chat
+        if custom or (kind == SourceType.NICHE_WEB_API and sid in self.api_sites) or (
+            kind == SourceType.NICHE_WEB_BROWSER and sid in self.browser_sites
+        ):
+            return channel.target_endpoint
+        raise ConfigError(f"Missing source factory for {kind.value}")
+
+    def conversation(self, kind: SenderType, target_id: str) -> str | None:
+        declared = self.target_conversations.get((kind, target_id))
+        if kind == SenderType.FEISHU_REAL_ACCOUNT:
+            chats = {target.conversation_id for (alias, _), target in self.conversations.items()
+                     if alias == target_id}
+            if declared:
+                chats.add(declared)
+            if len(chats) > 1:
+                raise ConfigError("Conflicting real account conversation identities for one target")
+            return next(iter(chats), None)
+        return declared
+
+    def destination_identity(self, kind: SenderType, target_id: str) -> tuple[str, str]:
+        chat = self.conversation(kind, target_id)
+        return ("feishu_conversation", chat) if chat else route_identity(kind, target_id)
+
+    def source(
+        self,
+        channel: SourceChannel,
+        bindings: SourceBindings,
+        *,
+        memory_limit_bytes: int = 800_000_000,
+    ) -> SourceAdapter:
+        factory = self.sources.get(channel.source_type)
+        if factory is not None:
+            return factory(channel, bindings)
+        sid = channel.source_id
+        if channel.source_type == SourceType.NICHE_WEB_API and sid in self.api_sites:
+            mode, site, credentials = self.api_sites[sid]
+            return NicheWebApiSource(
+                mode=mode,
+                site=site,
+                media=bindings.media,
+                credentials=credentials,
+                report_state=bindings.session_changed,
+                sequences=bindings,
+                http_client=bindings.client,
+            )
+        if (
+            channel.source_type == SourceType.NICHE_WEB_BROWSER
+            and sid in self.browser_sites
+        ):
+            return NicheWebBrowserSource(
+                site=self.browser_sites[sid],
+                media=bindings.media,
+                report_state=bindings.session_changed,
+                sequences=bindings,
+                memory_limit_bytes=memory_limit_bytes,
+            )
+        if channel.source_type == SourceType.FEISHU_CHAT:
+            parser = self.feishu_pages.get(sid)
+            if parser is None:
+                if not self.feishu_home_url or not native_id(channel.target_endpoint):
+                    raise ConfigError(
+                        "Missing source factory for FEISHU_CHAT: configure "
+                        "FEISHU_WEB_HOME_URL and a 19-digit target_endpoint"
+                    )
+                try:
+                    parser = PlaywrightFeishuPageProtocol(
+                        self.feishu_home_url, media=bindings.media
+                    )
+                except ValueError:
+                    raise ConfigError("Invalid FEISHU_WEB_HOME_URL") from None
+            return FeishuWebSource(
+                parser=parser,
+                media=bindings.media,
+                recovery=bindings,
+                memory_limit_bytes=memory_limit_bytes,
+            )
+        raise ConfigError(f"Missing source factory for {channel.source_type.value}")
+
+
+@dataclass
+class Settings:
+    db: Path
+    env: Mapping[str, str] = field(repr=False)
+    deployment: Deployment = field(repr=False)
+    memory_limit_bytes: int = field(init=False)
+
+    def __post_init__(self) -> None:
+        raw_limit = self.env.get("FEISHU_MEMORY_LIMIT_BYTES")
+        limit = 800_000_000
+        if raw_limit is not None:
+            try:
+                limit = int(raw_limit)
+            except ValueError:
+                raise ConfigError("FEISHU_MEMORY_LIMIT_BYTES must be a positive integer") from None
+            if limit <= 0:
+                raise ConfigError("FEISHU_MEMORY_LIMIT_BYTES must be a positive integer")
+        self.memory_limit_bytes = limit
+
+    def receipt_key(self) -> bytes:
+        key = self.env.get("FEISHU_RECEIPT_HMAC_KEY", "").encode("utf-8")
+        if len(key) < 32:
+            raise ConfigError("FEISHU_RECEIPT_HMAC_KEY requires at least 32 UTF-8 bytes")
+        return key
+
+    def webhook(self, target: ForwardTarget) -> WebhookEndpoint:
+        route = target.target_id, target.sender_account_id
+        endpoint = self.deployment.webhooks.get(route)
+        if endpoint is None and self.env.get("FEISHU_DELIVERY_TARGET_ID") == target.target_id:
+            try:
+                endpoint = WebhookEndpoint(webhook_url=self.env.get("FEISHU_DELIVERY_WEBHOOK_URL", ""))
+            except ValueError:
+                raise ConfigError("Invalid webhook target binding") from None
+        if endpoint is None:
+            raise ConfigError("Missing webhook target binding")
+        return endpoint
+
+    def app_bot(self, target: ForwardTarget) -> tuple[AppCredentials, AppBotDestination]:
+        try:
+            credentials = AppCredentials(
+                app_id=self.env["FEISHU_APP_ID"], app_secret=self.env["FEISHU_APP_SECRET"]
+            )
+        except (ValueError, KeyError):
+            raise ConfigError("Missing application bot credentials") from None
+        if target.sender_account_id and (
+            self.env.get("FEISHU_SENDER_ACCOUNT_ID", credentials.app_id) != target.sender_account_id
+        ):
+            raise ConfigError("Missing application bot account binding")
+        try:
+            destination = self.deployment.app_bot_destinations.get(target.target_id)
+            if destination is None:
+                destination = AppBotDestination(receive_id=target.target_id)
+        except ValueError:
+            raise ConfigError("Invalid application bot target binding") from None
+        return credentials, destination
+
+    def real_ui(self, key: bytes) -> FeishuWebUI | PlaywrightFeishuWebUI:
+        deployment = self.deployment
+        if deployment.web_ui is not None:
+            return replace(deployment.web_ui(key), receipt_key=key)
+        history: dict[str, str] = {}
+        try:
+            for target in deployment.conversations.values():
+                url = messenger_url(target.url)
+                if not native_id(target.conversation_id) or history.setdefault(
+                    target.conversation_id, url
+                ) != url:
+                    raise ValueError("invalid or conflicting conversation binding")
+            if any(not native_id(profile.expected_account_id) for profile in deployment.real_accounts.values()):
+                raise ValueError("invalid account binding")
+            return PlaywrightFeishuWebUI(
+                trusted_origins=frozenset(feishu_origin(url) for url in history.values()),
+                home_url=next(iter(history.values())),
+                history_url=history.__getitem__,
+                receipt_key=key,
+            )
+        except (ValueError, StopIteration):
+            raise ConfigError("Invalid Feishu Web account or conversation binding") from None
+
+    def require_real_route(self, target: ForwardTarget) -> None:
+        if (
+            (target.target_id, target.sender_account_id) not in self.deployment.conversations
+            or target.sender_account_id not in self.deployment.real_accounts
+        ):
+            raise ConfigError("Missing real account target binding")
+
+    def identify_target(self, target: ForwardTarget) -> str:
+        kind = target.sender_type
+        key = self.receipt_key() if kind == SenderType.FEISHU_REAL_ACCOUNT else b""
+        if kind not in self.deployment.senders:
+            if kind == SenderType.FEISHU_REAL_ACCOUNT:
+                self.require_real_route(target)
+                if self.deployment.web_ui is None:
+                    self.real_ui(key)
+            elif kind == SenderType.FEISHU_WEBHOOK:
+                self.webhook(target)
+            elif kind == SenderType.FEISHU_APP_BOT:
+                self.app_bot(target)
+        chat = self.deployment.conversation(kind, target.target_id)
+        if not chat or any(char.isspace() for char in chat):
+            raise ConfigError(f"Missing or invalid conversation binding for {kind.value}")
+        return chat
+
+
+def _config(path: Path, settings: Settings | None = None) -> ConfigService:
+    store = SQLiteRepositoryStore(path)
+    parse_yaml = import_module("yaml").safe_load
+    if settings is None:
+        return ConfigService(store, parse_yaml)
+    return ConfigService(
+        store, parse_yaml,
+        identify_source=settings.deployment.identify_source,
+        identify_target=settings.identify_target,
+    )
+
+
+def _settings(db: Path | None) -> Settings:
+    dotenv = DotEnvSettingsSource(BaseSettings, env_file=".env", case_sensitive=True)
+    env = {key: val for key, val in dotenv.env_vars.items() if val is not None}
+    env.update(os.environ)
+    module = env.get("FWD_DEPLOYMENT")
+    deployment = import_module(module).deployment if module else Deployment()
+    if not isinstance(deployment, Deployment):
+        raise ConfigError("Invalid FWD_DEPLOYMENT")
+    if deployment.feishu_home_url is None and env.get("FEISHU_WEB_HOME_URL"):
+        deployment = replace(deployment, feishu_home_url=env["FEISHU_WEB_HOME_URL"])
+    return Settings(db or Path(env.get("FWD_DB_PATH", "forwarder.db")), env, deployment)
+
+
+def _alerts(
+    settings: Settings, store: SQLiteRepositoryStore, client: httpx.AsyncClient
+) -> AlertService:
+    env = settings.env
+    smtp_mode = env.get("ADMIN_SMTP_TLS_MODE", "").strip().lower()
+    if smtp_mode not in ("", "implicit", "starttls"):
+        raise ConfigError("Invalid ADMIN_SMTP_TLS_MODE. Expected implicit or starttls.")
+    try:
+        smtp_port = int(env["ADMIN_SMTP_PORT"])
+        primary = AdminFeishuAlertAdapter(
+            webhook_url=env["ADMIN_FEISHU_WEBHOOK_URL"], client=client
+        )
+        fallback = AdminSmtpAlertAdapter(
+            config=AdminSmtpConfig(
+                host=env["ADMIN_SMTP_HOST"],
+                port=smtp_port,
+                from_addr=env["ADMIN_EMAIL_FROM"],
+                to_addr=env["ADMIN_EMAIL_TO"],
+                username=env.get("ADMIN_SMTP_USERNAME") or None,
+                password=env.get("ADMIN_SMTP_PASSWORD") or None,
+                tls_mode=(
+                    "implicit"
+                    if smtp_mode == "implicit" or (not smtp_mode and smtp_port == 465)
+                    else "starttls"
+                ),
+            )
+        )
+    except (KeyError, ValueError):
+        raise ConfigError("Invalid administrator alert configuration") from None
+    return AlertService(store, primary=primary, fallback=fallback)
+
+
+async def _online_accounts_and_sources(
+    store: SQLiteMaintenanceStore, alerts: AlertService
+) -> None:
+    async with store.transaction() as repo:
+        entities = [
+            f"source:{src.source_id}"
+            for src in await repo.list_sources()
+            if src.session_status == SessionStatus.ONLINE
+        ]
+        for account in await repo.list_account_ids():
+            if await repo.get_account_session_status(account) == SessionStatus.ONLINE:
+                entities.append(f"account:{account}")
+    for entity in entities:
+        await alerts.clear_offline(entity)
+
+
+class Routes:
+    def __init__(
+        self,
+        settings: Settings,
+        client: httpx.AsyncClient,
+        media_root: Path,
+        resources: AsyncExitStack,
+    ) -> None:
+        self.settings, self.client, self.root = settings, client, media_root
+        self.resources = resources
+        self.key = settings.env.get("FEISHU_RECEIPT_HMAC_KEY", "").encode("utf-8")
+        self.shared: dict[SenderType, SenderAdapter] = {}
+        self.routes: dict[ForwardTarget, SenderAdapter] = {}
+
+    def prepare(self, target: ForwardTarget) -> None:
+        if target in self.routes:
+            return
+        kind = target.sender_type
+        if kind == SenderType.FEISHU_REAL_ACCOUNT and len(self.key) < 32:
+            raise ConfigError("FEISHU_RECEIPT_HMAC_KEY requires at least 32 UTF-8 bytes")
+        deployment = self.settings.deployment
+        route = (target.target_id, target.sender_account_id)
+        factory = deployment.senders.get(kind)
+        if factory:
+            if kind not in self.shared:
+                self.shared[kind] = factory(
+                    self.client, self.root, self.key, self.resources
+                )
+            sender = self.shared[kind]
+        elif kind == SenderType.FEISHU_REAL_ACCOUNT:
+            self.settings.require_real_route(target)
+            if kind not in self.shared:
+                ui = self.settings.real_ui(self.key)
+                real = FeishuRealAccountSender(
+                    accounts=deployment.real_accounts,
+                    targets=deployment.conversations,
+                    ui=ui,
+                    media_root=self.root,
+                    memory_limit_bytes=self.settings.memory_limit_bytes,
+                )
+                self.resources.push_async_callback(real.close)
+                self.shared[kind] = real
+            sender = self.shared[kind]
+        elif kind == SenderType.FEISHU_WEBHOOK:
+            endpoint = self.settings.webhook(target)
+            sender = FeishuWebhookSender(
+                endpoints={route: endpoint}, client=self.client
+            )
+        elif kind == SenderType.FEISHU_APP_BOT:
+            creds, destination = self.settings.app_bot(target)
+            sender = FeishuAppBotSender(
+                accounts={target.sender_account_id: creds},
+                targets={route: destination},
+                client=self.client,
+                media_root=self.root,
+            )
+        else:
+            raise ConfigError("Missing real account deployment factory")
+        self.routes[target] = sender
+
+    def resolve(self, target: ForwardTarget) -> SenderAdapter:
+        self.prepare(target)
+        return self.routes[target]
+
+
+class Callbacks:
+    def __init__(self, ingestion: IngestionService, mutations: MutationService) -> None:
+        self.ingestion, self.mutations = ingestion, mutations
+
+    async def on_message(self, message: IncomingMessage) -> None:
+        await self.ingestion.on_message(message)
+
+    async def on_edit(self, message: EditedMessage) -> None:
+        await self.mutations.on_edit(message)
+
+    async def on_recall(
+        self, *, source_id: str, native_msg_id: str, updated_at_ms: int
+    ) -> None:
+        await self.mutations.on_recall(
+            source_id=source_id,
+            native_msg_id=native_msg_id,
+            updated_at_ms=updated_at_ms,
+        )
+
+
+@dataclass
+class Runtime:
+    settings: Settings
+    bindings: SourceBindings
+    routes: Routes
+    config: ConfigService
+    dispatcher: Dispatcher
+    mutations: MutationService
+    callbacks: Callbacks
+    maintenance: MaintenanceService
+    scanner: RecoveryScanner
+    sources: dict[str, tuple[SourceChannel, SourceAdapter]] = field(
+        default_factory=dict
+    )
+    recovered: dict[str, int] = field(default_factory=dict)
+    dispatch_task: asyncio.Task[None] | None = None
+
+    async def configure(self, snapshot: ConfigSnapshot, *, start: bool) -> None:
+        proposed: dict[str, tuple[SourceChannel, SourceAdapter]] = {}
+        for rule in snapshot.rules:
+            if rule.status == EnableStatus.ENABLED:
+                for target in rule.targets:
+                    self.routes.prepare(target)
+        for src in snapshot.sources:
+            if src.status != EnableStatus.ENABLED:
+                continue
+            signature = replace(
+                src,
+                session_status=SessionStatus.ONLINE,
+                offline_since_ms=None,
+                last_watermark_ms=0,
+                last_msg_at_ms=0,
+            )
+            existing = self.sources.get(src.source_id)
+            if existing is not None and signature == existing[0]:
+                proposed[src.source_id] = existing
+                continue
+            proposed[src.source_id] = (
+                signature,
+                self.settings.deployment.source(
+                    src, self.bindings, memory_limit_bytes=self.settings.memory_limit_bytes
+                ),
+            )
+        changed = [
+            sid for sid in proposed if proposed[sid] is not self.sources.get(sid)
+        ]
+        for sid, (_, adapter) in tuple(self.sources.items()):
+            if proposed.get(sid) is not self.sources[sid]:
+                await adapter.stop()
+                del self.sources[sid]
+        self.sources.update(proposed)
+        if start:
+            await self.start_sources(changed)
+
+    async def start_sources(self, ids: Sequence[str]) -> None:
+        async with asyncio.TaskGroup() as group:
+            for sid in ids:
+                group.create_task(self.start_source(sid))
+
+    async def start_source(self, sid: str) -> None:
+        async with self.bindings.checkpoints.transaction() as repo:
+            src = await repo.get_source(sid)
+            self.recovered[sid] = await repo.get_checkpoint("session_recover", sid) or 0
+        if src is not None and src.status == EnableStatus.ENABLED:
+            try:
+                await self.sources[sid][1].start(src, self.callbacks)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                async with self.bindings.store.transaction() as repo:
+                    current = await repo.get_source(sid)
+                if (
+                    current is None
+                    or current.session_status != SessionStatus.OFFLINE_ALERTED
+                ):
+                    raise
+                structlog.get_logger().warning("source offline", source_id=sid)
+
+    async def watch(self, snapshots: AsyncIterator[ConfigSnapshot]) -> None:
+        async for snapshot in snapshots:
+            async with self.source_lock:
+                if not self.stopping:
+                    await self.configure(snapshot, start=True)
+
+    async def service_sessions(self) -> None:
+        while True:
+            async with self.bindings.checkpoints.transaction() as repo:
+                requests = {
+                    sid: await repo.get_checkpoint("session_recover", sid)
+                    for sid in self.sources.copy()
+                }
+            for sid, request in requests.items():
+                if request is not None and request > self.recovered.get(sid, 0):
+                    async with self.source_lock:
+                        if (
+                            not self.stopping
+                            and sid in self.sources
+                            and request > self.recovered.get(sid, 0)
+                        ):
+                            await self.sources[sid][1].stop()
+                            await self.start_source(sid)
+            await asyncio.sleep(1)
+
+    source_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    stopping: bool = False
+
+    async def stop_sources(self) -> None:
+        self.stopping = True
+        async with self.source_lock, AsyncExitStack() as cleanup:
+            for _, adapter in tuple(self.sources.values()):
+                cleanup.push_async_callback(adapter.stop)
+
+    async def serve(self, snapshots: AsyncIterator[ConfigSnapshot]) -> None:
+        async with AsyncExitStack() as cleanup:
+            alerts = self.bindings.alerts
+            await alerts.start()
+            cleanup.push_async_callback(self.scanner.stop)
+            cleanup.push_async_callback(alerts.stop)
+            await self.scanner.start()
+            cleanup.push_async_callback(self.maintenance.stop)
+            await self.maintenance.start()
+            tasks: list[asyncio.Task[None]] = []
+            cleanup.push_async_callback(_cancel, tasks)
+            cleanup.push_async_callback(self.stop_sources)
+            self.dispatch_task = asyncio.create_task(self.dispatcher.run())
+            tasks.append(self.dispatch_task)
+            tasks.append(asyncio.create_task(self.mutation_loop()))
+            try:
+                async with self.source_lock:
+                    tasks.extend(
+                        [
+                            asyncio.create_task(self.watch(snapshots)),
+                            asyncio.create_task(self.service_sessions()),
+                        ]
+                    )
+                    await self.start_sources(tuple(self.sources))
+                done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+                for task in done:
+                    task.result()
+                raise RuntimeError("A daemon task exited unexpectedly")
+            finally:
+                self.stopping = True
+
+    async def mutation_loop(self) -> None:
+        while True:
+            work = asyncio.create_task(self.mutations.recover_pending())
+            try:
+                await asyncio.shield(work)
+            finally:
+                await work
+            await asyncio.sleep(2)
+
+
+async def _cancel(tasks: Sequence[asyncio.Task[None]]) -> None:
+    for task in tasks:
+        if not task.done() and not task.cancelling():
+            task.cancel()
+    await asyncio.gather(*tasks, return_exceptions=True)
+
+
+@asynccontextmanager
+async def build_runtime(
+    settings: Settings,
+) -> AsyncIterator[tuple[Runtime, AsyncIterator[ConfigSnapshot]]]:
+    async with AsyncExitStack() as stack:
+        await stack.enter_async_context(open_database(settings.db))
+        store = SQLiteRepositoryStore(settings.db)
+        checkpoints = SQLiteMaintenanceStore(settings.db)
+        client = await stack.enter_async_context(httpx.AsyncClient())
+        alerts = _alerts(settings, store, client)
+        await _online_accounts_and_sources(checkpoints, alerts)
+        config = _config(settings.db)
+        root = Path(
+            settings.env.get("FWD_MEDIA_ROOT", str(settings.db.parent / "media"))
+        )
+        routes = Routes(settings, client, root, stack)
+        wake = asyncio.Event()
+
+        async def sleep(delay: float) -> None:
+            if asyncio.current_task() is not runtime.dispatch_task:
+                await asyncio.sleep(delay)
+                return
+            try:
+                async with asyncio.timeout(delay):
+                    await wake.wait()
+            except TimeoutError:
+                pass
+            wake.clear()
+
+        identify_destination = settings.deployment.destination_identity
+        dispatcher = Dispatcher(
+            store, resolve_sender=routes.resolve, alerts=alerts, sleep=sleep,
+            identify_destination=identify_destination,
+        )
+        mutations = MutationService(
+            store, resolve_sender=routes.resolve, alerts=alerts,
+            identify_destination=identify_destination,
+        )
+        ingestion = IngestionService(
+            store, record_skip=lambda reason: structlog.get_logger().info(reason),
+            identify_destination=identify_destination,
+        )
+        maintenance = MaintenanceService(
+            checkpoints,
+            alerts,
+            LocalMaintenanceIO(
+                checkpoints,
+                media_root=root,
+                data_dir=settings.db.parent,
+                sample=_sample,
+            ),
+        )
+        scanner = RecoveryScanner(
+            store,
+            recover_stale_claim=dispatcher.recover_stale_claim,
+            wake_dispatcher=wake.set,
+        )
+        bindings = SourceBindings(
+            store,
+            checkpoints,
+            alerts,
+            MediaManager(cache_dir=root, client=client),
+            client,
+        )
+        runtime = Runtime(
+            settings,
+            bindings,
+            routes,
+            config,
+            dispatcher,
+            mutations,
+            Callbacks(ingestion, mutations),
+            maintenance,
+            scanner,
+        )
+        snapshots = await stack.enter_async_context(aclosing(_snapshots(config)))
+        await runtime.configure(await anext(snapshots), start=False)
+        yield runtime, snapshots
+
+
+async def _snapshots(config: ConfigService) -> AsyncGenerator[ConfigSnapshot, None]:
+    async for snapshot in config.watch(poll_interval=2.0):
+        yield snapshot
+
+
+async def _serve(settings: Settings) -> None:
+    async with build_runtime(settings) as (runtime, snapshots):
+        await runtime.serve(snapshots)
+
+
+async def _daemon(settings: Settings) -> None:
+    loop = asyncio.get_running_loop()
+    stopping = asyncio.Event()
+    previous = {}
+
+    def stop(signum: int, frame: FrameType | None) -> None:
+        loop.call_soon_threadsafe(stopping.set)
+
+    try:
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            previous[sig] = signal.signal(sig, stop)
+        service = asyncio.create_task(_serve(settings))
+        wait = asyncio.create_task(stopping.wait())
+        try:
+            done, _ = await asyncio.wait(
+                (service, wait), return_when=asyncio.FIRST_COMPLETED
+            )
+            if service in done:
+                await service
+        finally:
+            await _cancel([service])
+            wait.cancel()
+            await asyncio.gather(wait, return_exceptions=True)
+            if not service.cancelled():
+                service.result()
+    finally:
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
+
+
+def _execute(operation: Coroutine[Any, Any, _T]) -> _T:
+    try:
+        return asyncio.run(operation)
+    except ConfigError as exc:
+        typer.echo(_safe_text(str(exc)), err=True)
+        raise typer.Exit(2) from None
+    except Exception as exc:
+        typer.echo(f"Operation failed ({type(exc).__name__})", err=True)
+        raise typer.Exit(1) from None
+
+
+@app.callback()
+def main(
+    ctx: typer.Context, db: Annotated[Path | None, typer.Option("--db")] = None
+) -> None:
+    ctx.call_on_close(configure_logging())
+    try:
+        ctx.obj = _settings(db)
+    except ConfigError:
+        typer.echo("Invalid deployment configuration", err=True)
+        raise typer.Exit(2) from None
+    except Exception:
+        typer.echo("Cannot load deployment configuration", err=True)
+        raise typer.Exit(1) from None
+
+
+@app.command()
+def run(ctx: typer.Context) -> None:
+    """Run the forwarding daemon."""
+    _execute(_daemon(ctx.obj))
+
+
+@app.command()
+def apply(
+    ctx: typer.Context,
+    path: Annotated[
+        Path, typer.Option("-f", exists=True, dir_okay=False, readable=True)
+    ],
+) -> None:
+    async def commit() -> int:
+        try:
+            document = path.read_text(encoding="utf-8")
+        except UnicodeError:
+            raise ConfigError("Expected a UTF-8 YAML file") from None
+        return await _config(ctx.obj.db, ctx.obj).apply(document)
+
+    typer.echo(f"Applied config version {_execute(commit())}")
+
+
+Scope = Annotated[str | None, typer.Option()]
+Limit = Annotated[int, typer.Option(min=1, max=2**63 - 1)]
+
+
+@app.command()
+def purge(ctx: typer.Context, customer: Scope = None, rule: Scope = None) -> None:
+    count = _execute(_config(ctx.obj.db).purge(customer_id=customer, rule_id=rule))
+    typer.echo(f"Cancelled {count} tasks")
+
+
+async def _dead_letter(repo: Repositories, task_id: int) -> tuple[DeliveryTask, bool]:
+    task = await repo.get_task(task_id)
+    if task is None or task.status != DeliveryStatus.DEAD_LETTER:
+        raise ConfigError("Select a dead-letter task")
+    customer = await repo.get_customer(task.customer_id)
+    if customer is None:
+        raise ConfigError("Unknown customer")
+    return task, customer.status == EnableStatus.DISABLED
+
+
+async def _replay(settings: Settings, task_id: int, force: bool) -> None:
+    store = SQLiteRepositoryStore(settings.db)
+    async with store.transaction() as repo:
+        original, disabled = await _dead_letter(repo, task_id)
+    if disabled:
+        if not force:
+            raise ConfigError("Disabled customer requires --force-disabled")
+        for prompt, expected in (
+            ("Enter the customer ID", original.customer_id),
+            ("Type CONFIRM FORCE REPLAY", "CONFIRM FORCE REPLAY"),
+        ):
+            try:
+                answer = typer.prompt(prompt, default="", show_default=False)
+            except (typer.Abort, EOFError, KeyboardInterrupt):
+                raise ConfigError("Replay confirmation required") from None
+            if answer != expected:
+                raise ConfigError("Replay confirmation did not match")
+    async with store.transaction() as repo:
+        task, now_disabled = await _dead_letter(repo, task_id)
+        if task != original or now_disabled != disabled:
+            raise ConfigError("Task or customer changed during confirmation")
+        updated = replace(
+            task,
+            status=DeliveryStatus.PENDING,
+            retry_count=0,
+            force_replay_flag=disabled,
+            locked_at_ms=None,
+            next_retry_at_ms=0,
+            updated_at_ms=_now(),
+            downstream_msg_id=None,
+            delivered_at_ms=None,
+        )
+        if not await repo.transition_task(
+            updated,
+            expected_status=task.status,
+            expected_locked_at_ms=task.locked_at_ms,
+        ):
+            raise ConfigError("Task changed during replay")
+
+
+@app.command()
+def replay(
+    ctx: typer.Context,
+    task_id: Annotated[int, typer.Option(min=1, max=2**63 - 1)],
+    force_disabled: bool = False,
+) -> None:
+    _execute(_replay(ctx.obj, task_id, force_disabled))
+    typer.echo(f"Queued task {task_id}")
+
+
+async def _pause(settings: Settings, paused: bool) -> None:
+    async with SQLiteRepositoryStore(settings.db).transaction() as repo:
+        await repo.set_globally_paused(paused, now_ms=_now())
+
+
+@app.command("pause-all")
+def pause_all(ctx: typer.Context) -> None:
+    _execute(_pause(ctx.obj, True))
+    typer.echo("Global pause enabled")
+
+
+@app.command("resume-all")
+def resume_all(ctx: typer.Context) -> None:
+    _execute(_pause(ctx.obj, False))
+    typer.echo("Global pause disabled")
+
+
+async def _recover_session(
+    settings: Settings, source_id: str | None, account_id: str | None
+) -> str:
+    if (source_id is None) == (account_id is None):
+        raise ConfigError("Select exactly one source or account")
+    checkpoints = SQLiteMaintenanceStore(settings.db)
+    async with httpx.AsyncClient() as client:
+        alerts = _alerts(settings, SQLiteRepositoryStore(settings.db), client)
+        async with checkpoints.transaction() as repo:
+            now = _now()
+            source = None
+            since = None
+            if source_id is not None:
+                source = await repo.get_source(source_id)
+                if source is None:
+                    raise ConfigError("Unknown source")
+                previous = source.session_status
+                since = (
+                    source.offline_since_ms
+                    if source.source_type == SourceType.FEISHU_CHAT
+                    else None
+                )
+                entity = f"source:{source_id}"
+            else:
+                assert account_id is not None
+                status = await repo.get_account_session_status(account_id)
+                if status is None and not any(
+                    target.sender_account_id == account_id and account_id.strip()
+                    for rule in await repo.list_rules()
+                    for target in rule.targets
+                ):
+                    raise ConfigError("Unknown account")
+                previous = status or SessionStatus.ONLINE
+                entity = f"account:{account_id}"
+            await repo.record_session_change(
+                source_id=source_id,
+                account_id=account_id or "",
+                from_status=previous,
+                to_status=SessionStatus.ONLINE,
+                offline_since_ms=since,
+                reason="manual recovery",
+                created_at_ms=now,
+            )
+            inline = (
+                source is not None
+                and since is not None
+                and 0 <= now - since <= 3_600_000
+                and settings.deployment.history is not None
+            )
+            if source_id is not None and not inline:
+                revision = await repo.get_checkpoint("session_recover", source_id) or 0
+                await repo.set_checkpoint("session_recover", source_id, revision + 1)
+        try:
+            await alerts.clear_offline(entity)
+            if (
+                inline
+                and source is not None
+                and settings.deployment.history is not None
+            ):
+                async with settings.deployment.history(source) as adapter:
+                    await adapter.backfill(
+                        last_watermark_ms=source.last_watermark_ms, recovered_at_ms=now
+                    )
+                async with checkpoints.transaction() as repo:
+                    current = await repo.get_source(source.source_id)
+                    if (
+                        current
+                        and current.session_status == SessionStatus.ONLINE
+                        and current.offline_since_ms == since
+                    ):
+                        await repo.record_session_change(
+                            source_id=source.source_id,
+                            account_id="",
+                            from_status=SessionStatus.ONLINE,
+                            to_status=SessionStatus.ONLINE,
+                            offline_since_ms=None,
+                            reason="backfill complete",
+                            created_at_ms=_now(),
+                        )
+                return "ONLINE; backfill complete"
+        finally:
+            if inline and source_id is not None:
+                async with checkpoints.transaction() as repo:
+                    revision = (
+                        await repo.get_checkpoint("session_recover", source_id) or 0
+                    )
+                    await repo.set_checkpoint(
+                        "session_recover", source_id, revision + 1
+                    )
+        return "ONLINE 已落盘，待守护进程接续" if source_id is not None else "ONLINE"
+
+
+@app.command("session-recover")
+def session_recover(
+    ctx: typer.Context, source: Scope = None, account: Scope = None
+) -> None:
+    typer.echo(_execute(_recover_session(ctx.obj, source, account)))
+
+
+async def _status(
+    settings: Settings, customer: str | None, limit: int
+) -> dict[str, object]:
+    async with SQLiteRepositoryStore(settings.db).transaction() as repo:
+        customers = [
+            row
+            for row in await repo.list_customers()
+            if customer is None or row.customer_id == customer
+        ]
+        ids = {
+            rule.source_id
+            for rule in await repo.list_rules()
+            if rule.customer_id == customer
+        }
+        sources = [
+            row
+            for row in await repo.list_sources()
+            if customer is None or row.source_id in ids
+        ]
+        version, paused = await repo.config_version(), await repo.is_globally_paused()
+    async with open_database(settings.db) as connection:
+        rows = await connection.execute_fetchall(
+            """SELECT status, COUNT(*) FROM delivery_tasks WHERE status IN ('PENDING','SENDING','RETRY_WAIT')
+               AND (? IS NULL OR customer_id=?) GROUP BY status""",
+            (customer, customer),
+        )
+    io = LocalMaintenanceIO(
+        SQLiteMaintenanceStore(settings.db),
+        media_root=settings.db.parent / "media",
+        data_dir=settings.db.parent,
+        sample=_sample,
+    )
+    memory, disk = await io.sample_resources()
+    return dict(
+        config_version=version,
+        global_paused=paused,
+        customers=[
+            dict(customer_id=row.customer_id, status=row.status)
+            for row in customers[:limit]
+        ],
+        sources=[
+            dict(
+                source_id=src.source_id,
+                session_status=src.session_status,
+                status=src.status,
+            )
+            for src in sources[:limit]
+        ],
+        backlog={str(row[0]): int(row[1]) for row in rows},
+        resources=dict(memory_percent=memory, disk_percent=disk),
+    )
+
+
+def _output(data: object) -> None:
+    typer.echo(json.dumps(_safe(data), ensure_ascii=False))
+
+
+@app.command()
+def status(ctx: typer.Context, customer: Scope = None, limit: Limit = 20) -> None:
+    _output(_execute(_status(ctx.obj, customer, limit)))
+
+
+@dlq.command("list")
+def list_dead_letters(
+    ctx: typer.Context, customer: Scope = None, limit: Limit = 20
+) -> None:
+    async def select() -> list[dict[str, object]]:
+        async with SQLiteRepositoryStore(ctx.obj.db).transaction() as repo:
+            rows = await repo.list_dead_letters(customer_id=customer, limit=limit)
+            return [
+                dict(
+                    task_id=row.task_id,
+                    customer_id=row.customer_id,
+                    rule_id=row.rule_id,
+                    status=row.status,
+                    retry_count=row.retry_count,
+                    updated_at_ms=row.updated_at_ms,
+                )
+                for row in rows
+            ]
+
+    _output(_execute(select()))
+
+
+if __name__ == "__main__":
+    app()

@@ -1,0 +1,825 @@
+<!doctype html>
+<meta charset="utf-8">
+<!--
+飞书网页版实采消息片段。不同状态是独立快照，编辑前、编辑后和撤回后的同一行使用相同消息别名。
+原生行 ID 在 .messageItem-wrapper[data-id]、.js-message-item[id] 和存在时的 .MessageContextMenuTrigger[id]。实采为 19 位数字字符串，文中用 om_sample_NNN 替换。
+显示昵称在 .message-info-name（分组首行）或引用中的 .referencePreviewTitle__name。未观察到可验证的发言人 ID 属性。后续行可能没有独立昵称。
+行时间在 .message-timestamp。实采显示时分，不含 datetime/title 或 Unix 毫秒值。
+文案、昵称、元素 ID、文件名和 URL 已脱敏。每个源 URL 的原始主机、动态路径、参数值和 blob 标识均不保留。
+图片签名、data-preview-token、data-origin-file、data-lark-image-uri、data-image-key 等值均已遮盖。图像 URL 仅表示形态。
+-->
+<!-- 他人发送 · 真实换行纯文本 · om_sample_001。正文的三个 .text-only 节点依次为第一行、原生换行、第二行。昵称在 .message-info-name。 -->
+<div class="messageItem-wrapper" data-id="om_sample_001" data-a11y-arrow-key="true">
+  <div class="message-container">
+    <div class="js-message-item message-item message-not-self message-item-first message-me-read text-message" id="om_sample_001" data-position="4" data-badge-count="1">
+      <div data-im-copy-permission-invalid="false" data-im-copy-permission-invalid-toast="REDACTED">
+        <div class="message-left">
+          <div class="message-avatar">
+            <div class="cursor-pointer noselect" data-lock-ui="true">
+              <span class="ud__avatar ud__avatar-filled ud__avatar-circle ud__avatar-image larkc-avatar larkw-avatar">
+                <img class="ud__avatar__image" src="https://example.invalid/REDACTED/v1/REDACTED?REDACTED=REDACTED&amp;REDACTED=REDACTED&amp;quality=REDACTED&amp;format=REDACTED&amp;REDACTED=REDACTED" alt="">
+              </span>
+            </div>
+          </div>
+        </div>
+        <div class="message-right">
+          <div class="message-info">
+            <div class="message-info__inner">
+              <span class="message-info-name message-info-name--clickable" data-lock-ui="true">发言人样本 A</span>
+            </div>
+            <span class="message-timestamp noselect message-layout-time-tip" data-lock-ui="true" data-disable-copy="true">19:07</span>
+          </div>
+          <div class="message-section">
+            <div class="NewMessageContextMenuTrigger MessageContextMenuTrigger MessageContextMenuTrigger--scene-chat message-section-left message-section-newFileCard" data-element="message-section-left" id="om_sample_001" data-message-descendant-bounded="true">
+              <div class="MessageActionPermissionWrapper" data-im-copy-permission-invalid="false" data-im-copy-permission-invalid-toast="">
+                <div class="message-content-container">
+                  <div class="catch-resize-observer-dom message-content" data-doubao-selection-content="true">
+                    <div class="MessageActionPermissionWrapper message-text" role="text-message" data-im-copy-permission-invalid="false" data-im-copy-permission-invalid-toast="">
+                      <div class="limit-height-container">
+                        <div>
+                          <div class="wrapper">
+                            <div data-message-descendant-index="0" data-message-descendant-block="true">
+                              <pre>
+                                <div class="richTextContainer text-align-left" data-partial-quote-enabled="true"><span class="text-only" data-eleid="REDACTED">样本文本</span><span class="text-only" data-eleid="REDACTED">
+</span><span class="text-only" data-eleid="REDACTED">样本文本</span></div>
+                              </pre>
+                            </div>
+                            <div class="height-limit-cut-modal" data-disable-copy="true">
+                              <div class="height-limit-btn" data-lock-ui="true">
+                                展开
+                                <span class="universe-icon height-limit-btn-icon">
+                                  <svg data-icon="DownOutlined"></svg>
+                                </span>
+                              </div>
+                            </div>
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+            <div class="message-section-right">
+              <div class="message__align-to-first-bounded-container" data-placement="inline-end-start">
+                <div data-lock-ui="true"></div>
+              </div>
+              <div class="message__align-to-first-bounded-container" data-placement="inline-end-end">
+                <div data-lock-ui="true"></div>
+              </div>
+            </div>
+          </div>
+          <div class="message-metas-theme message-metas-theme--default">
+            <div class="message-meta-list chat-message-metas">
+              <div class="tips reply-meta-tips reply-meta-tips--pointer tips--info" data-disable-copy="true">
+                <div class="tips-icon">
+                  <span class="universe-icon">
+                    <svg data-icon="ReplyCnFilled"></svg>
+                  </span>
+                </div>
+                <div class="tips-main">
+                  <div class="tips-description">REDACTED</div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- 他人发送 · 纯图 · om_sample_002。图片节点在 .chat-image__wrapper img。可见后 src/currentSrc 为 blob:，已读到 WebP 字节。该续行无单独昵称节点。 -->
+<div class="messageItem-wrapper" data-id="om_sample_002" data-a11y-arrow-key="true">
+  <div class="message-container">
+    <div class="js-message-item message-item message-not-self message-me-read im-image-message" id="om_sample_002" data-position="5" data-badge-count="2">
+      <div data-im-copy-permission-invalid="false" data-im-copy-permission-invalid-toast="REDACTED">
+        <div class="message-left">
+          <span class="message-timestamp noselect message-layout-time-tip" data-lock-ui="true" data-disable-copy="true">19:08</span>
+        </div>
+        <div class="message-right">
+          <div class="message-section">
+            <div class="NewMessageContextMenuTrigger MessageContextMenuTrigger MessageContextMenuTrigger--scene-chat message-section-left message-section-newFileCard" data-element="message-section-left" id="om_sample_002" data-message-descendant-bounded="false">
+              <div class="MessageActionPermissionWrapper" data-im-copy-permission-invalid="false" data-im-copy-permission-invalid-toast="">
+                <div class="image-message-with-translation-wrapper">
+                  <div data-message-descendant-index="0" data-message-descendant-bounded="true">
+                    <div class="base-image chat-image__wrapper image-message-img message-image messenger-image im-chat-bg">
+                      <img class="messenger-image__img--white-bg base-image__content" src="blob:https://example.invalid/REDACTED" data-image-key="REDACTED" data-origin-file="REDACTED" draggable="true" data-preview-token="REDACTED" data-lark-image-uri="REDACTED" data-lark-image-width="1080" data-lark-image-height="1920">
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+            <div class="message-section-right message-section-rightCenter">
+              <div class="message__align-to-first-bounded-container" data-placement="inline-end-start">
+                <div data-lock-ui="true"></div>
+              </div>
+              <div class="message__align-to-first-bounded-container" data-placement="inline-end-end">
+                <div data-lock-ui="true"></div>
+              </div>
+            </div>
+          </div>
+          <div class="message-metas-theme message-metas-theme--default">
+            <div class="message-meta-list chat-message-metas"></div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- 他人发送 · 引用回复 · om_sample_003。.reply-header 包含被引昵称和预览，当前正文在独立的 .richTextContainer。.referencePreviewTitle__name 中原有用户文本已替换。 -->
+<div class="messageItem-wrapper" data-id="om_sample_003" data-a11y-arrow-key="true">
+  <div class="message-container">
+    <div class="js-message-item message-item message-not-self message-comment text-message" id="om_sample_003" data-position="7" data-badge-count="4">
+      <div data-im-copy-permission-invalid="false" data-im-copy-permission-invalid-toast="REDACTED">
+        <div class="message-left">
+          <span class="message-timestamp noselect message-layout-time-tip" data-lock-ui="true" data-disable-copy="true">19:08</span>
+        </div>
+        <div class="message-right">
+          <div class="message-section">
+            <div class="NewMessageContextMenuTrigger MessageContextMenuTrigger MessageContextMenuTrigger--scene-chat message-section-left is-reply message-section-newFileCard" data-element="message-section-left" id="om_sample_003" data-message-descendant-bounded="true">
+              <div class="MessageActionPermissionWrapper" data-im-copy-permission-invalid="false" data-im-copy-permission-invalid-toast="">
+                <div class="message-header reply-header" data-message-descendant-index="0" data-message-descendant-block="true">
+                  <div class="quote_reply_title referencePreviewTitle__wrapper"><div class="referencePreviewTitle__name"><span>REDACTEDREDACTED</span></div><div class="referencePreviewTitle__message" data-doubao-selection-content="true"><span><span><span class="text-only" data-eleid="REDACTED">样本文本</span><span class="text-only" data-eleid="REDACTED">
+</span><span class="text-only" data-eleid="REDACTED">样本文本</span></span></span></div></div>
+                </div>
+                <div class="message-content-container">
+                  <div class="catch-resize-observer-dom message-content" data-doubao-selection-content="true">
+                    <div class="MessageActionPermissionWrapper message-text" role="text-message" data-im-copy-permission-invalid="false" data-im-copy-permission-invalid-toast="">
+                      <div class="limit-height-container">
+                        <div>
+                          <div class="wrapper">
+                            <div data-message-descendant-index="1" data-message-descendant-block="true">
+                              <pre>
+                                <div class="richTextContainer text-align-left" data-partial-quote-enabled="true"><span class="text-only" data-eleid="REDACTED">样本文本</span></div>
+                              </pre>
+                            </div>
+                            <div class="height-limit-cut-modal" data-disable-copy="true">
+                              <div class="height-limit-btn" data-lock-ui="true">
+                                展开
+                                <span class="universe-icon height-limit-btn-icon">
+                                  <svg data-icon="DownOutlined"></svg>
+                                </span>
+                              </div>
+                            </div>
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+            <div class="message-section-right">
+              <div class="message__align-to-first-bounded-container" data-placement="inline-end-start">
+                <div data-lock-ui="true"></div>
+              </div>
+              <div class="message__align-to-first-bounded-container" data-placement="inline-end-end">
+                <div data-lock-ui="true"></div>
+              </div>
+            </div>
+          </div>
+          <div class="message-metas-theme message-metas-theme--default">
+            <div class="message-meta-list chat-message-metas"></div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- 他人发送 · 普通链接 · om_sample_004。已显示链接锚点，未生成 .message-url-preview-container。 -->
+<div class="messageItem-wrapper" data-id="om_sample_004" data-a11y-arrow-key="true">
+  <div class="message-container">
+    <div class="js-message-item message-item message-not-self text-message" id="om_sample_004" data-position="8" data-badge-count="5">
+      <div data-im-copy-permission-invalid="false" data-im-copy-permission-invalid-toast="REDACTED">
+        <div class="message-left">
+          <span class="message-timestamp noselect message-layout-time-tip" data-lock-ui="true" data-disable-copy="true">19:09</span>
+        </div>
+        <div class="message-right">
+          <div class="message-section">
+            <div class="NewMessageContextMenuTrigger MessageContextMenuTrigger MessageContextMenuTrigger--scene-chat message-section-left message-section-newFileCard" data-element="message-section-left" id="om_sample_004" data-message-descendant-bounded="true">
+              <div class="MessageActionPermissionWrapper" data-im-copy-permission-invalid="false" data-im-copy-permission-invalid-toast="">
+                <div class="message-content-container">
+                  <div class="catch-resize-observer-dom message-content" data-doubao-selection-content="true">
+                    <div class="MessageActionPermissionWrapper message-text" role="text-message" data-im-copy-permission-invalid="false" data-im-copy-permission-invalid-toast="">
+                      <div class="limit-height-container">
+                        <div>
+                          <div class="wrapper">
+                            <div data-message-descendant-index="0" data-message-descendant-block="true">
+                              <pre>
+                                <div class="richTextContainer text-align-left" data-partial-quote-enabled="true"><a class="link rich-text-anchor __anchor-intercept-flag__" contenteditable="false" data-eleid="REDACTED" data-lark-is-custom="false" href="http://example.invalid/" data-lark-link="REDACTED">baidu.com</a></div>
+                              </pre>
+                            </div>
+                            <div class="height-limit-cut-modal" data-disable-copy="true">
+                              <div class="height-limit-btn" data-lock-ui="true">
+                                展开
+                                <span class="universe-icon height-limit-btn-icon">
+                                  <svg data-icon="DownOutlined"></svg>
+                                </span>
+                              </div>
+                            </div>
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+            <div class="message-section-right">
+              <div class="message__align-to-first-bounded-container" data-placement="inline-end-start">
+                <div data-lock-ui="true"></div>
+              </div>
+              <div class="message__align-to-first-bounded-container" data-placement="inline-end-end">
+                <div data-lock-ui="true"></div>
+              </div>
+            </div>
+          </div>
+          <div class="message-metas-theme message-metas-theme--default">
+            <div class="message-meta-list chat-message-metas"></div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- 他人发送 · 链接预览卡片 · om_sample_005。锚点 href 与内联标题 data-href 保留属性形态，预览文本位于独立的 .message-url-preview-container。 -->
+<div class="messageItem-wrapper message-last" data-id="om_sample_005" data-a11y-arrow-key="true">
+  <div class="message-container">
+    <div class="js-message-item message-item message-not-self text-message" id="om_sample_005" data-position="11" data-badge-count="8">
+      <div data-im-copy-permission-invalid="false" data-im-copy-permission-invalid-toast="REDACTED">
+        <div class="message-left">
+          <span class="message-timestamp noselect message-layout-time-tip" data-lock-ui="true" data-disable-copy="true">19:13</span>
+        </div>
+        <div class="message-right">
+          <div class="message-section">
+            <div class="NewMessageContextMenuTrigger MessageContextMenuTrigger MessageContextMenuTrigger--scene-chat message-section-left message-section-newFileCard" data-element="message-section-left" id="om_sample_005" data-message-descendant-bounded="true">
+              <div class="MessageActionPermissionWrapper" data-im-copy-permission-invalid="false" data-im-copy-permission-invalid-toast="">
+                <div class="message-content-container">
+                  <div class="catch-resize-observer-dom message-content" data-doubao-selection-content="true">
+                    <div class="MessageActionPermissionWrapper message-text" role="text-message" data-im-copy-permission-invalid="false" data-im-copy-permission-invalid-toast="">
+                      <div class="limit-height-container">
+                        <div>
+                          <div class="wrapper">
+                            <div data-message-descendant-index="0" data-message-descendant-block="true">
+                              <pre>
+                                <div class="richTextContainer text-align-left" data-partial-quote-enabled="true"><div data-eleid="REDACTED"><a class="link rich-text-anchor __anchor-intercept-flag__ text-content-link" contenteditable="false" data-eleid="REDACTED" data-lark-is-custom="false" href="https://example.invalid/REDACTED/REDACTED" data-lark-link="REDACTED"><span class="message-feature__open-url-preview-inline"><svg class="base-component__dye-image open-url-preview-inline__icon-dye-image open-url-preview-inline__icon-light" width="14" height="14"></svg><span class="open-url-preview-inline__title-light __anchor-intercept-flag__ __anchor-intercept-url-preview-flag__" data-href="https://example.invalid/REDACTED/REDACTED" data-target="REDACTED">链接预览标题样本</span></span></a></div></div>
+                              </pre>
+                            </div>
+                            <div class="height-limit-cut-modal" data-disable-copy="true">
+                              <div class="height-limit-btn" data-lock-ui="true">
+                                展开
+                                <span class="universe-icon height-limit-btn-icon">
+                                  <svg data-icon="DownOutlined"></svg>
+                                </span>
+                              </div>
+                            </div>
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                  <div class="message-url-preview-container" data-message-descendant-index="1" data-message-descendant-bounded="true">
+                    <div class="message-open-url-preview">
+                      <div class="message-feature__open-url-preview">
+                        <div class="open-url-preview__element message-feature__open-url-preview_clickable" data-element-id="REDACTED">
+                          <div>
+                            <div class="open-url-preview__element" data-element-id="REDACTED">
+                              <div class="open-url-preview__element__linear-layout linear-layout_column">
+                                <div class="open-url-preview__element" data-element-id="REDACTED">
+                                  <div>
+                                    <div class="open-url-preview__element" data-element-id="REDACTED">
+                                      <div class="open-url-preview__element__linear-layout linear-layout_row">
+                                        <div class="open-url-preview__element" data-element-id="REDACTED">
+                                          <div>
+                                            <div class="open-url-preview__element" data-element-id="REDACTED">
+                                              <div class="open-url-preview__element__linear-layout linear-layout_column">
+                                                <div class="open-url-preview__element open-url-preview__element__doc-image__wrap" data-element-id="REDACTED">
+                                                  <div class="open-url-preview__element__doc-image">
+                                                    <div class="open-url-preview__element__doc-image-inner">
+                                                      <img class="img" src="blob:https://example.invalid/REDACTED">
+                                                    </div>
+                                                  </div>
+                                                </div>
+                                              </div>
+                                            </div>
+                                          </div>
+                                        </div>
+                                      </div>
+                                    </div>
+                                  </div>
+                                </div>
+                                <div class="open-url-preview__element" data-element-id="REDACTED">
+                                  <div class="open-url-preview__element__linear-layout linear-layout_column">
+                                    <div class="open-url-preview__element" data-element-id="REDACTED">
+                                      <div></div>
+                                    </div>
+                                  </div>
+                                </div>
+                                <div class="open-url-preview__element" data-element-id="REDACTED">
+                                  <div class="open-url-preview__element__linear-layout linear-layout_column">
+                                    <div class="open-url-preview__element" data-element-id="REDACTED">
+                                      <div class="open-url-preview__element__linear-layout linear-layout_row">
+                                        <div class="open-url-preview__element" data-element-id="REDACTED">
+                                          <div class="open-url-preview__element__linear-layout linear-layout_row">
+                                            <div class="open-url-preview__element" data-element-id="REDACTED">
+                                              <div class="open-url-preview__element__linear-layout linear-layout_row">
+                                                <div class="open-url-preview__element open-url-preview__element__text__wrap" data-element-id="REDACTED">
+                                                  <div class="open-url-preview__element__text">链接预览文本样本</div>
+                                                </div>
+                                              </div>
+                                            </div>
+                                          </div>
+                                        </div>
+                                        <div class="open-url-preview__element" data-element-id="REDACTED">
+                                          <div class="open-url-preview__element__icon-button">
+                                            <button class="ud__button ud__button--icon ud__button--icon-default ud__button--icon-size-sm" type="button">
+                                              <svg class="base-component__dye-image undefined" width="16" height="16"></svg>
+                                            </button>
+                                          </div>
+                                        </div>
+                                      </div>
+                                    </div>
+                                  </div>
+                                </div>
+                              </div>
+                            </div>
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+            <div class="message-section-right">
+              <div class="message__align-to-first-bounded-container" data-placement="inline-end-start">
+                <div data-lock-ui="true"></div>
+              </div>
+              <div class="message__align-to-first-bounded-container" data-placement="inline-end-end">
+                <div data-lock-ui="true"></div>
+              </div>
+            </div>
+          </div>
+          <div class="message-metas-theme message-metas-theme--default">
+            <div class="message-meta-list chat-message-metas"></div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+  <div class="messageList-bottomDetector"></div>
+</div>
+
+<!-- 他人发送 · TXT 附件 · om_sample_006。保留附件外壳与文件扩展名，附件正文未打开。 -->
+<div class="messageItem-wrapper" data-id="om_sample_006" data-a11y-arrow-key="true">
+  <div class="message-container">
+    <div class="js-message-item message-item message-not-self file-message" id="om_sample_006" data-position="9" data-badge-count="6">
+      <div data-im-copy-permission-invalid="false" data-im-copy-permission-invalid-toast="REDACTED">
+        <div class="message-left">
+          <span class="message-timestamp noselect message-layout-time-tip" data-lock-ui="true" data-disable-copy="true">19:11</span>
+        </div>
+        <div class="message-right">
+          <div class="message-section">
+            <div class="NewMessageContextMenuTrigger MessageContextMenuTrigger MessageContextMenuTrigger--scene-chat message-section-left message-section-newFileCard" data-element="message-section-left" id="om_sample_006" data-message-descendant-bounded="true">
+              <div class="MessageActionPermissionWrapper" data-im-copy-permission-invalid="false" data-im-copy-permission-invalid-toast="">
+                <div class="message-content catch-resize-observer-dom" data-doubao-selection-content="true">
+                  <div class="messageFile_wrapper">
+                    <div class="messageFile newMessageFile">
+                      <div class="messageFile_icon">
+                        <span class="universe-icon">
+                          <svg data-icon="FileTextColorful"></svg>
+                        </span>
+                      </div>
+                      <div class="messageFile_content">
+                        <div class="messageFile_filename messageFile_disable">sample.txt</div>
+                        <div class="file-option-noopen messageFile_detail">
+                          <div class="messageFile_detailContent">
+                            <div class="messageFile_detailText">
+                              <span class="messageFile_fileSize hoverHide">REDACTED</span>
+                              <span class="messageFile_fileState hoverShow">REDACTED</span>
+                            </div>
+                          </div>
+                          <div class="messageFile_options hoverShow">
+                            <button class="ud__button ud__button--icon ud__button--icon-default ud__button--icon-size-md messageFile_options_icon" type="button">
+                              <span class="universe-icon messageFile_optionsIcon">
+                                <svg data-icon="CloudUploadOutlined"></svg>
+                              </span>
+                            </button>
+                            <button class="ud__button ud__button--icon ud__button--icon-default ud__button--icon-size-md messageFile_options_icon" type="button">
+                              <span class="universe-icon messageFile_optionsIcon">
+                                <svg data-icon="DownloadOutlined"></svg>
+                              </span>
+                            </button>
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+            <div class="message-section-right">
+              <div class="message__align-to-first-bounded-container" data-placement="inline-end-start">
+                <div data-lock-ui="true"></div>
+              </div>
+              <div class="message__align-to-first-bounded-container" data-placement="inline-end-end">
+                <div data-lock-ui="true"></div>
+              </div>
+            </div>
+          </div>
+          <div class="message-metas-theme message-metas-theme--default">
+            <div class="message-meta-list chat-message-metas"></div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- 自己发送 · 稳定显示的纯文本 · om_sample_007。采集时已观察到提交瞬间的临时 ID 被替换。 -->
+<div class="messageItem-wrapper message-last" data-id="om_sample_007" data-a11y-arrow-key="true">
+  <div class="message-container">
+    <div class="js-message-item message-item message-self message-item-first message-me-read text-message" id="om_sample_007" data-position="12" data-badge-count="9">
+      <div data-im-copy-permission-invalid="false" data-im-copy-permission-invalid-toast="REDACTED">
+        <div class="message-left">
+          <div class="message-avatar">
+            <div class="cursor-pointer noselect" data-lock-ui="true">
+              <span class="ud__avatar ud__avatar-filled ud__avatar-circle ud__avatar-image larkc-avatar larkw-avatar">
+                <img class="ud__avatar__image" src="https://example.invalid/REDACTED/v1/REDACTED?REDACTED=REDACTED&amp;REDACTED=REDACTED&amp;quality=REDACTED&amp;format=REDACTED&amp;REDACTED=REDACTED" alt="">
+              </span>
+            </div>
+          </div>
+        </div>
+        <div class="message-right">
+          <div class="message-info">
+            <div class="message-info__inner">
+              <span class="message-info-name" data-lock-ui="true">发言人样本 B</span>
+            </div>
+            <span class="message-timestamp noselect message-layout-time-tip" data-lock-ui="true" data-disable-copy="true">19:18</span>
+          </div>
+          <div class="message-section">
+            <div class="NewMessageContextMenuTrigger MessageContextMenuTrigger MessageContextMenuTrigger--scene-chatSelfMessage message-section-left message-section-newFileCard" data-element="message-section-left" id="om_sample_007" data-message-descendant-bounded="true">
+              <div class="MessageActionPermissionWrapper" data-im-copy-permission-invalid="false" data-im-copy-permission-invalid-toast="">
+                <div class="message-content-container">
+                  <div class="catch-resize-observer-dom message-content" data-doubao-selection-content="true">
+                    <div class="MessageActionPermissionWrapper message-text" role="text-message" data-im-copy-permission-invalid="false" data-im-copy-permission-invalid-toast="">
+                      <div class="limit-height-container">
+                        <div>
+                          <div class="wrapper">
+                            <div data-message-descendant-index="0" data-message-descendant-block="true">
+                              <pre>
+                                <div class="richTextContainer text-align-left" data-partial-quote-enabled="true"><span class="text-only" data-eleid="REDACTED">DOM sample self 1127 v1</span></div>
+                              </pre>
+                            </div>
+                            <div class="height-limit-cut-modal" data-disable-copy="true">
+                              <div class="height-limit-btn" data-lock-ui="true">
+                                展开
+                                <span class="universe-icon height-limit-btn-icon">
+                                  <svg data-icon="DownOutlined"></svg>
+                                </span>
+                              </div>
+                            </div>
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+            <div class="message-section-right">
+              <div class="message__align-to-first-bounded-container" data-placement="inline-end-start">
+                <div data-lock-ui="true"></div>
+              </div>
+              <div class="message__align-to-first-bounded-container" data-placement="inline-end-end">
+                <div data-lock-ui="true">
+                  <div class="is-chat-message read-status-bar">
+                    <div class="normal show-detail">
+                      <div class="icon">
+                        <span class="universe-icon read-status-barUnRead">
+                          <svg data-icon="FeedUnreadOutlined"></svg>
+                        </span>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+              <div>
+                <div class="messageAction__toolbar">
+                  <div class="messageAction__item">
+                    <div class="toolbar-item praise">
+                      <span class="universe-icon">
+                        <svg data-icon="ThumbsupFilled"></svg>
+                      </span>
+                    </div>
+                  </div>
+                  <div class="messageAction__item">
+                    <div class="toolbar-item reply">
+                      <span class="universe-icon toolbar-item-icon ud__tooltip-open">
+                        <svg data-icon="ReplyCnFilled"></svg>
+                      </span>
+                    </div>
+                  </div>
+                  <div class="messageAction__item">
+                    <div class="toolbar-item">
+                      <span class="universe-icon toolbar-item-icon">
+                        <svg data-icon="ForwardFilled"></svg>
+                      </span>
+                    </div>
+                  </div>
+                  <div class="messageAction__item">
+                    <div class="toolbar-item reply">
+                      <span class="universe-icon toolbar-item-icon">
+                        <svg data-icon="ThreadChatFilled"></svg>
+                      </span>
+                    </div>
+                  </div>
+                  <div>
+                    <div class="messageAction__item">
+                      <div class="toolbar-item">
+                        <span class="universe-icon">
+                          <svg data-icon="MoreReactionOutlined"></svg>
+                        </span>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+          <div class="message-metas-theme message-metas-theme--default">
+            <div class="message-meta-list chat-message-metas"></div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+  <div class="messageList-bottomDetector"></div>
+</div>
+
+<!-- 自己发送 · 已编辑 · om_sample_007。保存完成并退出编辑器后，正文为 v2，提示节点为 .message__content--reedit，显示文本已脱敏。 -->
+<div class="messageItem-wrapper message-last" data-id="om_sample_007" data-a11y-arrow-key="true">
+  <div class="message-container">
+    <div class="js-message-item message-item message-self message-item-first message-me-read text-message" id="om_sample_007" data-position="12" data-badge-count="9">
+      <div data-im-copy-permission-invalid="false" data-im-copy-permission-invalid-toast="REDACTED">
+        <div class="message-left">
+          <div class="message-avatar">
+            <div class="cursor-pointer noselect" data-lock-ui="true">
+              <span class="ud__avatar ud__avatar-filled ud__avatar-circle ud__avatar-image larkc-avatar larkw-avatar">
+                <img class="ud__avatar__image" src="https://example.invalid/REDACTED/v1/REDACTED?REDACTED=REDACTED&amp;REDACTED=REDACTED&amp;quality=REDACTED&amp;format=REDACTED&amp;REDACTED=REDACTED" alt="">
+              </span>
+            </div>
+          </div>
+        </div>
+        <div class="message-right">
+          <div class="message-info">
+            <div class="message-info__inner">
+              <span class="message-info-name" data-lock-ui="true">发言人样本 B</span>
+            </div>
+            <span class="message-timestamp noselect message-layout-time-tip" data-lock-ui="true" data-disable-copy="true">19:18</span>
+          </div>
+          <div class="message-section">
+            <div>
+              <div class="messageAction__toolbar">
+                <div class="messageAction__item">
+                  <div class="toolbar-item praise">
+                    <span class="universe-icon">
+                      <svg data-icon="ThumbsupFilled"></svg>
+                    </span>
+                  </div>
+                </div>
+                <div class="messageAction__item">
+                  <div class="toolbar-item reply">
+                    <span class="universe-icon toolbar-item-icon">
+                      <svg data-icon="ReplyCnFilled"></svg>
+                    </span>
+                  </div>
+                </div>
+                <div class="messageAction__item">
+                  <div class="toolbar-item">
+                    <span class="universe-icon toolbar-item-icon">
+                      <svg data-icon="ForwardFilled"></svg>
+                    </span>
+                  </div>
+                </div>
+                <div class="messageAction__item">
+                  <div class="toolbar-item reply">
+                    <span class="universe-icon toolbar-item-icon">
+                      <svg data-icon="ThreadChatFilled"></svg>
+                    </span>
+                  </div>
+                </div>
+                <div>
+                  <div class="messageAction__item">
+                    <div class="toolbar-item">
+                      <span class="universe-icon">
+                        <svg data-icon="MoreReactionOutlined"></svg>
+                      </span>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+            <div class="NewMessageContextMenuTrigger MessageContextMenuTrigger MessageContextMenuTrigger--scene-chatSelfMessage message-section-left message-section-newFileCard" data-element="message-section-left" id="om_sample_007" data-message-descendant-bounded="true">
+              <div class="MessageActionPermissionWrapper" data-im-copy-permission-invalid="false" data-im-copy-permission-invalid-toast="">
+                <div class="message-content-container">
+                  <div class="catch-resize-observer-dom message-content" data-doubao-selection-content="true">
+                    <div class="MessageActionPermissionWrapper message-text" role="text-message" data-im-copy-permission-invalid="false" data-im-copy-permission-invalid-toast="">
+                      <div class="limit-height-container">
+                        <div>
+                          <div class="wrapper">
+                            <div data-message-descendant-index="0" data-message-descendant-block="true">
+                              <pre>
+                                <div class="richTextContainer text-align-left" data-partial-quote-enabled="true"><div class="rich-text-paragraph" data-eleid="REDACTED"><span class="text-only" data-eleid="REDACTED">DOM sample self 1127 v2</span><span class="message__content--reedit" data-disable-copy="true">样本文本</span></div></div>
+                              </pre>
+                            </div>
+                            <div class="height-limit-cut-modal" data-disable-copy="true">
+                              <div class="height-limit-btn" data-lock-ui="true">
+                                展开
+                                <span class="universe-icon height-limit-btn-icon">
+                                  <svg data-icon="DownOutlined"></svg>
+                                </span>
+                              </div>
+                            </div>
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+            <div class="message-section-right">
+              <div class="message__align-to-first-bounded-container" data-placement="inline-end-start">
+                <div data-lock-ui="true"></div>
+              </div>
+              <div class="message__align-to-first-bounded-container" data-placement="inline-end-end">
+                <div data-lock-ui="true">
+                  <div class="is-chat-message read-status-bar">
+                    <div class="normal show-detail">
+                      <div class="icon">
+                        <span class="universe-icon read-status-barUnRead">
+                          <svg data-icon="FeedUnreadOutlined"></svg>
+                        </span>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+          <div class="message-metas-theme message-metas-theme--default">
+            <div class="message-meta-list chat-message-metas"></div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+  <div class="messageList-bottomDetector"></div>
+</div>
+
+<!-- 自己发送 · 已撤回 · om_sample_007。原 ID 保留，内容替换成 .system-text 并出现重新编辑入口，原 .message-self 消失。 -->
+<div class="messageItem-wrapper message-last" data-id="om_sample_007" data-a11y-arrow-key="true">
+  <div class="message-container">
+    <div class="js-message-item system-text-background message-not-self message-item-first" id="om_sample_007">
+      <div class="system-text">
+        你撤回了一条消息
+        <span>重新编辑</span>
+      </div>
+    </div>
+  </div>
+  <div class="messageList-bottomDetector"></div>
+</div>
+
+<!-- 自己发送 · 纯色 PNG · om_sample_008。普通上传弹窗确认后单独发送。复查时 src/currentSrc 为 data:image/png。 -->
+<div class="messageItem-wrapper" data-id="om_sample_008" data-a11y-arrow-key="true">
+  <div class="message-container">
+    <div class="js-message-item message-item message-self message-item-first message-me-read im-image-message" id="om_sample_008" data-position="13" data-badge-count="10">
+      <div data-im-copy-permission-invalid="false" data-im-copy-permission-invalid-toast="REDACTED">
+        <div class="message-left">
+          <div class="message-avatar">
+            <div class="cursor-pointer noselect" data-lock-ui="true">
+              <span class="ud__avatar ud__avatar-filled ud__avatar-circle ud__avatar-image larkc-avatar larkw-avatar">
+                <img class="ud__avatar__image" src="https://example.invalid/REDACTED/v1/REDACTED?REDACTED=REDACTED&amp;REDACTED=REDACTED&amp;quality=REDACTED&amp;format=REDACTED&amp;REDACTED=REDACTED" alt="">
+              </span>
+            </div>
+          </div>
+        </div>
+        <div class="message-right">
+          <div class="message-info">
+            <div class="message-info__inner">
+              <span class="message-info-name" data-lock-ui="true">发言人样本 B</span>
+            </div>
+            <span class="message-timestamp noselect message-layout-time-tip" data-lock-ui="true" data-disable-copy="true">19:25</span>
+          </div>
+          <div class="message-section">
+            <div class="NewMessageContextMenuTrigger MessageContextMenuTrigger MessageContextMenuTrigger--scene-chatSelfMessage message-section-left message-section-newFileCard" data-element="message-section-left" id="om_sample_008" data-message-descendant-bounded="false">
+              <div class="MessageActionPermissionWrapper" data-im-copy-permission-invalid="false" data-im-copy-permission-invalid-toast="">
+                <div class="image-message-with-translation-wrapper">
+                  <div data-message-descendant-index="0" data-message-descendant-bounded="true">
+                    <div class="base-image chat-image__wrapper image-message-img message-image messenger-image im-chat-bg">
+                      <img class="messenger-image__img--white-bg base-image__content" data-origin-file="REDACTED" draggable="true" data-preview-token="REDACTED" data-lark-image-uri="REDACTED" data-lark-image-width="0" data-lark-image-height="0" src="data:image/png;REDACTED">
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+            <div class="message-section-right message-section-rightCenter">
+              <div class="message__align-to-first-bounded-container" data-placement="inline-end-start">
+                <div data-lock-ui="true"></div>
+              </div>
+              <div class="message__align-to-first-bounded-container" data-placement="inline-end-end">
+                <div data-lock-ui="true">
+                  <div class="is-chat-message read-status-bar">
+                    <div class="normal show-detail">
+                      <div class="icon">
+                        <span class="universe-icon read-status-barUnRead">
+                          <svg data-icon="FeedUnreadOutlined"></svg>
+                        </span>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+          <div class="message-metas-theme message-metas-theme--default">
+            <div class="message-meta-list chat-message-metas"></div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- 自己发送 · 同气泡图文 · om_sample_009。富文本 .post-message 的同一消息 ID 同时包含正文和 figure.rich-text-image。图片 src/currentSrc 为 blob:。 -->
+<div class="messageItem-wrapper message-last" data-id="om_sample_009" data-a11y-arrow-key="true">
+  <div class="message-container">
+    <div class="js-message-item message-item message-self message-me-read post-message" id="om_sample_009" data-position="14" data-badge-count="11">
+      <div data-im-copy-permission-invalid="false" data-im-copy-permission-invalid-toast="REDACTED">
+        <div class="message-left">
+          <span class="message-timestamp noselect message-layout-time-tip" data-lock-ui="true" data-disable-copy="true">19:27</span>
+        </div>
+        <div class="message-right">
+          <div class="message-section">
+            <div class="NewMessageContextMenuTrigger MessageContextMenuTrigger MessageContextMenuTrigger--scene-chatSelfMessage message-section-left message-section-newFileCard" data-element="message-section-left" id="om_sample_009" data-message-descendant-bounded="true">
+              <div class="MessageActionPermissionWrapper" data-im-copy-permission-invalid="false" data-im-copy-permission-invalid-toast="">
+                <div data-im-copy-permission-invalid="false" data-im-copy-permission-invalid-toast="REDACTED">
+                  <div class="message-content catch-resize-observer-dom" data-doubao-selection-content="true">
+                    <div class="messagePost_container">
+                      <div class="limit-height-container">
+                        <div>
+                          <div class="wrapper">
+                            <div class="message-post" data-message-descendant-index="0" data-message-descendant-block="true">
+                              <pre>
+                                <div class="richTextContainer text-align-left" data-partial-quote-enabled="true"><div class="richTextDocs" data-eleid="REDACTED"><div class="rich-text-paragraph" data-eleid="REDACTED"><span class="text-only" data-eleid="REDACTED">DOM sample mixed 1127</span></div><figure class="rich-text-image" data-eleid="REDACTED"><div class="rich-text-message-img"><div class="base-image message-image messenger-image im-chat-bg"><img class="messenger-image__img--white-bg base-image__content" data-image-key="REDACTED" data-origin-file="REDACTED" draggable="true" data-lark-image-uri="REDACTED" data-lark-image-width="32" data-lark-image-height="32" src="blob:https://example.invalid/REDACTED"></div></div></figure></div></div>
+                              </pre>
+                            </div>
+                            <div class="height-limit-cut-modal" data-disable-copy="true">
+                              <div class="height-limit-btn" data-lock-ui="true">
+                                展开
+                                <span class="universe-icon height-limit-btn-icon">
+                                  <svg data-icon="DownOutlined"></svg>
+                                </span>
+                              </div>
+                            </div>
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+            <div class="message-section-right">
+              <div class="message__align-to-first-bounded-container" data-placement="inline-end-start">
+                <div data-lock-ui="true"></div>
+              </div>
+              <div class="message__align-to-first-bounded-container" data-placement="inline-end-end">
+                <div data-lock-ui="true">
+                  <div class="is-chat-message read-status-bar">
+                    <div class="normal show-detail">
+                      <div class="icon">
+                        <span class="universe-icon read-status-barUnRead">
+                          <svg data-icon="FeedUnreadOutlined"></svg>
+                        </span>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+          <div class="message-metas-theme message-metas-theme--default">
+            <div class="message-meta-list chat-message-metas"></div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+  <div class="messageList-bottomDetector"></div>
+</div>

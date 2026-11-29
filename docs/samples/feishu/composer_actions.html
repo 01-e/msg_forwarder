@@ -1,0 +1,458 @@
+<!doctype html>
+<meta charset="utf-8">
+<!--
+飞书网页版编辑器和操作控件的独立实采片段。
+普通编辑器、富文本模式、上传弹窗和右键菜单分别采集；它们不会同时出现。
+保留用于定位的 data-icon 与角色，剔除 SVG 路径、内联样式、原始媒体字节和生成式标识。
+-->
+<!-- 普通编辑器 · 空草稿、contenteditable、更多、展开和发送触发区。 -->
+<div class="chatEditorContainer lark__editor-container--simple">
+  <div class="editor__mask--default"></div>
+  <div class="lark__editor--container lark__base-editor--dom-anchor editor__container--extension">
+    <div class="lark__editor--extension-container">
+      <div class="lark__editor--extension"></div>
+      <div class="lark__editor--extension"></div>
+    </div>
+    <div class="lark__editor--default lark__editor--new lark__editor--v2 lark__editor--simple lark__editor--chat">
+      <div class="outerdocbody editor-kit-outer-container lark__editor--showExtension" data-insert-enter-el="true">
+        <div class="zone-container editor-kit-container innerdocbody notranslate chrome window chrome88" data-zone-id="REDACTED" data-zone-container="REDACTED" data-slate-editor="true" contenteditable="true" spellcheck="false"><div class="ace-line"><div><span data-void="true" contenteditable="false"><span class="editor__custom--placeholder"><span class="editor__custom--placeholder-content">REDACTED</span></span></span><span><span data-enter="true">​</span></span><span>​</span><span>​</span></div></div></div>
+      </div>
+      <div class="lark__editor--footer" data-insert-enter-el="true">
+        <div class="lark__editor--format toolbar-wrapper"></div>
+        <div class="lark__editor--toolbar">
+          <div class="toolbar-item">
+            <div>
+              <button class="ud__button ud__button--icon ud__button--icon-default ud__button--icon-size-md" type="button">
+                <span class="universe-icon">
+                  <svg data-icon="TextAaOutlined"></svg>
+                </span>
+              </button>
+            </div>
+          </div>
+          <div class="toolbar-item">
+            <div class="toolbar-item-content">
+              <button class="ud__button ud__button--icon ud__button--icon-default ud__button--icon-size-md" type="button">
+                <span class="universe-icon">
+                  <svg data-icon="EmojiOutlined"></svg>
+                </span>
+              </button>
+            </div>
+          </div>
+          <div class="toolbar-item mention-toolbar">
+            <div class="toolbar-item-content wrap-tip">
+              <button class="ud__button ud__button--icon ud__button--icon-default ud__button--icon-size-md" type="button">
+                <span class="universe-icon">
+                  <svg data-icon="AtOutlined"></svg>
+                </span>
+              </button>
+            </div>
+          </div>
+          <div class="toolbar-item toolbar-item-more-button">
+            <div>
+              <button class="ud__button ud__button--icon ud__button--icon-default ud__button--icon-size-md" type="button">
+                <span class="universe-icon">
+                  <svg data-icon="MoreAddOutlined"></svg>
+                </span>
+              </button>
+            </div>
+          </div>
+          <div class="toolbar-item switch-change">
+            <div class="open-inner-editor" data-tip="REDACTED">
+              <button class="ud__button ud__button--icon ud__button--icon-default ud__button--icon-size-md" type="button">
+                <span class="universe-icon">
+                  <svg data-icon="ExpandOutlined"></svg>
+                </span>
+              </button>
+            </div>
+          </div>
+          <div class="toolbar-item toolbar-item-submit-button toolbar-item--disabled">
+            <div class="submit__button">
+              <button class="ud__button ud__button--icon ud__button--icon-default ud__button--icon-size-md" type="button">
+                <span class="universe-icon send__button send__button--disable send-colorful">
+                  <svg data-icon="SendColorful"></svg>
+                </span>
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+  <div class="editor__tip--enter editor__tip--hidden">
+    <span>REDACTED</span>
+  </div>
+</div>
+
+<!-- 普通编辑器 · 已输入纯文本后，发送按钮从 toolbar-item--disabled 变为可用。 -->
+<div class="chatEditorContainer lark__editor-container--simple">
+  <div class="editor__mask--default"></div>
+  <div class="lark__editor--container lark__base-editor--dom-anchor editor__container--extension">
+    <div class="lark__editor--extension-container">
+      <div class="lark__editor--extension"></div>
+      <div class="lark__editor--extension"></div>
+    </div>
+    <div class="lark__editor--default lark__editor--new lark__editor--v2 lark__editor--simple lark__editor--chat lark__editor--focus">
+      <div class="outerdocbody editor-kit-outer-container lark__editor--showExtension" data-insert-enter-el="true">
+        <div class="zone-container editor-kit-container innerdocbody notranslate chrome window chrome88" data-zone-id="REDACTED" data-zone-container="REDACTED" data-slate-editor="true" contenteditable="true" spellcheck="false"><div class="ace-line"><div><span><span>DOM sample self 1127 v1</span></span><span><span data-enter="true">样本文本</span></span><span>样本文本</span><span>样本文本</span></div></div></div>
+      </div>
+      <div class="lark__editor--footer" data-insert-enter-el="true">
+        <div class="lark__editor--format toolbar-wrapper"></div>
+        <div class="lark__editor--toolbar">
+          <div class="toolbar-item">
+            <div>
+              <button class="ud__button ud__button--icon ud__button--icon-default ud__button--icon-size-md" type="button">
+                <span class="universe-icon">
+                  <svg data-icon="TextAaOutlined"></svg>
+                </span>
+              </button>
+            </div>
+          </div>
+          <div class="toolbar-item">
+            <div class="toolbar-item-content">
+              <button class="ud__button ud__button--icon ud__button--icon-default ud__button--icon-size-md" type="button">
+                <span class="universe-icon">
+                  <svg data-icon="EmojiOutlined"></svg>
+                </span>
+              </button>
+            </div>
+          </div>
+          <div class="toolbar-item mention-toolbar">
+            <div class="toolbar-item-content wrap-tip">
+              <button class="ud__button ud__button--icon ud__button--icon-default ud__button--icon-size-md" type="button">
+                <span class="universe-icon">
+                  <svg data-icon="AtOutlined"></svg>
+                </span>
+              </button>
+            </div>
+          </div>
+          <div class="toolbar-item toolbar-item-more-button">
+            <div>
+              <button class="ud__button ud__button--icon ud__button--icon-default ud__button--icon-size-md" type="button">
+                <span class="universe-icon">
+                  <svg data-icon="MoreAddOutlined"></svg>
+                </span>
+              </button>
+            </div>
+          </div>
+          <div class="toolbar-item switch-change">
+            <div class="open-inner-editor" data-tip="REDACTED">
+              <button class="ud__button ud__button--icon ud__button--icon-default ud__button--icon-size-md" type="button">
+                <span class="universe-icon">
+                  <svg data-icon="ExpandOutlined"></svg>
+                </span>
+              </button>
+            </div>
+          </div>
+          <div class="toolbar-item toolbar-item-submit-button">
+            <div class="submit__button">
+              <button class="ud__button ud__button--icon ud__button--icon-default ud__button--icon-size-md" type="button">
+                <span class="universe-icon send__button send-colorful">
+                  <svg data-icon="SendColorful"></svg>
+                </span>
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+  <div class="editor__tip--enter">
+    <span>REDACTED</span>
+  </div>
+</div>
+
+<!-- 普通编辑器 · 点击更多打开 .editor-more-panel，ImageOutlined 对应图片/视频。 -->
+<div class="lark__editor--new editor-more-panel">
+  <div class="list-item">
+    <div class="content">
+      <span class="universe-icon more-item-icon">
+        <svg data-icon="ImageOutlined"></svg>
+      </span>
+      <span class="label">图片/视频</span>
+    </div>
+  </div>
+  <div class="list-item">
+    <div class="content">
+      <span class="universe-icon more-item-icon">
+        <svg data-icon="UpdateLogOutlined"></svg>
+      </span>
+      <span class="label">本地文件</span>
+    </div>
+  </div>
+  <div class="list-item">
+    <div class="content">
+      <span class="universe-icon more-item-icon">
+        <svg data-icon="GroupCardOutlined"></svg>
+      </span>
+      <span class="label">REDACTED</span>
+    </div>
+  </div>
+  <div class="list-item">
+    <div class="content">
+      <span class="universe-icon more-item-icon">
+        <svg data-icon="VoteOutlined"></svg>
+      </span>
+      <span class="label">REDACTED</span>
+    </div>
+  </div>
+  <div class="list-item">
+    <div class="content">
+      <span class="universe-icon more-item-icon">
+        <svg data-icon="TabTodoOutlined"></svg>
+      </span>
+      <span class="label">REDACTED</span>
+    </div>
+  </div>
+  <div class="list-item">
+    <div class="content">
+      <span class="universe-icon more-item-icon">
+        <svg data-icon="TransAssistantOutlined"></svg>
+      </span>
+      <span class="label">REDACTED</span>
+    </div>
+  </div>
+</div>
+
+<!-- 临时文件选择控件 · 由 Playwright filechooser 事件取得。普通与展开编辑器的元素形态一致。检查时该 input 未挂到 document。 -->
+<input type="file" accept=".jpg,.jpeg,.png,.gif,.bmp,.webp,.mp4,.mov" multiple="">
+
+<!-- 普通模式上传确认层 · 选择文件后出现，按钮「发送」单独发图，原文字仍留在主草稿。 -->
+<div class="file-upload-reconfirm-modal ud__modal__content ud__modal-closable ud-typography-body-0 uibjyge">
+  <div class="ud__modal__header">
+    <div class="ud__modal__title ud-typography-title-4 uibjyge">
+      <div class="ud__modal__titleContent">REDACTED</div>
+      <span class="ud__empty-inline-element"></span>
+    </div>
+  </div>
+  <button class="ud__button ud__button--icon ud__button--icon-default ud__button--icon-size-md ud__modal__close" type="button">
+    <span class="universe-icon">
+      <svg data-icon="CloseOutlined"></svg>
+    </span>
+  </button>
+  <div class="ud__modal__body">
+    <div>
+      <div class="confirm-errorTip"></div>
+      <div class="confirm-container" tabindex="-1">
+        <div>
+          <div class="preview-box image new-file-card">
+            <div class="single__image--preview--container">
+              <div class="base-image messenger-image">
+                <img class="messenger-image__img--white-bg base-image__content" src="data:image/png;REDACTED">
+              </div>
+            </div>
+            <div class="previewBox__describe">
+              <div class="previewBox__100__width describe_name">
+                <div class="name">REDACTED</div>
+                <div class="size">REDACTED</div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+  <div class="ud__modal__footer">
+    <div class="confirm-footer">
+      <div class="confirm-footer__options"></div>
+      <div class="ud__modal__footer__btns">
+        <button class="ud__button ud__button--filled ud__button--filled-default ud__button--size-md" type="button">发送</button>
+        <button class="ud__button ud__button--outlined ud__button--outlined-default ud__button--size-md" type="button">取消</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- 展开富文本 · 选择图片后，文字与图片均已进入同一草稿，未出现普通上传确认层。 -->
+<div class="chatEditorContainer lark__editor-container--post">
+  <div class="editor__mask--default editor__mask--post"></div>
+  <div class="lark__editor--container lark__base-editor--dom-anchor editor__container--post editor__container--extension">
+    <div class="lark__editor--extension-container">
+      <div class="lark__editor--extension"></div>
+      <div class="lark__editor--extension"></div>
+    </div>
+    <div class="lark__editor--default lark__editor--new lark__editor--v2 lark__editor--post lark__editor--multiLine lark__editor--chat lark__editor--focus">
+      <div class="lark__editor--header">
+        <div class="lark__editor--header--toolbar">
+          <div class="lark__editor--toolbar--format">
+            <div>
+              <div class="lark-editor-markdown-toolbar">
+                <div class="markdown-item markdown-item-normal">
+                  <div>
+                    <button class="ud__button ud__button--icon ud__button--icon-default ud__button--icon-size-md" type="button">
+                      <span class="universe-icon">
+                        <svg data-icon="BoldOutlined"></svg>
+                      </span>
+                    </button>
+                  </div>
+                </div>
+                <div class="markdown-item markdown-item-normal">
+                  <div>
+                    <button class="ud__button ud__button--icon ud__button--icon-default ud__button--icon-size-md" type="button">
+                      <span class="universe-icon">
+                        <svg data-icon="HorizontalLineOutlined"></svg>
+                      </span>
+                    </button>
+                  </div>
+                </div>
+                <div class="markdown-item markdown-item-normal">
+                  <div>
+                    <button class="ud__button ud__button--icon ud__button--icon-default ud__button--icon-size-md" type="button">
+                      <span class="universe-icon">
+                        <svg data-icon="ItalicOutlined"></svg>
+                      </span>
+                    </button>
+                  </div>
+                </div>
+                <div class="markdown-item markdown-item-normal">
+                  <div>
+                    <button class="ud__button ud__button--icon ud__button--icon-default ud__button--icon-size-md" type="button">
+                      <span class="universe-icon">
+                        <svg data-icon="UnderlineOutlined"></svg>
+                      </span>
+                    </button>
+                  </div>
+                </div>
+                <div class="markdown-item markdown-item-normal">
+                  <div>
+                    <button class="ud__button ud__button--icon ud__button--icon-default ud__button--icon-size-md" type="button">
+                      <span class="universe-icon">
+                        <svg data-icon="OrderListOutlined"></svg>
+                      </span>
+                    </button>
+                  </div>
+                </div>
+                <div class="markdown-item markdown-item-normal">
+                  <div>
+                    <button class="ud__button ud__button--icon ud__button--icon-default ud__button--icon-size-md" type="button">
+                      <span class="universe-icon">
+                        <svg data-icon="DisorderListOutlined"></svg>
+                      </span>
+                    </button>
+                  </div>
+                </div>
+                <div class="markdown-item markdown-item-normal">
+                  <div>
+                    <button class="ud__button ud__button--icon ud__button--icon-default ud__button--icon-size-md" type="button">
+                      <span class="universe-icon">
+                        <svg data-icon="ReferenceOutlined"></svg>
+                      </span>
+                    </button>
+                  </div>
+                </div>
+                <div class="markdown-item markdown-item-normal">
+                  <div>
+                    <button class="ud__button ud__button--icon ud__button--icon-default ud__button--icon-size-md" type="button">
+                      <span class="universe-icon">
+                        <svg data-icon="GlobalLinkOutlined"></svg>
+                      </span>
+                    </button>
+                  </div>
+                </div>
+                <div class="markdown-item markdown-item-normal">
+                  <div>
+                    <button class="ud__button ud__button--icon ud__button--icon-default ud__button--icon-size-md" type="button">
+                      <span class="universe-icon">
+                        <svg data-icon="CodeblockOutlined"></svg>
+                      </span>
+                    </button>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+          <div class="toolbar-item">
+            <div>
+              <button class="ud__button ud__button--icon ud__button--icon-default ud__button--icon-size-md" type="button">
+                <span class="universe-icon">
+                  <svg data-icon="MinimizeOutlined"></svg>
+                </span>
+              </button>
+            </div>
+          </div>
+        </div>
+        <input class="lark__title" spellcheck="false" type="text" placeholder="REDACTED">
+      </div>
+      <div class="outerdocbody editor-kit-outer-container lark__editor--showExtension" data-insert-enter-el="true">
+        <div class="zone-container editor-kit-container innerdocbody notranslate chrome window chrome88" data-zone-id="REDACTED" data-zone-container="REDACTED" data-slate-editor="true" contenteditable="true" spellcheck="false"><div class="ace-line"><div><span><span>DOM sample mixed 1127</span></span><span><span data-enter="true">​</span></span></div></div><div class="ace-line"><div><span><span><span>​</span><span contenteditable="false"><div class="image-item"><div class="editor-image-wrapper"><div class="base-image messenger-image"><img class="editor-image messenger-image__img--white-bg base-image__content" src="data:image/png;REDACTED"></div></div></div></span></span></span><span><span data-enter="true">​</span></span></div></div><div class="ace-line"><div><span data-void="true" contenteditable="false"></span><span><span data-enter="true">​</span></span><span>​</span><span>​</span></div></div></div>
+      </div>
+      <div class="lark__editor--footer" data-insert-enter-el="true">
+        <div class="lark__editor--format toolbar-wrapper"></div>
+        <div class="lark__editor--toolbar">
+          <div class="toolbar-item">
+            <div class="toolbar-item-content">
+              <button class="ud__button ud__button--icon ud__button--icon-default ud__button--icon-size-md" type="button">
+                <span class="universe-icon">
+                  <svg data-icon="EmojiOutlined"></svg>
+                </span>
+              </button>
+            </div>
+          </div>
+          <div class="toolbar-item mention-toolbar">
+            <div class="toolbar-item-content wrap-tip">
+              <button class="ud__button ud__button--icon ud__button--icon-default ud__button--icon-size-md" type="button">
+                <span class="universe-icon">
+                  <svg data-icon="AtOutlined"></svg>
+                </span>
+              </button>
+            </div>
+          </div>
+          <div class="toolbar-item">
+            <div class="ud__tooltip-open">
+              <button class="ud__button ud__button--icon ud__button--icon-default ud__button--icon-size-md" type="button">
+                <span class="universe-icon lark-icon" data-tip="REDACTED">
+                  <svg data-icon="ImageOutlined"></svg>
+                </span>
+              </button>
+            </div>
+          </div>
+          <div class="toolbar-item toolbar-item-submit-button">
+            <div class="submit__button">
+              <button class="ud__button ud__button--icon ud__button--icon-default ud__button--icon-size-md" type="button">
+                <span class="universe-icon send__button send-colorful">
+                  <svg data-icon="SendColorful"></svg>
+                </span>
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+  <div class="editor__tip--enter">
+    <span>REDACTED</span>
+  </div>
+</div>
+
+<!-- 自己消息右键菜单 · 编辑消息。生成式 data-menu-id 前缀脱敏，保留动作后缀。 -->
+<li class="ud__menu-normal-item message-menu-item ud__menu-normal-item--root-normal ud-typography-body-0" role="menuitem" tabindex="-1" aria-disabled="false" data-menu-id="rc-menu-uuid-REDACTED-REEDIT">
+  <div class="ud__menu-normal-icon-wrap">
+    <span class="universe-icon">
+      <svg data-icon="EditOutlined"></svg>
+    </span>
+  </div>
+  <div class="ud__text ud__menu-normal-item-title-content ud__menu-normal-item-title-content-text-overflow ud-typography-body-0 uqerorx">
+    <span class="message-menu-item-lable">编辑消息</span>
+  </div>
+  <span class="ud__empty-inline-element"></span>
+</li>
+
+<!-- 行内编辑器 · 保存按钮在 .lark__editor--reedit 的 .reedit__button 中。 -->
+<div class="toolbar-item toolbar-item-reedit-button">
+  <div class="reedit__button">
+    <button class="ud__button ud__button--outlined ud__button--outlined-default ud__button--size-sm" type="button">取消</button>
+    <button class="ud__button ud__button--filled ud__button--filled-primary ud__button--size-sm" type="button">保存</button>
+  </div>
+</div>
+
+<!-- 自己消息右键菜单 · 撤回。此次点击后直接出现原 ID 的撤回占位，未见二次确认框。 -->
+<li class="ud__menu-normal-item message-menu-item ud__menu-normal-item--root-normal ud-typography-body-0" role="menuitem" tabindex="-1" aria-disabled="false" data-menu-id="rc-menu-uuid-REDACTED-RECALL">
+  <div class="ud__menu-normal-icon-wrap">
+    <span class="universe-icon">
+      <svg data-icon="UndoOutlined"></svg>
+    </span>
+  </div>
+  <div class="ud__text ud__menu-normal-item-title-content ud__menu-normal-item-title-content-text-overflow ud-typography-body-0 uqerorx">
+    <span class="message-menu-item-lable">撤回</span>
+  </div>
+  <span class="ud__empty-inline-element"></span>
+</li>

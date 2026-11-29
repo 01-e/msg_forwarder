@@ -1,0 +1,19 @@
+<!doctype html>
+<meta charset="utf-8">
+<!--
+飞书网页版当前测试群的消息列表。根为 scroller 的第二层父节点，未命名 div 为第一层父节点。
+采集时 .scroller 的计算样式 overflow-y 为 auto，clientHeight 335，scrollHeight 1254。
+.scroller_content > .list_items 为虚拟列表的承载节点。仅保留容器，消息行实采片段见 messages_dom.html。
+上游作用域为 .chatContainer_contentWrapper .messageContainer > .messageList .scroller。
+清除了内联样式、虚拟列表定位数据和 SVG 路径。
+-->
+<div class="messageList">
+  <div>
+    <div class="scroller">
+      <div class="scroller_content">
+        <div class="scroll_holder" data-name="REDACTED"></div>
+        <div class="list_items"></div>
+      </div>
+    </div>
+  </div>
+</div>

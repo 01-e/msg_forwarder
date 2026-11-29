@@ -1,0 +1,22 @@
+[Unit]
+Description=Feishu message forwarder
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=fwd
+Group=fwd
+WorkingDirectory=/srv/fwd_runtime/config
+Environment=PYTHONPATH=/srv/msg_forwarder/src:/srv/fwd_runtime/config
+Environment=PLAYWRIGHT_BROWSERS_PATH=/srv/fwd_runtime/browsers
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/srv/msg_forwarder/.venv/bin/python -m fwd.cli.main run
+Restart=on-failure
+RestartSec=5s
+UMask=0077
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,102 @@
+# msg-forwarder
+
+一个面向 Linux 的单机消息转发服务。它监听飞书会话，按客户规则把内容转发到指定飞书目标。可通过站点适配器接入 HTTP、WebSocket 或浏览器网页源。规则、任务和投递状态保存在 SQLite WAL 中，管理员通过 CLI 应用配置、查看积压和处理死信。
+
+```mermaid
+flowchart LR
+    S["采集源<br/>飞书会话 · 站点适配器"] --> E["转发引擎<br/>标准化 · 过滤 · SQLite 队列"]
+    E --> D["投递通道<br/>Webhook · 应用机器人 · 真人托管"]
+    E -. 独立运维告警 .-> A["管理员<br/>飞书 · SMTP"]
+```
+
+## 核心特性
+
+- **1 秒级并发调度**。机器人和 Webhook 的不同目标可并行投递，默认每 250 ms 检查调度队列。实际送达耗时受采集方式、网络和平台限流影响。真人小号同账号按序节流，默认安全间隔为 1.5 秒。
+- **图文与消息状态同步**。支持时优先发送单气泡图文。真人网页按正文在前、图片按序在后呈现，发送与原地编辑会去掉前导换行。编辑与撤回优先同步原消息，按通道能力执行撤回、补发或管理员告警。
+- **精准过滤与防重复**。支持发言人白名单、黑名单、区分大小写的字面关键词和图片开关。规则按真实会话身份校验全局环路，同一会话的多条命中路由只建一条初始投递。启动水位线截断旧消息，发送前先落盘，回执不明的任务进入死信待复核。
+- **双通道运维告警**。飞书管理员通道优先，失败时切换至 SMTP。掉线、降级、死信、资源异常和每日健康汇总只发给管理员。
+
+## 飞书投递通道
+
+| 通道 | 适用场景 | 图文 | 原地编辑 / 撤回 | 配置 |
+| --- | --- | --- | --- | --- |
+| Webhook（`FEISHU_WEBHOOK`） | 群内轻量文本通知 | 纯文本 | 不支持 | 群机器人地址与实际会话映射 |
+| 应用机器人（`FEISHU_APP_BOT`） | 允许应用机器人入群的常规转发 | `post` 单气泡与图片上传 | 支持，受权限和平台限制 | App ID、App Secret、OpenAPI 接收 ID 与实际会话映射 |
+| 真人托管（`FEISHU_REAL_ACCOUNT`） | 外部群、私聊或需要真人身份 | 优先单气泡，必要时先文后图分开发送 | 支持，受网页会话、权限和时限限制 | 专用小号、已登录 Chromium Profile、会话绑定与稳定的回执签名密钥 |
+
+## 5 分钟配置与启动
+
+以下步骤使用 Python 3.11+、`uv` 和带 `systemd` 的 Linux。请先准备有权限的飞书会话、要使用的投递凭据及独立的管理员飞书和 SMTP 配置。安装下载、开通权限和首次网页登录所需时间单独计算。
+
+### 1. 准备源码与运行目录
+
+`/srv/msg_forwarder` 存放源码和 `.venv`。`/srv/fwd_runtime` 存放私有配置、SQLite 与媒体缓存、浏览器和登录资料。服务用户 `fwd` 需要能读取源码与虚拟环境，并能写入运行目录。
+
+```bash
+cd /srv/msg_forwarder
+uv sync --locked --no-managed-python
+
+id -u fwd >/dev/null 2>&1 || sudo useradd --system --user-group \
+  --home-dir /srv/fwd_runtime --shell /usr/sbin/nologin fwd
+sudo install -d -m 0700 -o fwd -g fwd /srv/fwd_runtime \
+  /srv/fwd_runtime/config /srv/fwd_runtime/data \
+  /srv/fwd_runtime/profiles /srv/fwd_runtime/browsers
+```
+
+### 2. 安装 Chromium
+
+飞书网页采集、真人投递及小众网页浏览器适配器使用 Chromium。新服务器可先用 Playwright 安装系统依赖，再以服务用户安装浏览器。
+
+```bash
+sudo /srv/msg_forwarder/.venv/bin/python -m playwright install-deps chromium
+sudo -u fwd env PLAYWRIGHT_BROWSERS_PATH=/srv/fwd_runtime/browsers \
+  /srv/msg_forwarder/.venv/bin/python -m playwright install chromium
+```
+
+### 3. 复制并填写私有配置
+
+以下复制命令用于首次部署。配置文件保存在运行目录，权限设为 `0600`。
+
+```bash
+cd /srv/msg_forwarder
+sudo install -m 0600 -o fwd -g fwd .env.example /srv/fwd_runtime/config/.env
+sudo install -m 0600 -o fwd -g fwd examples/rules.example.yaml /srv/fwd_runtime/config/rules.yaml
+sudo install -m 0600 -o fwd -g fwd examples/local_deployment.example.py \
+  /srv/fwd_runtime/config/local_deployment.py
+```
+
+- 在 [.env.example](.env.example) 的本地副本填写 `FEISHU_WEB_HOME_URL`、所选发送通道的凭据和管理员告警配置。Webhook 示例使用单目标环境变量绑定。SMTP TLS 模式可显式填写 `implicit` 或 `starttls`，留空时 465 端口使用 `implicit`，其他端口使用 `starttls`。
+- 按 [规则模板](examples/rules.example.yaml) 替换源会话 ID、发言人和目标。首次只接一种通道时，从快照中移除其他演示规则。飞书网页源和真人发送各自使用独立、已登录且归 `fwd` 所有的 Chromium Profile。真人发送需要至少 32 个 UTF-8 字节且跨重启保持一致的 `FEISHU_RECEIPT_HMAC_KEY`。
+- 在 [部署绑定模板](examples/local_deployment.example.py) 填入实际会话身份。App Bot 的 OpenAPI `oc_…` 接收 ID 和用于防环的实际会话 ID 分开配置。同一会话的各通道或别名应使用相同的会话身份。小众网站通过部署模块提供具体协议或 DOM 适配器。
+
+### 4. 应用规则并启动
+
+使用源码虚拟环境中的 Python 从配置目录启动 CLI。`apply` 对完整规则快照做绑定和环路校验，成功后原子写入 SQLite。
+
+```bash
+fwd_cli() {
+  sudo -u fwd env PYTHONPATH=/srv/msg_forwarder/src:/srv/fwd_runtime/config \
+    PLAYWRIGHT_BROWSERS_PATH=/srv/fwd_runtime/browsers \
+    sh -c 'cd /srv/fwd_runtime/config && exec /srv/msg_forwarder/.venv/bin/python -m fwd.cli.main "$@"' sh "$@"
+}
+
+fwd_cli apply -f rules.yaml
+fwd_cli status
+fwd_cli run
+```
+
+### 5. 交给 systemd
+
+前台检查完成后用 `Ctrl+C` 正常结束进程，再安装 [服务模板](deploy/fwd.service.example)。服务使用相同的配置、数据库及浏览器路径，异常退出后自动重启，日志写入 journal。
+
+```bash
+sudo install -m 0644 /srv/msg_forwarder/deploy/fwd.service.example /etc/systemd/system/fwd.service
+sudo systemctl daemon-reload
+sudo systemctl enable --now fwd.service
+sudo systemctl status fwd.service
+sudo journalctl -u fwd.service -f
+```
+
+## 许可证
+
+本项目采用 [MIT License](LICENSE)。

@@ -1,0 +1,1136 @@
+"""Task 26. Synthetic chat evidence, stubbed Chromium/psutil and local WAL only."""
+
+import ast
+import asyncio
+import base64
+import inspect
+import io
+import socket
+from dataclasses import replace
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
+
+import httpx
+import pytest
+from PIL import Image
+from playwright import async_api
+
+from fwd.adapters.db.connection import open_database
+from fwd.adapters.db.sqlite_repos import SQLiteRepositoryStore
+from fwd.adapters.media.media_manager import MediaManager
+from fwd.adapters.sources import feishu_web_source as web
+from fwd.application.alert_service import AlertService
+from fwd.application.dispatcher import Dispatcher
+from fwd.application.ingestion_service import IngestionService
+from fwd.application.mutation_service import MutationService
+from fwd.domain.models import (
+    Customer,
+    DeliveryStatus,
+    DispatchMode,
+    EnableStatus,
+    ForwardRule,
+    ForwardTarget,
+    MessageType,
+    SenderCapabilities,
+    SenderType,
+    SessionStatus,
+    SourceChannel,
+    SourceState,
+    SourceType,
+)
+
+URL = "https://feed.invalid/live"
+SECRET = "secret-credential-xyz"
+ONLINE = SessionStatus.ONLINE
+OFFLINE = SessionStatus.OFFLINE_ALERTED
+RECONNECT = SessionStatus.RECONNECTING
+
+
+def row(mid="m", stamp=100, **fields):
+    return replace(
+        web.MessageSnapshot(
+            native_msg_id=mid,
+            sender_id="author",
+            sender_name="Same name",
+            source_created_ms=stamp,
+            msg_type=MessageType.TEXT,
+            raw_text="  BTC\nhttps://a.invalid ",
+        ),
+        **fields,
+    )
+
+
+@pytest.fixture(autouse=True)
+def offline(monkeypatch):
+    def forbidden(*args, **kwargs):
+        pytest.fail("Unexpected network or real browser entry point")
+
+    monkeypatch.setattr(async_api, "async_playwright", forbidden)
+
+    def loopback_only(method):
+        def checked(sock, address):
+            # Windows asyncio uses a loopback socket pair to wake its own loop.
+            if isinstance(address, tuple) and address[0] in ("127.0.0.1", "::1"):
+                return method(sock, address)
+            forbidden()
+
+        return checked
+
+    for name in ("connect", "connect_ex"):
+        monkeypatch.setattr(
+            socket.socket, name, loopback_only(getattr(socket.socket, name))
+        )
+
+
+async def until(check):
+    async with asyncio.timeout(5):
+        while not check():
+            await asyncio.sleep(0.001)
+
+
+class Hooks:
+    def __init__(self):
+        self.state = web.RecoveryState(0, None)
+        self.states = []
+        self.skips = []
+        self.errors = []
+
+    async def read(self, source):
+        return self.state
+
+    async def session_changed(self, change):
+        self.states.append(change)
+        self.state = replace(self.state, offline_since_ms=change.offline_since_ms)
+
+    async def has_message(self, source, mid):
+        return False
+
+    async def checkpoint_ingested(self, source, mid):
+        # The recording callbacks in unit tests have no persisted source row.
+        return None
+
+    async def backfill_skipped(self, source, start, end):
+        self.skips.append((source, start, end))
+        self.state = replace(self.state, skipped=(*self.state.skipped, (start, end)))
+
+    async def parse_error(self, source, reason):
+        self.errors.append(reason)
+
+
+class Observer:
+    def __init__(self):
+        self.events = []
+        self.polls = 0
+        self.close = AsyncMock()
+
+    async def poll(self):
+        self.polls += 1
+        events, self.events = tuple(self.events), []
+        return events
+
+
+class Parser:
+    def __init__(self):
+        self.open_chat = AsyncMock()
+        self.probe = AsyncMock(return_value="ready")
+        self.rows = []
+        self.edges = []
+        self.requests = []
+        self.during_history = None
+        self.read_snapshot = AsyncMock()
+
+    async def observe(self, page):
+        observer = Observer()
+        self.edges.append(observer)
+        return observer
+
+    async def history(self, page, *, start_ms, end_ms):
+        self.requests.append((start_ms, end_ms))
+        if self.during_history:
+            await self.during_history()
+        for snap in self.rows:
+            yield snap
+
+    async def feed(self, *events):
+        obs = self.edges[-1]
+        obs.events.extend(events)
+        count = obs.polls
+        await until(lambda: obs.polls >= count + 2)
+
+
+class Rig:
+    def __init__(self, tmp_path):
+        self.channel = SourceChannel(
+            source_id="source",
+            source_type=SourceType.FEISHU_CHAT,
+            target_endpoint="chat-id",
+            auth_profile_path=str(tmp_path / "profile"),
+        )
+        self.parser, self.hooks = Parser(), Hooks()
+        self.page = SimpleNamespace(
+            url=URL,
+            context=SimpleNamespace(
+                cookies=AsyncMock(return_value=[{"name": "sid", "value": SECRET}])
+            ),
+            evaluate=AsyncMock(return_value="UA"),
+        )
+        self.clock = 4_000_000
+        self.elapsed = 0.0
+        self.waits = []
+        self.heartbeat = asyncio.Queue()
+        self.mem_tick = asyncio.Queue()
+        self.sessions, self.sources = [], []
+        self.factory = Mock()
+        self.factory.create.side_effect = self.create
+        self.callbacks, self.media, self.probe = AsyncMock(), AsyncMock(), AsyncMock()
+        self.probe.rss.return_value = 100
+
+    def create(self, directory):
+        session = SimpleNamespace(
+            start=AsyncMock(),
+            page=AsyncMock(return_value=self.page),
+            close=AsyncMock(return_value=True),
+            root_process=AsyncMock(return_value=web.RootProcess(10, 10)),
+        )
+        self.sessions.append(session)
+        return session
+
+    async def sleep(self, seconds):
+        if seconds == 30:
+            await self.heartbeat.get()
+        elif seconds == 31:
+            await self.mem_tick.get()
+        elif seconds == 10:
+            self.waits.append(seconds)
+            self.clock += 10_000
+            await asyncio.sleep(0)
+        else:
+            await asyncio.sleep(0.001)
+
+    def source(self, **options):
+        kwargs = dict(
+            parser=self.parser,
+            recovery=self.hooks,
+            media=self.media,
+            sessions=self.factory,
+            memory=self.probe,
+            memory_check_s=31,
+            sleep=self.sleep,
+            monotonic=lambda: self.elapsed,
+            clock_ms=lambda: self.clock,
+        )
+        src = web.FeishuWebSource(**(kwargs | options))
+        self.sources.append(src)
+        return src
+
+    async def start(self, *, callbacks=None, **options):
+        src = self.source(**options)
+        await src.start(
+            self.channel, self.callbacks if callbacks is None else callbacks
+        )
+        return src
+
+    @property
+    def statuses(self):
+        return [s.to_status for s in self.hooks.states]
+
+
+@pytest.fixture
+async def rig(tmp_path):
+    instance = Rig(tmp_path)
+    yield instance
+    for src in instance.sources:
+        await src.stop()
+
+
+@pytest.mark.parametrize("key", ["memory_check_s", "poll_interval_s", "timeout_s"])
+@pytest.mark.parametrize("value", [True, False, float("nan"), float("inf"), 0, -1])
+def test_invalid_interval(rig, key, value):
+    with pytest.raises(ValueError, match="invalid_interval"):
+        rig.source(**{key: value})
+
+
+def test_construction_is_inert_and_repr_is_private(rig, monkeypatch):
+    monkeypatch.setattr(
+        asyncio, "create_task", lambda *args: pytest.fail("background task")
+    )
+    src = rig.source()
+    rig.factory.create.assert_not_called()
+    for item in (
+        src,
+        row(SECRET, raw_text=URL),
+        web.DOMImage(url=SECRET),
+        web.Edit(SECRET, 1),
+        web.Recall(SECRET, 1),
+        web.PlaywrightSession(Path(SECRET)),
+        web.SessionChange(SECRET, ONLINE, URL, 0, None),
+        web.RecoveryState(0, 9),
+    ):
+        assert repr(item) == f"<{type(item).__name__}>"
+
+
+def test_import_boundary():
+    tree = ast.parse(inspect.getsource(web))
+    allowed = {
+        "fwd.ports.source_adapter",
+        "playwright.async_api",
+        "psutil",
+        "structlog",
+    }
+    import sys
+
+    for node in ast.walk(tree):
+        names = []
+        if isinstance(node, ast.Import):
+            names = [alias.name for alias in node.names]
+        elif isinstance(node, ast.ImportFrom):
+            assert not node.level
+            names = [node.module]
+        elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+            if node.func.id in {"import_module", "__import__"}:
+                names = [ast.literal_eval(node.args[0])]
+        for name in names:
+            assert (
+                name.split(".")[0] in sys.stdlib_module_names
+                or name in allowed
+                or name.startswith("fwd.domain.")
+            )
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            assert "forward_rules" not in node.value
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"source_type": SourceType.NICHE_WEB_BROWSER},
+        {"target_endpoint": " "},
+        {"auth_profile_path": ""},
+        {"heartbeat_interval_sec": False},
+    ],
+)
+async def test_invalid_channel(rig, fields):
+    with pytest.raises(web.SourceError, match="invalid_channel"):
+        await rig.source().start(replace(rig.channel, **fields), rig.callbacks)
+    assert not rig.sessions
+
+
+async def test_first_start_baseline_and_virtual_remount(rig):
+    rig.parser.rows = [row("old", images=(web.DOMImage(url=URL),))]
+    src = await rig.start()
+    rig.parser.open_chat.assert_awaited_once_with(rig.page, "chat-id")
+    assert (
+        not rig.parser.requests
+        and not rig.media.mock_calls
+        and not rig.callbacks.mock_calls
+    )
+    await rig.parser.feed(row("live"), row("live"))
+    rig.parser.rows.clear()
+    await rig.parser.feed()
+    rig.parser.rows.append(row("live"))
+    await rig.parser.feed()
+    assert rig.callbacks.on_message.await_count == 1
+    rig.callbacks.on_recall.assert_not_awaited()
+    await asyncio.gather(src.stop(), src.stop())
+    rig.media.aclose.assert_not_awaited()
+    assert rig.statuses == [ONLINE]
+
+
+@pytest.mark.parametrize(
+    ("duration", "watermark"),
+    [
+        (0, 0),
+        (3_599_999, 0),
+        (3_600_000, 50),
+        (100, 1),
+    ],
+)
+async def test_short_recovery_closed_window(rig, duration, watermark):
+    end = rig.clock
+    since = end - duration
+    start = watermark or since
+    rig.hooks.state = web.RecoveryState(watermark, since)
+    rig.parser.rows = [
+        row("b", end),
+        row("after", end + 1),
+        row("a1", start),
+        row("before", start - 1),
+        row("a2", start),
+        row("b", end),
+    ]
+    await rig.start()
+    ids = [c.args[0].msg_uid for c in rig.callbacks.on_message.await_args_list]
+    expected = ["b", "a1", "a2"] if end == start else ["a1", "a2", "b"]
+    assert ids == ["source:" + mid for mid in expected]
+    assert rig.parser.requests == [(start, end)] and not rig.hooks.skips
+
+
+@pytest.mark.parametrize("duration", [3_600_001, 3_900_000])
+async def test_skip_all_and_rebuild(rig, duration):
+    end, since = rig.clock, rig.clock - duration
+    rig.hooks.state = web.RecoveryState(1, since)
+    rows = [row(str(i), since + i) for i in range(19)] + [row("last", end)]
+    rig.parser.rows = rows
+    src = await rig.start()
+    await rig.parser.feed(*rows)
+    assert not rig.callbacks.mock_calls and not rig.parser.requests
+    assert rig.hooks.skips == [("source", since, end)]
+    await src.stop()
+    rig.clock += 500
+    rig.hooks.state = replace(rig.hooks.state, offline_since_ms=end + 1)
+    rig.parser.rows = [*rows, row("fresh", end + 1)]
+    await rig.start()
+    await rig.parser.feed(*rows)
+    assert rig.callbacks.on_message.await_args.args[0].native_msg_id == "fresh"
+    assert rig.callbacks.on_message.await_count == len(rig.hooks.skips) == 1
+
+
+async def test_single_flight_automatic_history_live_mutations_and_public_call(rig):
+    entered, release = asyncio.Event(), asyncio.Event()
+    h = row("h")
+    rig.hooks.state = web.RecoveryState(50, rig.clock - 20)
+    rig.parser.rows = [h]
+    rig.parser.read_snapshot.return_value = row("live", raw_text="edited")
+
+    async def buffered():
+        obs = rig.parser.edges[-1]
+        obs.events.extend(
+            [h, web.Edit("live", 201), web.Recall("live", 202), row("live", 200)]
+        )
+        entered.set()
+        await release.wait()
+
+    rig.parser.during_history = buffered
+    src = rig.source()
+    start = asyncio.create_task(src.start(rig.channel, rig.callbacks))
+    await entered.wait()
+    concurrent = asyncio.create_task(
+        src.backfill(last_watermark_ms=50, recovered_at_ms=rig.clock)
+    )
+    await asyncio.sleep(0)
+    assert not concurrent.done() and not rig.callbacks.mock_calls and not rig.statuses
+    release.set()
+    await asyncio.gather(start, concurrent)
+    await rig.parser.feed(web.Edit("live", 199))
+    assert [c[0] for c in rig.callbacks.mock_calls] == [
+        "on_message",
+        "on_message",
+        "on_edit",
+        "on_recall",
+    ]
+    assert len(rig.parser.requests) == 1
+
+
+async def test_history_callback_failure_retries_without_premature_online(rig):
+    recovered = rig.clock
+    rig.hooks.state = web.RecoveryState(1, recovered - 3_600_000)
+    rig.parser.rows = [row("a"), row("b")]
+
+    async def transient_failure(message):
+        assert not rig.statuses
+        if message.native_msg_id == "b" and rig.clock == recovered:
+            rig.clock += 10_000
+            raise ValueError(SECRET)
+
+    rig.callbacks.on_message.side_effect = transient_failure
+    await rig.start()
+    assert [
+        c.args[0].native_msg_id for c in rig.callbacks.on_message.await_args_list
+    ] == ["a", "b", "b"]
+    assert rig.parser.requests == [(1, recovered)] and rig.statuses == [ONLINE]
+    assert rig.hooks.states[0].occurred_at_ms == recovered and not rig.hooks.skips
+
+
+async def test_identifier_completion_and_controlled_empty_card_edit(rig):
+    good = row("id", msg_type="CARD", card_title="valid")
+    rig.parser.read_snapshot.side_effect = [
+        good,
+        replace(good, sender_id=""),
+        replace(good, card_title=""),
+    ]
+    await rig.start()
+    await rig.parser.feed(
+        replace(good, native_msg_id="", reference="opaque", sender_name=""),
+        row("incomplete", sender_id=""),
+        web.Edit("id", 123),
+    )
+    assert [c.args[1] for c in rig.parser.read_snapshot.await_args_list] == [
+        "opaque",
+        "incomplete",
+        "id",
+    ]
+    assert (
+        rig.callbacks.on_message.await_count == 1 and not rig.callbacks.on_edit.called
+    )
+    assert len(rig.hooks.errors) == 2 and rig.hooks.errors[-1] == "empty_edited_card"
+
+
+@pytest.mark.parametrize("health", ["qr_login", "expired", "disconnected"])
+async def test_heartbeat_and_three_retries(rig, health):
+    await rig.start()
+    assert (
+        rig.channel.heartbeat_interval_sec == 30 and rig.parser.probe.await_count == 1
+    )
+    since = rig.clock
+    rig.parser.probe.return_value = health
+    rig.heartbeat.put_nowait(True)
+    await until(lambda: OFFLINE in rig.statuses)
+    assert rig.statuses == [ONLINE, RECONNECT, OFFLINE]
+    assert rig.waits == [10.0] * 3 and len(rig.sessions) == 4
+    assert [s.offline_since_ms for s in rig.hooks.states[1:]] == [since, since]
+
+
+async def test_container_deadline_and_reset(rig):
+    await rig.start()
+    probes = rig.parser.probe
+    probes.return_value = "container_missing"
+    rig.heartbeat.put_nowait(True)
+    await until(lambda: probes.await_count >= 3)
+    rig.elapsed = 59.999
+    count = probes.await_count
+    await until(lambda: probes.await_count > count)
+    assert rig.statuses == [ONLINE]
+    probes.return_value = "ready"
+    count = probes.await_count
+    await until(lambda: probes.await_count > count)
+    rig.elapsed, rig.clock = 100.0, 4_100_000
+    probes.return_value = "container_missing"
+    rig.heartbeat.put_nowait(True)
+    await until(lambda: probes.await_count > count + 2)
+    rig.elapsed = 159.999
+    count = probes.await_count
+    await until(lambda: probes.await_count > count)
+    assert rig.statuses == [ONLINE]
+    rig.elapsed = 160
+    await until(lambda: RECONNECT in rig.statuses)
+    assert rig.hooks.states[1].offline_since_ms == 4_100_000
+
+
+@pytest.mark.parametrize("rss", [800_000_000, 800_000_001])
+async def test_memory_restart_waits_for_callback(rig, rss):
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def busy(message):
+        entered.set()
+        await release.wait()
+
+    rig.callbacks.on_message.side_effect = busy
+    await rig.start()
+    rig.parser.edges[-1].events.append(row())
+    await entered.wait()
+    rig.probe.rss.side_effect = [rss, 0]
+    rig.mem_tick.put_nowait(True)
+    await until(lambda: rig.probe.rss.await_count >= 2)
+    assert len(rig.sessions) == 1 and not rig.sessions[0].close.called
+    rig.clock += 1
+    release.set()
+    if rss > 800_000_000:
+        await until(lambda: rig.statuses == [ONLINE, RECONNECT, ONLINE])
+        assert len(rig.sessions) == 2 and rig.sessions[0].close.await_count == 1
+        assert len(rig.parser.requests) == 1
+    else:
+        await rig.parser.feed()
+        assert len(rig.sessions) == 1 and rig.statuses == [ONLINE]
+
+
+async def test_exclusion_and_failed_exit_quarantine(rig, tmp_path):
+    src = await rig.start()
+    with pytest.raises(web.SourceError, match="already_running"):
+        await src.start(rig.channel, rig.callbacks)
+    alias = replace(
+        rig.channel, auth_profile_path=str(tmp_path / "alias" / ".." / "profile")
+    )
+    with pytest.raises(web.SourceError, match="profile_in_use"):
+        await rig.source().start(alias, rig.callbacks)
+    rig.sessions[0].close.side_effect = RuntimeError(URL + SECRET)
+    rig.probe.rss.return_value = 800_000_001
+    rig.mem_tick.put_nowait(True)
+    await until(lambda: OFFLINE in rig.statuses)
+    assert rig.hooks.states[-1].reason == "browser_exit_unconfirmed"
+    with pytest.raises(web.SourceError, match="profile_in_use"):
+        await rig.source().start(alias, rig.callbacks)
+    assert len(rig.sessions) == 1
+
+
+async def test_public_error_chain_and_no_disclosure(rig, caplog):
+    rig.parser.open_chat.side_effect = RuntimeError(URL + SECRET + "<html>")
+    with pytest.raises(web.SourceError) as exc:
+        await rig.start()
+    assert exc.value.__context__ is exc.value.__cause__ is None
+    assert rig.waits == [10] * 3 and rig.statuses == [RECONNECT, OFFLINE]
+    assert all(s.close.await_count == 1 for s in rig.sessions)
+    rig.parser.open_chat.side_effect = None
+    src = await rig.start()
+    rig.parser.during_history = AsyncMock(side_effect=ValueError(SECRET))
+    with pytest.raises(web.SourceError) as failure:
+        await src.backfill(last_watermark_ms=1, recovered_at_ms=1000)
+    assert failure.value.__cause__ is failure.value.__context__ is None
+    for token in (URL, SECRET, "<html>", rig.channel.auth_profile_path):
+        assert (
+            token
+            not in str(exc.value)
+            + str(failure.value)
+            + repr(rig.hooks.states)
+            + caplog.text
+        )
+
+
+class Gone(Exception):
+    pass
+
+
+class Process:
+    def __init__(self, pid, args, rss):
+        self.pid = pid
+        self.args = args
+        self.size = rss
+        self.born = float(pid)
+        self.descendants = []
+
+    def cmdline(self):
+        return self.args
+
+    def children(self, *, recursive):
+        assert recursive is True
+        return self.descendants
+
+    def memory_info(self):
+        return SimpleNamespace(rss=self.size)
+
+    def create_time(self):
+        return self.born
+
+    def is_running(self):
+        return True
+
+
+async def test_default_driver_root_and_rss(rig, monkeypatch, tmp_path):
+    calls = []
+    parent = Process(1, [], 999)
+    root = Process(10, [], 400_000_000)
+    child = Process(11, [], 400_000_000)
+    root.descendants = [child, child]
+    process_map = {10: root}
+
+    def proc(pid=None):
+        if pid is None:
+            return parent
+        if pid not in process_map:
+            raise Gone()
+        return process_map[pid]
+
+    monkeypatch.setattr(
+        web, "_psutil", SimpleNamespace(Process=proc, NoSuchProcess=Gone)
+    )
+
+    async def close():
+        calls.append("context.close")
+        process_map.pop(10)
+
+    context = SimpleNamespace(
+        pages=[], new_page=AsyncMock(return_value=rig.page), close=close
+    )
+
+    async def launch(directory, *, headless, args):
+        assert directory == (tmp_path / "profile").resolve() and headless is True
+        calls.append("launch")
+        root.args = [args[0], f"--user-data-dir={directory}"]
+        child.args = [*root.args, "--type=renderer"]
+        parent.descendants = [
+            child,
+            Process(12, [args[0], f"--user-data-dir={tmp_path}"], 999),
+            Process(13, ["--other", root.args[1]], 999),
+            root,
+        ]
+        return context
+
+    async def stop_driver():
+        calls.append("driver.stop")
+
+    driver = SimpleNamespace(
+        chromium=SimpleNamespace(launch_persistent_context=launch), stop=stop_driver
+    )
+    monkeypatch.setattr(
+        async_api,
+        "async_playwright",
+        lambda: SimpleNamespace(start=AsyncMock(return_value=driver)),
+    )
+    src = await rig.start(sessions=None, memory=None)
+    identity = web.RootProcess(10, 10)
+    assert await web.PsutilMemoryProbe().rss(identity) == 800_000_000
+    root.born += 1
+    with pytest.raises(Exception, match="browser_io_failed") as error:
+        await web.PsutilMemoryProbe().rss(identity)
+    assert error.value.__cause__ is error.value.__context__ is None
+    assert not rig.sessions
+    await src.stop()
+    assert calls == ["launch", "context.close", "driver.stop"]
+
+
+async def test_default_probe_ambiguous_root_and_permissions(monkeypatch, tmp_path):
+    args = ["--tag", f"--user-data-dir={tmp_path}"]
+    parent = Process(1, [], 0)
+    parent.descendants = [Process(n, args, 1) for n in (10, 11)]
+    monkeypatch.setattr(
+        web, "_psutil", SimpleNamespace(Process=lambda: parent, NoSuchProcess=Gone)
+    )
+    with pytest.raises(web.SourceError, match="ambiguous_browser_root"):
+        web._find_root(tmp_path, "--tag")
+
+    def denied(*args):
+        raise PermissionError(SECRET)
+
+    monkeypatch.setattr(web._psutil, "Process", denied)
+    with pytest.raises(Exception, match="browser_io_failed") as exc:
+        await web.PsutilMemoryProbe().rss(web.RootProcess(1, 1))
+    assert exc.value.__cause__ is exc.value.__context__ is None
+    assert SECRET not in repr(exc.value)
+
+
+def png():
+    with io.BytesIO() as stream:
+        Image.new("RGB", (2, 2)).save(stream, format="PNG")
+        return stream.getvalue()
+
+
+async def test_stop_during_default_driver_handshake(monkeypatch, rig):
+    entered, release = asyncio.Event(), asyncio.Event()
+    driver = SimpleNamespace(
+        stop=AsyncMock(),
+        chromium=SimpleNamespace(launch_persistent_context=AsyncMock()),
+    )
+
+    async def handshake():
+        entered.set()
+        await release.wait()
+        return driver
+
+    monkeypatch.setattr(
+        async_api, "async_playwright", lambda: SimpleNamespace(start=handshake)
+    )
+    src = rig.source(sessions=None)
+    task = asyncio.create_task(src.start(rig.channel, rig.callbacks))
+    await asyncio.wait_for(entered.wait(), 2)
+    task.cancel()
+    await asyncio.sleep(0)
+    release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    driver.stop.assert_awaited_once()
+    driver.chromium.launch_persistent_context.assert_not_awaited()
+    assert not rig.statuses
+    await rig.start()
+
+
+class JournalHooks(Hooks):
+    """Composition fixture: durability and administrator outbox share a SQLite transaction."""
+
+    def __init__(self, path):
+        super().__init__()
+        self.path = path
+        self.store = SQLiteRepositoryStore(path)
+
+    async def read(self, source):
+        async with self.store.transaction() as repo:
+            channel = await repo.get_source(source)
+        async with open_database(self.path) as db:
+            ranges = await db.execute_fetchall(
+                "SELECT value, updated_at_ms FROM system_meta WHERE key LIKE ? ORDER BY value",
+                ("skip/" + source + "/%",),
+            )
+        return web.RecoveryState(
+            channel.last_watermark_ms, channel.offline_since_ms, tuple(ranges)
+        )
+
+    async def session_changed(self, change):
+        async with self.store.transaction() as repo:
+            before = await repo.get_source(change.source_id)
+            await repo.record_session_change(
+                source_id=change.source_id,
+                account_id="",
+                from_status=before.session_status,
+                to_status=change.to_status,
+                offline_since_ms=change.offline_since_ms,
+                reason=change.reason,
+                created_at_ms=change.occurred_at_ms,
+            )
+        self.states.append(change)
+
+    async def has_message(self, source, mid):
+        async with self.store.transaction() as repo:
+            return await repo.find_native_message(source, mid) is not None
+
+    async def checkpoint_ingested(self, source, mid):
+        async with self.store.transaction() as repo:
+            message = await repo.find_native_message(source, mid)
+            channel = await repo.get_source(source)
+            if message and channel.last_watermark_ms < message.source_created_ms:
+                await repo.record_ingestion(
+                    source,
+                    source_created_ms=message.source_created_ms,
+                    ingested_at_ms=message.ingested_at_ms,
+                )
+
+    async def backfill_skipped(self, source, start, end):
+        key = f"skip/{source}/{start}"
+        async with open_database(self.path) as db:
+            await db.execute("BEGIN IMMEDIATE")
+            cursor = await db.execute(
+                "INSERT OR IGNORE INTO system_meta(key,value,updated_at_ms) VALUES (?,?,?)",
+                (key, start, end),
+            )
+            if cursor.rowcount == 1:
+                await db.execute(
+                    "INSERT INTO pending_alerts(created_at_ms,redacted_text) VALUES (?,?)",
+                    (end, f"BACKFILL_SKIPPED {start} {end}"),
+                )
+            else:
+                await db.execute(
+                    "UPDATE system_meta SET updated_at_ms=MAX(updated_at_ms,?) WHERE key=?",
+                    (end, key),
+                )
+            await db.commit()
+
+
+async def configure(rig, path, *, offline=None, watermark=0):
+    hooks = JournalHooks(path)
+    rig.channel = replace(
+        rig.channel,
+        own_account_ids=("own",),
+        offline_since_ms=offline,
+        last_watermark_ms=watermark,
+    )
+    async with hooks.store.transaction() as repo:
+        await repo.save_source_config(rig.channel)
+        await repo.save_customer(
+            Customer(
+                customer_id="c",
+                customer_name="C",
+                status=EnableStatus.ENABLED,
+                created_at_ms=0,
+                updated_at_ms=0,
+            )
+        )
+        for rule_id, white, black in [
+            ("white", ("author",), ()),
+            ("black", (), ("blocked",)),
+        ]:
+            target = ForwardTarget(
+                target_id=rule_id,
+                sender_type=SenderType.FEISHU_APP_BOT,
+                sender_account_id="bot",
+            )
+            await repo.save_rule(
+                ForwardRule(
+                    rule_id=rule_id,
+                    customer_id="c",
+                    source_id="source",
+                    targets=(target,),
+                    dispatch_mode=DispatchMode.PARALLEL,
+                    effective_start_time_ms=1,
+                    rule_updated_at_ms=1,
+                    speaker_whitelist=white,
+                    speaker_blacklist=black,
+                    include_keywords=("BTC",),
+                )
+            )
+    return hooks
+
+
+async def test_wal_long_outage_then_cold_recovery(rig, tmp_path):
+    with TemporaryDirectory(dir=tmp_path) as folder:
+        path = Path(folder) / "recovery.db"
+        since, end = rig.clock - 3_900_000, rig.clock
+        hooks = await configure(rig, path, offline=since, watermark=1)
+        ingest = IngestionService(hooks.store, record_skip=Mock())
+        callbacks = AsyncMock()
+        callbacks.on_message.side_effect = ingest.on_message
+        rows = [row(str(i), since + i) for i in range(19)] + [row("last", end)]
+        rig.parser.rows = rows
+        src = await rig.start(recovery=hooks, callbacks=callbacks)
+        await rig.parser.feed(*rows)
+        await src.stop()
+        async with open_database(path) as db:
+            assert await db.execute_fetchall("PRAGMA journal_mode") == [("wal",)]
+            assert await db.execute_fetchall("PRAGMA foreign_keys") == [(1,)]
+            assert await db.execute_fetchall(
+                "SELECT COUNT(*) FROM source_messages"
+            ) == [(0,)]
+            assert await db.execute_fetchall("SELECT COUNT(*) FROM delivery_tasks") == [
+                (0,)
+            ]
+            assert await db.execute_fetchall(
+                "SELECT redacted_text FROM pending_alerts"
+            ) == [(f"BACKFILL_SKIPPED {since} {end}",)]
+        assert not callbacks.mock_calls and not rig.parser.requests
+        reopened = JournalHooks(path)
+        assert (await reopened.read("source")).last_watermark_ms == 1
+        await reopened.session_changed(
+            web.SessionChange("source", RECONNECT, "lost", end + 1, end + 1)
+        )
+        rig.clock = end + 300
+        rig.parser.rows = [*rows, row("fresh", end + 200)]
+        src = await rig.start(recovery=reopened, callbacks=callbacks)
+        await rig.parser.feed(*rows)
+        await src.stop()
+        assert rig.parser.requests == [(1, rig.clock)]
+        assert callbacks.on_message.await_count == 1
+        async with open_database(path) as db:
+            assert await db.execute_fetchall("SELECT msg_uid FROM source_messages") == [
+                ("source:fresh",)
+            ]
+            assert await db.execute_fetchall("SELECT COUNT(*) FROM delivery_tasks") == [
+                (2,)
+            ]
+            assert await db.execute_fetchall("SELECT COUNT(*) FROM pending_alerts") == [
+                (1,)
+            ]
+        assert (await reopened.read("source")).last_watermark_ms == end + 200
+    assert not list(tmp_path.iterdir())
+
+
+async def test_stop_drains_started_callback_and_preserves_cancellation(rig):
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def callback(msg):
+        entered.set()
+        await release.wait()
+
+    rig.callbacks.on_message.side_effect = callback
+    src = await rig.start()
+    rig.parser.edges[-1].events.append(row())
+    await entered.wait()
+    stopping = asyncio.create_task(src.stop())
+    await asyncio.sleep(0)
+    assert not stopping.done() and not rig.sessions[0].close.called
+    release.set()
+    await stopping
+    assert rig.statuses == [ONLINE] and rig.sessions[0].close.await_count == 1
+    cancelled = asyncio.CancelledError("cancelled handshake")
+    rig.parser.open_chat.side_effect = cancelled
+    with pytest.raises(asyncio.CancelledError) as failure:
+        await rig.start()
+    assert failure.value is cancelled and rig.sessions[1].close.await_count == 1
+    rig.parser.open_chat.side_effect = None
+    await rig.start()
+
+
+async def test_untrusted_http_and_screenshot_provider(rig):
+    img = web.DOMImage(url="https://external.invalid/secret", mode="http")
+    handle = SimpleNamespace(screenshot=AsyncMock(return_value=png()))
+    shot = web.DOMImage(url=URL, mode="screenshot", element=handle)
+
+    async def browser(*, orig_url, data):
+        assert await data() == png()
+        return web.ImageAsset(orig_url="opaque", local_path="cached", status="ok")
+
+    rig.media.from_browser.side_effect = browser
+    await rig.start()
+    await rig.parser.feed(row(msg_type="RICH", images=(img, shot)))
+    msg = rig.callbacks.on_message.await_args.args[0]
+    assert [a.status for a in msg.image_assets] == ["failed", "ok"]
+    handle.screenshot.assert_awaited_once_with(type="png")
+    rig.media.fetch_http.assert_not_awaited()
+    rig.page.context.cookies.assert_not_awaited()
+
+
+async def test_public_backfill_concurrency_and_cancelled_call_releases_lock(rig):
+    src = await rig.start()
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def block():
+        entered.set()
+        await release.wait()
+
+    rig.parser.during_history = block
+    kwargs = dict(last_watermark_ms=42, recovered_at_ms=rig.clock)
+    first = asyncio.create_task(src.backfill(**kwargs))
+    await entered.wait()
+    calls = [asyncio.create_task(src.backfill(**kwargs)) for _ in range(3)]
+    await asyncio.sleep(0)
+    assert len(rig.parser.requests) == 1
+    first.cancel("caller_cancelled")
+    with pytest.raises(asyncio.CancelledError, match="caller_cancelled"):
+        await first
+    release.set()
+    await asyncio.gather(*calls)
+    assert rig.parser.requests == [(42, rig.clock)] * 2
+
+
+async def test_real_services_format_filter_edit_recall_and_media(rig, tmp_path, caplog):
+    with TemporaryDirectory(dir=tmp_path) as folder:
+        path = Path(folder) / "messages.db"
+        hooks = await configure(rig, path)
+        sender = AsyncMock()
+        sender.capabilities = SenderCapabilities(
+            supports_single_bubble_mixed=True,
+            supports_image_upload=True,
+            supports_recall=True,
+            supports_inline_edit=True,
+        )
+        sender.send.return_value = "remote"
+        options = dict(
+            resolve_sender=lambda target: sender,
+            clock_ms=lambda: 1_000,
+            alerts=AlertService(hooks.store, primary=AsyncMock(), fallback=AsyncMock()),
+        )
+        skipped = []
+        ingest = IngestionService(hooks.store, record_skip=skipped.append)
+        mutations = MutationService(hooks.store, **options)
+        callbacks = SimpleNamespace(
+            on_message=ingest.on_message,
+            on_edit=mutations.on_edit,
+            on_recall=mutations.on_recall,
+        )
+
+        async def stored(mid):
+            async with hooks.store.transaction() as repo:
+                msg = await repo.find_native_message("source", mid)
+                return msg, (await repo.tasks_for_message(msg.msg_uid) if msg else [])
+
+        wire, sleeps = [], []
+
+        def respond(req):
+            wire.append(req)
+            return httpx.Response(
+                403 if req.url.path == "/fail" else 200, content=png()
+            )
+
+        async def delay(seconds):
+            sleeps.append(seconds)
+
+        async def evaluate(script, arg=None):
+            if arg is None:
+                return "UA"
+            assert arg["credentials"] == "include" and 'redirect: "error"' in script
+            return base64.b64encode(png()).decode()
+
+        rig.page.evaluate = evaluate
+        photos = (
+            web.DOMImage(url=URL),
+            web.DOMImage(url="https://feed.invalid/fail?token=" + SECRET),
+            web.DOMImage(url="blob:https://feed.invalid/123", mode="fetch"),
+        )
+        rich = row("rich", msg_type="RICH", images=photos)
+        async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+            media = MediaManager(
+                client=client, cache_dir=Path(folder) / "cache", sleep=delay
+            )
+            src = await rig.start(recovery=hooks, media=media, callbacks=callbacks)
+            await rig.parser.feed(
+                rich,
+                row("quote", msg_type="QUOTE", quoted_text=None),
+                row(
+                    "card",
+                    msg_type="CARD",
+                    card_title="BTC",
+                    card_link="https://a.invalid",
+                ),
+                row("empty", msg_type="CARD"),
+                row("file", stamp=10_000, msg_type="FILE"),
+                row("url", msg_type=MessageType.LINK),
+                row(
+                    "photo", msg_type=MessageType.IMAGE, raw_text="", images=photos[:1]
+                ),
+                row("blk", sender_id="blocked"),
+                row("other", sender_id="other"),
+                row("own", stamp=20_000, sender_id="own"),
+                row("lower", raw_text="btc"),
+                row("dup", stamp=150),
+                row("dup", stamp=150),
+            )
+            msg, tasks = await stored("rich")
+            assert msg.msg_type == MessageType.MIXED and msg.raw_text == rich.raw_text
+            assert [a.status for a in msg.image_assets] == [
+                "ok",
+                "failed",
+                "ok",
+            ] and len(tasks) == 2
+            assert [r.url.path for r in wire] == [
+                "/live",
+                "/fail",
+                "/fail",
+                "/fail",
+                "/live",
+            ]
+            assert all(
+                r.headers["cookie"] == "sid=" + SECRET
+                and r.headers["referer"] == URL
+                and r.headers["user-agent"] == "UA"
+                for r in wire
+            )
+            assert sleeps == [2, 2] and SECRET not in caplog.text + repr(
+                msg.image_assets
+            )
+            assert skipped == ["empty_card_skipped", "attachment_skipped"]
+            assert (await stored("quote"))[
+                0
+            ].raw_text == "【引用消息】[原消息为非文本内容]\n\n" + rich.raw_text
+            assert (await stored("card"))[
+                0
+            ].raw_text == "【BTC】\n原文链接：https://a.invalid"
+            assert (await stored("url"))[0].raw_text == rich.raw_text
+            assert (await stored("url"))[0].msg_type == MessageType.LINK
+            assert (await stored("photo"))[0].msg_type == MessageType.IMAGE
+            for mid in ("empty", "file", "own"):
+                assert await stored(mid) == (None, [])
+            assert not (await stored("blk"))[1] and not (await stored("lower"))[1]
+            assert [t.target_id for t in (await stored("other"))[1]] == ["black"]
+            assert (await hooks.read("source")).last_watermark_ms == 150
+            rig.parser.read_snapshot.return_value = replace(rich, raw_text="BTC edited")
+            await rig.parser.feed(web.Edit("rich", 160))
+            edited = (await stored("rich"))[0]
+            assert (
+                edited.image_assets == msg.image_assets
+                and edited.source_state == SourceState.EDITED
+            )
+            assert edited.raw_text == "BTC edited" and len(wire) == 5
+            rig.parser.read_snapshot.return_value = row("card", msg_type="CARD")
+            await rig.parser.feed(web.Edit("card", 170))
+            assert (
+                hooks.errors == ["empty_edited_card"]
+                and (await stored("card"))[0].source_state == SourceState.ACTIVE
+            )
+            rig.parser.read_snapshot.return_value = row(
+                "card", msg_type="CARD", card_summary="BTC summary"
+            )
+            await rig.parser.feed(web.Edit("card", 175))
+            card = (await stored("card"))[0]
+            assert (card.msg_type, card.raw_text) == (
+                MessageType.CARD_DOWNGRADED,
+                "BTC summary",
+            )
+            rig.parser.read_snapshot.return_value = row(
+                "quote", msg_type="QUOTE", quoted_text="ref", raw_text="BTC new"
+            )
+            await rig.parser.feed(
+                web.Edit("quote", 180), web.Recall("quote", 181), web.Edit("quote", 179)
+            )
+            quote, tasks = await stored("quote")
+            assert (
+                quote.msg_type == MessageType.QUOTE_DOWNGRADED
+                and quote.raw_text == "【引用消息】ref\n\nBTC new"
+            )
+            assert quote.source_state == SourceState.RECALLED and all(
+                t.status == DeliveryStatus.CANCELLED for t in tasks
+            )
+            await Dispatcher(hooks.store, **options).dispatch_due()
+            delivered = [c.args[1] for c in sender.send.await_args_list]
+            sent_rich = [m for m in delivered if m.native_msg_id == "rich"]
+            assert len(sent_rich) == 2 and all(
+                m.raw_text == "BTC edited" for m in sent_rich
+            )
+            assert all(
+                [a.status for a in m.image_assets] == ["ok", "ok"] for m in sent_rich
+            )
+            assert all("失败" not in m.raw_text for m in delivered)
+            rig.parser.read_snapshot.return_value = row(
+                "rich", msg_type="RICH", raw_text="BTC no images"
+            )
+            await rig.parser.feed(web.Edit("rich", 190))
+            edited = (await stored("rich"))[0]
+            assert edited.msg_type == MessageType.TEXT and edited.image_assets == ()
+            await src.stop()
+            assert not client.is_closed
+    assert not list(tmp_path.iterdir())

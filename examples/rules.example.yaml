@@ -1,0 +1,57 @@
+# 从 fwd_runtime/config 读取本文件。首次使用前替换所有演示 ID 和登录目录。
+# apply 按全量快照同步，省略数据库中已有的客户、源或规则会将其停用。
+customers:
+  - customer_id: customer_demo
+    customer_name: 演示客户
+    status: ENABLED
+
+sources:
+  - source_id: feishu_source_demo
+    source_type: FEISHU_CHAT
+    # 19 位占位值。实际填写飞书网页版源会话 ID，并始终使用引号。
+    target_endpoint: "1000000000000000001"
+    auth_profile_path: ../profiles/feishu_source
+    # 示例为专用发送小号的占位 ID。补入源会话中其他自有发送账号的实际 ID。
+    own_account_ids: ["2000000000000000001"]
+
+rules:
+  - rule_id: app_bot_rule_demo
+    customer_id: customer_demo
+    source_id: feishu_source_demo
+    # 白名单非空时只允许名单内的发言人。多个包含词满足任一个即可。
+    speaker_whitelist: [YOUR_ALLOWED_SPEAKER_ID]
+    include_keywords: [BTC, ETH]
+    exclude_keywords: [广告]
+    allow_image: true
+    dispatch_mode: PARALLEL
+    targets:
+      - target_id: app_bot_demo
+        sender_type: FEISHU_APP_BOT
+        sender_account_id: ""
+
+  - rule_id: webhook_rule_demo
+    customer_id: customer_demo
+    source_id: feishu_source_demo
+    # 白名单留空时允许黑名单以外的发言人。关键词按大小写精确匹配。
+    speaker_whitelist: []
+    speaker_blacklist: [YOUR_BLOCKED_SPEAKER_ID]
+    exclude_keywords: [广告]
+    allow_image: false
+    dispatch_mode: PARALLEL
+    targets:
+      - target_id: webhook_demo
+        sender_type: FEISHU_WEBHOOK
+        sender_account_id: ""
+
+  - rule_id: real_account_rule_demo
+    customer_id: customer_demo
+    source_id: feishu_source_demo
+    # 同账号按顺序发送。图文优先单气泡，并将正文放在图片之前。
+    include_keywords: [BTC]
+    allow_image: true
+    dispatch_mode: SERIAL_SAFE
+    serial_interval_ms: 1500
+    targets:
+      - target_id: real_account_demo
+        sender_type: FEISHU_REAL_ACCOUNT
+        sender_account_id: real_sender_demo

@@ -1,0 +1,61 @@
+# AGENTS.md — 情报与消息自动转发系统（V1）
+
+> **最高铁律：每次在你做任何修改之前，有问题先问我，严禁猜测。**
+
+## 1. 规格文档单一真相（Source of Truth）
+
+在编写、修改或审查任何代码前，必须先查阅 `docs/sdd/` 目录下的锁定文档，并严格遵守以下优先级（上位文档约束下位实现）：
+
+1. `docs/sdd/constitution.md` — **项目宪法**：跨版本全局技术栈、架构约束、质量、安全与编码规范（最高技术红线）。
+2. `docs/sdd/spec.md` — **业务规格**：系统“要做什么”、确定性业务规则（`BR-01` 至 `BR-07`）与验收标准（`AC-01` 至 `AC-13`）（最高业务真相）。
+3. `docs/sdd/plan.md` — **技术方案**：系统分层架构、SQLite 表结构与索引、CLI 契约、时序图与追溯矩阵。
+4. `docs/sdd/tasks.md` — **原子任务清单**：`Task 1` 至 `Task 28` 的依赖顺序、文件边界与验收命令。
+5. `docs/sdd/validate-checklist.md` — **执行规约与验收清单**：Step 6 执行纪律与 Step 7 人工逐条对照验收表。
+
+> **历史文档隔离红线**：
+> - `docs/product/` 目录下的 Discovery 与历史 PRD 文档**仅作人类产品背景归档**，其中可能包含已被后续澄清修订或淘汰的旧设定。编码、重构与编写测试时**严禁**将其作为实现依据，一切业务规则与技术细节均以 `docs/sdd/` 为唯一真相。
+> - `docs/samples/` 目录仅用于存放真实抓包与脱敏网页结构样本，供 `Task 24` 至 `Task 26` 解析实现参考。
+
+## 2. SDD 工程流程与绝对红线
+
+本项目严格采用 SDD 七步工程法开发，当前处于 **Step 6（Implement）** 阶段，严禁越界：
+
+| 阶段 | 你的职责 | 绝对红线（触犯即停手报告） |
+| :--- | :--- | :--- |
+| **Step 1-3** (`constitution`/`spec`) | 只读遵循；发现业务漏洞时不得私自修改，须立即暂停并提请人类回退至 Clarify 修订 `spec.md` | 严禁在代码中擅自更改 `spec.md` 的功能范围、业务规则或验收标准 |
+| **Step 4** (`plan.md`) | 严格按既定架构、表结构、索引和组件选型实现 | 严禁偏离 `plan.md`（如偷偷引入 Redis、SQLAlchemy、Celery 或未声明的第三方库） |
+| **Step 5** (`tasks.md`) | 按 DAG 依赖逐条执行，一次仅执行当前指定的 1 个 Task | 严禁单次任务修改超过 3 个文件（按 `tasks.md` 严格控制在 1 至 2 个文件）；严禁引入循环依赖 |
+| **Step 6** (`Implement`) | 写代码 -> 写测试 -> 跑通静态检查与测试 -> 自纠错 -> 提交独立 Commit | 严禁跳过测试、删改断言或放宽 Lint/类型规则强行提交 |
+| **Step 7** (`Validate`) | 提供全量回归测试证据与 PR Diff 供人类对照 `spec.md` 审查 | 严禁仅以“代码能跑”代替逐条对照 `spec.md`；严禁跳过人工审查直接合并；验收通过后归档报告至 `validated/` |
+
+## 3. 本项目技术基线与目录边界
+
+- **运行环境与技术栈**：Linux（4 核 4G 6M 基准）、Python 3.11+（`asyncio`）、`uv`、SQLite 3（WAL 模式、`foreign_keys=ON`、`busy_timeout=5000`）、`aiosqlite`、`httpx`、`websockets`、`playwright`（Chromium 无头）、`Pillow`、`pydantic` v2、`typer`、`aiosmtplib`、`psutil`、`structlog`。
+- **六边形分层目录**（严禁跨层污染）：
+  - `src/fwd/domain/`：纯业务逻辑，**严禁导入任何外部 I/O 库**（`aiosqlite` / `httpx` / `playwright` 等）。
+  - `src/fwd/ports/`：抽象 `Protocol` 接口定义。
+  - `src/fwd/application/`：业务编排、状态机、热加载、重试、告警聚合与定时维护。
+  - `src/fwd/adapters/`：SQLite、媒体抓取、源采集器、下游投递器（`feishu_app_bot` / `feishu_webhook` / `feishu_real_acct`）与告警发送器。
+  - `src/fwd/cli/`：`fwd-cli` 运维命令入口（采用 `rules.yaml` 声明式配置同步）。
+- **物理隔离红线**：`src/fwd/adapters/alerts/` 必须与业务投递通道彻底解耦，**严禁读取 `forward_rules` 表**。
+
+## 4. 高频易错业务红线（编码时重点自检）
+
+1. **关键词严格字面匹配**：严格区分大小写，严禁调用 `.lower()` 或 `.casefold()`，严禁做同义词联想；包含词优先级严格高于排除词；不做图片 OCR。
+2. **客户绝对静默原则**：采集掉线、图片下载失败、投递死信、同步撤回失败等任何异常，**严禁向任何下游客户群发送报错或占位文字**（如 `[原图下载失败]`），仅通知管理员。
+3. **停用客户重放保护**：客户处于 `DISABLED` 时禁止一切自动操作；`fwd-cli replay` 强行重放已停用客户死信必须校验 `--force-disabled` 并完成两轮交互确认。
+4. **凭据零明文与 SQL 安全**：所有 Cookie、Token、Webhook 敏感段、SMTP 密码必须走 `domain/masking.py` 脱敏（长度大于 8 位保留前 4 后 4、小于等于 8 位全替换为 `****`），严禁明文入日志或告警；所有 SQL 必须使用参数化查询，严禁字符串拼接；生产代码严禁遗留裸 `print()`。
+5. **外部网页结构严禁臆造**：编写 `Task 24` 至 `Task 26`（小众网页接口/DOM 监听、飞书网页版选择器）前，若 `docs/samples/` 中缺少真实抓包或 HTML 样本，必须先停下来向我索要，严禁凭空猜测选择器或字段名。
+
+## 5. 标准执行与验证命令
+
+每次完成单个 Task 提交前，必须全部零报错通过以下命令：
+
+```bash
+uv run ruff check .
+uv run mypy src
+uv run pytest -v
+```
+
+- **提交规范**：严格遵循 Conventional Commits（如 `feat(domain): implement keyword filter engine [Task 6]`），每个 Task 对应 1 个独立 Commit。
+- **单步汇报格式**：每个 Task 完成后必须停下来等待确认，并简明汇报：1）修改的文件清单；2）`ruff` / `mypy` / `pytest` 运行结果；3）Commit Hash；4）若遇需决策的边界问题，清晰列出选项。

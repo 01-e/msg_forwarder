@@ -1,0 +1,48 @@
+[project]
+name = "msg-forwarder"
+version = "0.1.0"
+requires-python = ">=3.11"
+dependencies = [
+    "aiosqlite",
+    "aiosmtplib",
+    "httpx",
+    "pillow",
+    "playwright",
+    "psutil",
+    "pydantic>=2,<3",
+    "pydantic-settings",
+    "pyyaml",
+    "structlog",
+    "typer",
+    "websockets",
+]
+
+[project.scripts]
+fwd-cli = "fwd.cli.main:app"
+
+[dependency-groups]
+dev = [
+    "mypy",
+    "pytest",
+    "pytest-asyncio",
+    "ruff",
+]
+
+[tool.ruff]
+target-version = "py311"
+src = ["src"]
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "I", "T201"]
+
+[tool.mypy]
+python_version = "3.11"
+strict = true
+mypy_path = "src"
+explicit_package_bases = true
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
