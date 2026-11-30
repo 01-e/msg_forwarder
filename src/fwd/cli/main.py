@@ -31,6 +31,7 @@ from importlib import import_module
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from runpy import run_path
+from threading import Thread
 from types import FrameType
 from typing import Annotated, Any, Literal, TextIO, TypeVar, cast
 from urllib.parse import unquote_plus
@@ -44,9 +45,11 @@ from structlog.typing import EventDict, Processor
 
 from fwd.adapters.alerts.admin_feishu import AdminFeishuAlertAdapter
 from fwd.adapters.alerts.admin_smtp import AdminSmtpAlertAdapter, AdminSmtpConfig
+from fwd.adapters.console_snapshot import ConsoleInputs, ConsoleSnapshot
 from fwd.adapters.db.connection import open_database
 from fwd.adapters.db.sqlite_repos import SQLiteMaintenanceStore, SQLiteRepositoryStore
 from fwd.adapters.feishu_dom import feishu_origin, messenger_url, native_id
+from fwd.adapters.local_console import HOST, PORT, start_console, validate_address
 from fwd.adapters.maintenance_io import LocalMaintenanceIO
 from fwd.adapters.media.media_manager import MediaManager
 from fwd.adapters.senders.feishu_app_bot import (
@@ -679,10 +682,15 @@ def _python_deployment(reference: str) -> Deployment:
     return loaded
 
 
-def _settings(db: Path | None) -> Settings:
+def _runtime_env() -> dict[str, str]:
     dotenv = DotEnvSettingsSource(BaseSettings, env_file=".env", case_sensitive=True)
     env = {key: val for key, val in dotenv.env_vars.items() if val is not None}
     env.update(os.environ)
+    return env
+
+
+def _settings(db: Path | None) -> Settings:
+    env = _runtime_env()
     reference = env.get("FWD_DEPLOYMENT")
     if not reference:
         deployment = Deployment()
@@ -696,6 +704,54 @@ def _settings(db: Path | None) -> Settings:
     if deployment.feishu_home_url is None and env.get("FEISHU_WEB_HOME_URL"):
         deployment = replace(deployment, feishu_home_url=env["FEISHU_WEB_HOME_URL"])
     return Settings(db or Path(env.get("FWD_DB_PATH", "forwarder.db")), env, deployment)
+
+
+def _log_path(env: Mapping[str, str]) -> Path:
+    configured = env.get("FWD_LOG_PATH")
+    return Path(configured) if configured else _DEFAULT_LOG_PATH
+
+
+def _console_snapshot(
+    db: Path, env: Mapping[str, str], settings: Settings | None = None,
+) -> ConsoleSnapshot:
+    reference = env.get("FWD_DEPLOYMENT") or None
+    suffix = Path(reference).suffix.lower() if reference else ""
+    kind: Literal["YAML", "PY", "ENV"] = "ENV"
+    state: Literal["ready", "unavailable", "legacy", "environment"] = "environment"
+    deployment = settings.deployment if settings is not None else None
+    if reference and suffix in YAML_SUFFIXES:
+        kind, state = "YAML", "ready"
+        if deployment is None:
+            try:
+                deployment = Deployment(**load_deployment_yaml(Path(reference)))
+            except (ConfigError, OSError, ValueError):
+                state = "unavailable"
+    elif reference:
+        kind, state = "PY", "ready" if deployment is not None else "legacy"
+
+    bindings: list[tuple[SenderType, str]] = []
+    credentials: list[str] = []
+    if deployment is not None:
+        bindings.extend((SenderType.FEISHU_WEBHOOK, alias) for alias, _ in deployment.webhooks)
+        bindings.extend((SenderType.FEISHU_APP_BOT, alias) for alias in deployment.app_bot_destinations)
+        bindings.extend((SenderType.FEISHU_REAL_ACCOUNT, account) for account in deployment.real_accounts)
+        for endpoint in deployment.webhooks.values():
+            credentials.extend((endpoint.webhook_url, endpoint.secret or ""))
+    fallback_target = env.get("FEISHU_DELIVERY_TARGET_ID")
+    if fallback_target and env.get("FEISHU_DELIVERY_WEBHOOK_URL"):
+        bindings.append((SenderType.FEISHU_WEBHOOK, fallback_target))
+    return ConsoleSnapshot(ConsoleInputs(
+        db=db,
+        log=_log_path(env),
+        workdir=Path.cwd(),
+        mode="companion" if settings is not None else "standalone",
+        config_path=reference,
+        config_format=kind,
+        config_state=state,
+        env=env,
+        bindings=tuple(bindings),
+        webhook_credentials=tuple(credentials),
+    ))
 
 
 def _alerts(
@@ -1082,6 +1138,10 @@ async def _serve(settings: Settings) -> None:
 
 
 async def _daemon(settings: Settings) -> None:
+    await _until_signal(_serve(settings))
+
+
+async def _until_signal(operation: Coroutine[Any, Any, None]) -> None:
     loop = asyncio.get_running_loop()
     stopping = asyncio.Event()
     previous = {}
@@ -1092,7 +1152,7 @@ async def _daemon(settings: Settings) -> None:
     try:
         for sig in (signal.SIGINT, signal.SIGTERM):
             previous[sig] = signal.signal(sig, stop)
-        service = asyncio.create_task(_serve(settings))
+        service = asyncio.create_task(operation)
         wait = asyncio.create_task(stopping.wait())
         try:
             done, _ = await asyncio.wait(
@@ -1129,6 +1189,9 @@ def main(
     if ctx.invoked_subcommand == "convert-deployment":
         return
     ctx.call_on_close(configure_logging())
+    if ctx.invoked_subcommand == "console":
+        ctx.obj = db
+        return
     try:
         ctx.obj = _settings(db)
     except ConfigError:
@@ -1170,21 +1233,107 @@ def convert_deployment(
     typer.echo("Deployment YAML saved")
 
 
+async def _open_console_browser(url: str) -> None:
+    logger = structlog.get_logger()
+    if sys.platform.startswith("linux") and not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
+        logger.info("Local console browser unavailable without a graphical session")
+        return
+    try:
+        process = await asyncio.create_subprocess_exec(
+            sys.executable, "-c",
+            "import sys, webbrowser; sys.exit(0 if webbrowser.open(sys.argv[1]) else 1)",
+            url,
+            stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
+        )
+    except (OSError, NotImplementedError):
+        logger.info("Local console browser could not be opened")
+        return
+    try:
+        if await asyncio.wait_for(process.wait(), timeout=3) != 0:
+            logger.info("Local console browser could not be opened")
+    except TimeoutError:
+        logger.info("Local console browser startup timed out")
+    finally:
+        if process.returncode is None:
+            try:
+                process.kill()
+            except ProcessLookupError:
+                pass
+            await process.wait()
+
+
+async def _wait_for_console(worker: Thread) -> None:
+    while worker.is_alive():
+        await asyncio.sleep(0.2)
+    raise RuntimeError("Local console service stopped")
+
+
+async def _serve_local_console(
+    host: str, port: int, open_browser: bool, *, db: Path | None = None,
+    settings: Settings | None = None,
+) -> None:
+    with ExitStack() as shutdown:
+        try:
+            env = settings.env if settings is not None else _runtime_env()
+            path = settings.db if settings is not None else db or Path(env.get("FWD_DB_PATH", "forwarder.db"))
+            view = _console_snapshot(path, env, settings)
+            worker = shutdown.enter_context(start_console(host, port, view))
+        except Exception:
+            if settings is None:
+                raise ConfigError("Cannot start local console. Check the port and bundled assets.") from None
+            structlog.get_logger().warning("Local console could not start; forwarding continues")
+            await _daemon(settings)
+            return
+        url = f"http://{host}:{port}/"
+        typer.echo(f"Local console {url}", err=True)
+        browser = asyncio.create_task(_open_console_browser(url)) if open_browser else None
+        try:
+            if settings is None:
+                await _until_signal(_wait_for_console(worker))
+            else:
+                await _daemon(settings)
+        finally:
+            if browser is not None:
+                await _cancel([browser])
+
+
+ConsolePort = Annotated[int, typer.Option(min=1, max=65535)]
+
+
 @app.command()
-def run(ctx: typer.Context) -> None:
+def console(
+    ctx: typer.Context,
+    host: Annotated[str, typer.Option(help="Loopback address. Only 127.0.0.1 is allowed.")] = HOST,
+    port: ConsolePort = PORT,
+    open_browser: bool = False,
+) -> None:
+    """View the local forwarding snapshot without starting the engine."""
+    try:
+        validate_address(host, port)
+    except ValueError as exc:
+        raise typer.BadParameter(str(exc), param_hint="--host/--port") from None
+    _execute(_serve_local_console(host, port, open_browser, db=cast(Path | None, ctx.obj)))
+
+
+@app.command()
+def run(
+    ctx: typer.Context,
+    console: bool = False,
+    console_port: ConsolePort = PORT,
+    open_browser: bool = False,
+) -> None:
     """Run the forwarding daemon."""
+    if open_browser and not console:
+        raise typer.BadParameter("--open-browser requires --console", param_hint="--open-browser")
     settings = cast(Settings, ctx.obj)
-    configured_path = settings.env.get("FWD_LOG_PATH")
     secrets = [settings.env.get(name, "") for name in _RUNTIME_SECRET_NAMES]
     for endpoint in settings.deployment.webhooks.values():
         secrets.extend((endpoint.webhook_url, endpoint.secret or ""))
-    ctx.call_on_close(
-        configure_logging(
-            log_path=Path(configured_path) if configured_path else _DEFAULT_LOG_PATH,
-            secrets=secrets,
-        )
-    )
-    _execute(_daemon(settings))
+    ctx.call_on_close(configure_logging(log_path=_log_path(settings.env), secrets=secrets))
+    if console:
+        _execute(_serve_local_console(HOST, console_port, open_browser, settings=settings))
+    else:
+        _execute(_daemon(settings))
 
 
 @app.command()
