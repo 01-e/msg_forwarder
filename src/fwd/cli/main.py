@@ -7,6 +7,7 @@ import logging
 import os
 import re
 import signal
+import sys
 import time
 from collections.abc import (
     AsyncGenerator,
@@ -27,6 +28,7 @@ from contextlib import (
 )
 from dataclasses import dataclass, field, replace
 from importlib import import_module
+from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from runpy import run_path
 from types import FrameType
@@ -119,39 +121,96 @@ _SECRET = re.compile(
 _QUERY = re.compile(r"([?&])([^=&\s]+)=([^&#\s\"'<>]*)")
 
 
-def _safe_text(value: str) -> str:
+def _safe_text(value: str, credentials: re.Pattern[str] | None = None) -> str:
     def query(match: re.Match[str]) -> str:
         if _SECRET.search(unquote_plus(match[2])):
             return match[1] + match[2] + "=" + mask_secret(match[3])
         return match[0]
 
-    return mask_text(_QUERY.sub(query, value))
+    masked = mask_text(_QUERY.sub(query, value))
+    if credentials is not None:
+        masked = credentials.sub(lambda match: mask_secret(match[0]), masked)
+    return masked
 
 
-def _safe(value: object) -> object:
+def _safe(value: object, credentials: re.Pattern[str] | None = None) -> object:
     if isinstance(value, Mapping):
         return {
-            _safe_text(str(key)): (
+            _safe_text(str(key), credentials): (
                 mask_secret(item) if isinstance(item, str) else "****"
             )
             if _SECRET.search(str(key))
-            else _safe(item)
+            else _safe(item, credentials)
             for key, item in value.items()
         }
     if isinstance(value, (tuple, list)):
-        return [_safe(item) for item in value]
+        return [_safe(item, credentials) for item in value]
     if isinstance(value, str):
-        return _safe_text(value)
+        return _safe_text(value, credentials)
     if value is None or isinstance(value, (bool, float, int)):
         return value
     return f"<{type(value).__name__}>"
 
 
-def _redact(logger: object, method: str, event: EventDict) -> EventDict:
-    return cast(EventDict, _safe(event))
+_MAX_LOG_BYTES = 20 * 1024 * 1024
+_LOG_BACKUPS = 6
+_DEFAULT_LOG_PATH = Path("runtime/logs/fwd.log")
+_RUNTIME_SECRET_NAMES = (
+    "FEISHU_APP_SECRET",
+    "FEISHU_RECEIPT_HMAC_KEY",
+    "FEISHU_DELIVERY_WEBHOOK_URL",
+    "ADMIN_FEISHU_WEBHOOK_URL",
+    "ADMIN_SMTP_PASSWORD",
+)
 
 
-def configure_logging(stream: TextIO | None = None) -> Callable[[], None]:
+class _RollingLogFile(RotatingFileHandler):
+    _reported_failure = False
+
+    def emit(self, record: logging.LogRecord) -> None:
+        try:
+            # Standard rollover counts characters. Count UTF-8 bytes, including
+            # the platform newline, and reuse the formatted record for writing.
+            line = self.format(record) + self.terminator
+            size = len(line.replace("\n", os.linesep).encode("utf-8", "backslashreplace"))
+            if size > self.maxBytes:
+                line = (
+                    '{"level":"warning","event":"Runtime log record exceeds the file size limit"}'
+                    + self.terminator
+                )
+                size = len(line.replace("\n", os.linesep))
+            if self.stream is None:
+                self.stream = self._open()
+            assert self.stream is not None
+            self.stream.seek(0, os.SEEK_END)
+            if self.stream.tell() + size > self.maxBytes:
+                self.doRollover()
+            assert self.stream is not None
+            self.stream.write(line)
+            self.flush()
+            self._reported_failure = False
+        except Exception:
+            # The standard error handler can dump the original unredacted record.
+            if not self._reported_failure:
+                self._reported_failure = True
+                try:
+                    sys.stderr.write("Cannot write the runtime log file.\n")
+                except (OSError, ValueError):
+                    pass
+
+
+def configure_logging(
+    stream: TextIO | None = None,
+    *,
+    log_path: Path | None = None,
+    secrets: Sequence[str] = (),
+) -> Callable[[], None]:
+    literals = sorted({secret for secret in secrets if secret}, key=len, reverse=True)
+    credentials = re.compile("|".join(map(re.escape, literals))) if literals else None
+
+    def redact(logger: object, method: str, event: EventDict) -> EventDict:
+        return cast(EventDict, _safe(event, credentials))
+
     root = logging.getLogger()
     old_handlers, old_level = root.handlers[:], root.level
     previous, configured = structlog.get_config().copy(), structlog.is_configured()
@@ -164,13 +223,29 @@ def configure_logging(stream: TextIO | None = None) -> Callable[[], None]:
         foreign_pre_chain=[*metadata, structlog.stdlib.ExtraAdder()],
         processors=[
             ProcessorFormatter.remove_processors_meta,
-            _redact,
-            structlog.processors.JSONRenderer(),
+            redact,
+            structlog.processors.JSONRenderer(ensure_ascii=False),
         ],
     )
-    handler = logging.StreamHandler(stream)
-    handler.setFormatter(formatter)
-    root.handlers[:] = [handler]
+    handlers: list[logging.Handler] = [logging.StreamHandler(stream)]
+    file_setup_failed = False
+    if log_path is not None:
+        try:
+            log_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            handlers.append(
+                _RollingLogFile(
+                    log_path,
+                    maxBytes=_MAX_LOG_BYTES,
+                    backupCount=_LOG_BACKUPS,
+                    encoding="utf-8",
+                    errors="backslashreplace",
+                )
+            )
+        except (OSError, ValueError):
+            file_setup_failed = True
+    for handler in handlers:
+        handler.setFormatter(formatter)
+    root.handlers[:] = handlers
     root.setLevel(logging.INFO)
     structlog.configure(
         processors=[
@@ -183,10 +258,14 @@ def configure_logging(stream: TextIO | None = None) -> Callable[[], None]:
         cache_logger_on_first_use=False,
     )
 
+    if file_setup_failed:
+        structlog.get_logger().warning("Cannot initialize the runtime log file")
+
     def restore() -> None:
         root.handlers[:] = old_handlers
         root.setLevel(old_level)
-        handler.close()
+        for handler in handlers:
+            handler.close()
         if configured:
             structlog.configure(**previous)
         else:
@@ -1094,7 +1173,18 @@ def convert_deployment(
 @app.command()
 def run(ctx: typer.Context) -> None:
     """Run the forwarding daemon."""
-    _execute(_daemon(ctx.obj))
+    settings = cast(Settings, ctx.obj)
+    configured_path = settings.env.get("FWD_LOG_PATH")
+    secrets = [settings.env.get(name, "") for name in _RUNTIME_SECRET_NAMES]
+    for endpoint in settings.deployment.webhooks.values():
+        secrets.extend((endpoint.webhook_url, endpoint.secret or ""))
+    ctx.call_on_close(
+        configure_logging(
+            log_path=Path(configured_path) if configured_path else _DEFAULT_LOG_PATH,
+            secrets=secrets,
+        )
+    )
+    _execute(_daemon(settings))
 
 
 @app.command()
