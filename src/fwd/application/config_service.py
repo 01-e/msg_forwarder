@@ -154,8 +154,8 @@ class ConfigService:
         self._identify_source = identify_source
         self._identify_target = identify_target
 
-    async def apply(self, yaml_text: str) -> int:
-        """Apply a complete snapshot, returning its committed configuration version."""
+    def parse(self, yaml_text: str) -> ConfigSnapshot:
+        """Parse and validate the shape of a complete input snapshot."""
         try:
             document = self._parse_yaml(yaml_text)
         except Exception:
@@ -169,19 +169,39 @@ class ConfigService:
             target_ids = {target.target_id for target in rule.targets}
             if not target_ids or len(target_ids) != len(rule.targets):
                 raise ConfigError("Each rule requires a nonempty list of distinct target IDs")
+        return ConfigSnapshot(0, tuple(customers.values()), tuple(sources.values()), tuple(rules.values()))
 
+    def _prepare(
+        self, candidate: ConfigSnapshot, previous: ConfigSnapshot,
+    ) -> tuple[dict[str, Customer], dict[str, SourceChannel], dict[str, ForwardRule]]:
+        customers = {row.customer_id: row for row in candidate.customers}
+        sources = {row.source_id: row for row in candidate.sources}
+        rules = {row.rule_id: row for row in candidate.rules}
+        _disable_omitted(customers, {row.customer_id: row for row in previous.customers})
+        _disable_omitted(sources, {row.source_id: row for row in previous.sources})
+        _disable_omitted(rules, {row.rule_id: row for row in previous.rules})
+        _validate(
+            customers, sources, rules,
+            identify_source=self._identify_source, identify_target=self._identify_target,
+        )
+        return customers, sources, rules
+
+    def validate(self, yaml_text: str, previous: ConfigSnapshot) -> None:
+        """Run the same preflight without opening a writer transaction."""
+        self._prepare(self.parse(yaml_text), previous)
+
+    async def apply(self, yaml_text: str) -> int:
+        """Apply a complete snapshot, returning its committed configuration version."""
+        candidate = self.parse(yaml_text)
         async with self._store.transaction() as repo:
-            old_customers = {row.customer_id: row for row in await repo.list_customers()}
-            old_sources = {row.source_id: row for row in await repo.list_sources()}
-            old_rules = {row.rule_id: row for row in await repo.list_rules()}
-            _disable_omitted(customers, old_customers)
-            _disable_omitted(sources, old_sources)
-            _disable_omitted(rules, old_rules)
-            _validate(
-                customers, sources, rules,
-                identify_source=self._identify_source,
-                identify_target=self._identify_target,
+            applied = ConfigSnapshot(
+                0, tuple(await repo.list_customers()), tuple(await repo.list_sources()),
+                tuple(await repo.list_rules()),
             )
+            old_customers = {row.customer_id: row for row in applied.customers}
+            old_sources = {row.source_id: row for row in applied.sources}
+            old_rules = {row.rule_id: row for row in applied.rules}
+            customers, sources, rules = self._prepare(candidate, applied)
 
             now = self._clock_ms()
             reactivated_customers: set[str] = set()
