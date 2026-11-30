@@ -35,6 +35,13 @@ const alertNames = {
   MEMORY_PRESSURE: "内存压力",
   DISK_PRESSURE: "磁盘压力",
 };
+const viewMeta = {
+  "#overview": ["overview", "运行总览"],
+  "#deliveries": ["deliveries", "投递流水"],
+  "#rules": ["rules", "规则与会话"],
+  "#doctor": ["doctor", "环境自检"],
+  "#journal": ["journal", "告警与日志"],
+};
 const dateFormat = new Intl.DateTimeFormat("zh-CN", {
   month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false,
 });
@@ -86,12 +93,19 @@ function deliveryRow(item) {
   const outcome = element("td");
   outcome.append(statePill(item.status));
   if (item.error_reason) outcome.append(element("small", item.error_reason, "failure"));
-  const elapsed = item.elapsed_ms === null ? "—" : (item.elapsed_ms / 1000).toFixed(2) + " s";
+  const elapsedCell = element("td", undefined, "numeric");
+  if (item.elapsed_ms === null) {
+    elapsedCell.textContent = "—";
+  } else {
+    elapsedCell.append(element("span", (item.elapsed_ms / 1000).toFixed(2) + " s", "latency-chip"));
+  }
   const sync = {EDITED: "编辑", RECALLED: "撤回"}[item.sync] || "—";
   row.append(
-    element("td", dateText(item.at_ms), "numeric"), route,
-    element("td", channelNames[item.channel] || "未知"), outcome,
-    element("td", elapsed, "numeric"),
+    element("td", dateText(item.at_ms), "numeric"),
+    route,
+    element("td", channelNames[item.channel] || "未知"),
+    outcome,
+    elapsedCell,
     element("td", item.sync_pending ? sync + " · 待同步" : sync),
   );
   return row;
@@ -130,8 +144,10 @@ function sessionList(id, items) {
 
 function renderDoctor(doctor) {
   const configStates = {
-    ready: ["已加载", "good"], unavailable: ["配置暂不可读", "bad"],
-    legacy: ["旧版部署 · 规则推算", "neutral"], environment: ["使用环境变量", "neutral"],
+    ready: ["已加载", "good"],
+    unavailable: ["配置暂不可读", "bad"],
+    legacy: ["旧版部署 · 规则推算", "neutral"],
+    environment: ["使用环境变量", "neutral"],
   };
   setPill(byId("config-state"), ...(configStates[doctor.config_state] || ["未知", "neutral"]));
   const paths = {runtime: "运行工作目录", database: "SQLite 文件", logs: "滚动日志目录"};
@@ -177,8 +193,12 @@ function render(snapshot) {
   setPill(byId("mode"), overview.mode === "companion" ? "伴随运行" : "独立查看", "neutral");
   setPill(byId("database"), ...(dbNames[overview.database] || ["SQLite 状态未知", "neutral"]));
   byId("paused").hidden = !overview.paused;
-  const metrics = {"route-total": overview.routes_total, "success-total": overview.succeeded_today,
-    "failed-total": overview.failed_today, "alert-total": snapshot.alerts.total};
+  const metrics = {
+    "route-total": overview.routes_total,
+    "success-total": overview.succeeded_today,
+    "failed-total": overview.failed_today,
+    "alert-total": snapshot.alerts.total,
+  };
   for (const [id, value] of Object.entries(metrics)) {
     byId(id).textContent = hasData ? countFormat.format(value) : "—";
   }
@@ -199,7 +219,7 @@ function render(snapshot) {
   const alerts = snapshot.alerts;
   const alertEmpty = byId("alert-empty");
   alertEmpty.hidden = alerts.total > 0;
-  alertEmpty.textContent = hasData ? "告警队列为空。" : "待读取告警队列。";
+  alertEmpty.textContent = hasData ? "告警队列为空，运行平稳。" : "待读取告警队列。";
   setPill(byId("alert-state"), ...(hasData
     ? (alerts.total ? [countFormat.format(alerts.total) + " 条待处理", "caution"] : ["正常", "good"])
     : ["待检查", "neutral"]));
@@ -246,15 +266,24 @@ async function refresh() {
 byId("refresh").addEventListener("click", refresh);
 byId("log-level").addEventListener("change", renderLogs);
 byId("log-search").addEventListener("input", renderLogs);
+
 const navLinks = [...document.querySelectorAll(".sidebar nav a")];
 function currentSection() {
+  const hash = viewMeta[location.hash] ? location.hash : "#overview";
+  const [view, label] = viewMeta[hash];
+  const main = byId("content");
+  if (main) main.setAttribute("data-view", view);
+  const badge = byId("view-badge");
+  if (badge) badge.textContent = label;
   for (const link of navLinks) {
-    if (link.hash === (location.hash || "#overview")) link.setAttribute("aria-current", "location");
+    if (link.hash === hash) link.setAttribute("aria-current", "location");
     else link.removeAttribute("aria-current");
   }
+  if (typeof window.scrollTo === "function") window.scrollTo(0, 0);
 }
 window.addEventListener("hashchange", currentSection);
 currentSection();
+
 setInterval(() => {
   if (byId("auto").checked && document.visibilityState === "visible") refresh();
 }, 5000);
