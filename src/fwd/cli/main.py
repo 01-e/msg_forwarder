@@ -19,12 +19,16 @@ from collections.abc import (
 from contextlib import (
     AbstractAsyncContextManager,
     AsyncExitStack,
+    ExitStack,
     aclosing,
     asynccontextmanager,
+    redirect_stderr,
+    redirect_stdout,
 )
 from dataclasses import dataclass, field, replace
 from importlib import import_module
 from pathlib import Path
+from runpy import run_path
 from types import FrameType
 from typing import Annotated, Any, Literal, TextIO, TypeVar, cast
 from urllib.parse import unquote_plus
@@ -78,6 +82,12 @@ from fwd.application.ingestion_service import IngestionService, route_identity
 from fwd.application.maintenance_service import MaintenanceService
 from fwd.application.mutation_service import MutationService
 from fwd.application.recovery_scanner import RecoveryScanner
+from fwd.cli.deployment_config import (
+    YAML_SUFFIXES,
+    deployment_yaml,
+    load_deployment_yaml,
+    save_deployment_yaml,
+)
 from fwd.domain.masking import mask_secret, mask_text
 from fwd.domain.models import (
     DeliveryStatus,
@@ -332,7 +342,7 @@ class SourceBindings:
 class Deployment:
     """Installed deployments supply site-specific adapters and credentials here.
 
-    FWD_DEPLOYMENT names a trusted Python module exporting a Deployment as deployment.
+    FWD_DEPLOYMENT selects YAML bindings or trusted Python extensions.
     The sender factory owns its resources through the supplied daemon exit stack.
     The optional history factory yields a ready adapter and releases its own resources.
     """
@@ -580,14 +590,30 @@ def _config(path: Path, settings: Settings | None = None) -> ConfigService:
     )
 
 
+def _python_deployment(reference: str) -> Deployment:
+    if Path(reference).suffix.lower() == ".py":
+        loaded = run_path(reference).get("deployment")
+    else:
+        loaded = getattr(import_module(reference), "deployment", None)
+    if not isinstance(loaded, Deployment):
+        raise ConfigError("Python configuration must export a Deployment as deployment")
+    return loaded
+
+
 def _settings(db: Path | None) -> Settings:
     dotenv = DotEnvSettingsSource(BaseSettings, env_file=".env", case_sensitive=True)
     env = {key: val for key, val in dotenv.env_vars.items() if val is not None}
     env.update(os.environ)
-    module = env.get("FWD_DEPLOYMENT")
-    deployment = import_module(module).deployment if module else Deployment()
-    if not isinstance(deployment, Deployment):
-        raise ConfigError("Invalid FWD_DEPLOYMENT")
+    reference = env.get("FWD_DEPLOYMENT")
+    if not reference:
+        deployment = Deployment()
+    elif Path(reference).suffix.lower() in YAML_SUFFIXES:
+        deployment = Deployment(**load_deployment_yaml(Path(reference)))
+    else:
+        deployment = _python_deployment(reference)
+        structlog.get_logger().warning(
+            "Legacy Python deployment loaded. Use deployment.yaml for data-only bindings."
+        )
     if deployment.feishu_home_url is None and env.get("FEISHU_WEB_HOME_URL"):
         deployment = replace(deployment, feishu_home_url=env["FEISHU_WEB_HOME_URL"])
     return Settings(db or Path(env.get("FWD_DB_PATH", "forwarder.db")), env, deployment)
@@ -1021,6 +1047,8 @@ def _execute(operation: Coroutine[Any, Any, _T]) -> _T:
 def main(
     ctx: typer.Context, db: Annotated[Path | None, typer.Option("--db")] = None
 ) -> None:
+    if ctx.invoked_subcommand == "convert-deployment":
+        return
     ctx.call_on_close(configure_logging())
     try:
         ctx.obj = _settings(db)
@@ -1030,6 +1058,37 @@ def main(
     except Exception:
         typer.echo("Cannot load deployment configuration", err=True)
         raise typer.Exit(1) from None
+
+
+@app.command("convert-deployment")
+def convert_deployment(
+    source: Annotated[str, typer.Option(help="Trusted Python file or module name.")],
+    output: Annotated[Path, typer.Option(help="Private .yaml or .yml output file.")],
+    overwrite: bool = False,
+) -> None:
+    """Export data-only bindings from a legacy Python deployment."""
+    if Path(source).suffix.lower() in YAML_SUFFIXES:
+        typer.echo("Conversion requires a trusted Python deployment", err=True)
+        raise typer.Exit(2)
+    try:
+        with ExitStack() as private_load:
+            sink = private_load.enter_context(open(os.devnull, "w", encoding="utf-8"))
+            private_load.enter_context(redirect_stdout(sink))
+            private_load.enter_context(redirect_stderr(sink))
+            private_load.callback(configure_logging(sink))
+            deployment = _python_deployment(source)
+    except (Exception, SystemExit):
+        typer.echo("Cannot load trusted Python deployment for conversion", err=True)
+        raise typer.Exit(2) from None
+    try:
+        save_deployment_yaml(output, deployment_yaml(deployment), overwrite=overwrite)
+    except ConfigError as exc:
+        typer.echo(_safe_text(str(exc)), err=True)
+        raise typer.Exit(2) from None
+    except Exception:
+        typer.echo("Cannot convert deployment configuration", err=True)
+        raise typer.Exit(1) from None
+    typer.echo("Deployment YAML saved")
 
 
 @app.command()
@@ -1326,4 +1385,7 @@ def list_dead_letters(
 
 
 if __name__ == "__main__":
-    app()
+    # Use the same Deployment class as legacy modules that import fwd.cli.main.
+    from fwd.cli.main import app as cli_app
+
+    cli_app()
