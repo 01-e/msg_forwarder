@@ -1,0 +1,125 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>转发总台 · msg_forwarder</title>
+  <link rel="stylesheet" href="/console.css">
+  <script src="/console.js" defer></script>
+</head>
+<body>
+  <a class="skip" href="#content">跳至主内容</a>
+  <aside class="sidebar">
+    <a class="brand" href="#overview">msg_forwarder</a>
+    <nav aria-label="总台面板">
+      <a href="#overview" aria-current="location">运行概览</a>
+      <a href="#deliveries">投递流水</a>
+      <a href="#rules">规则与会话</a>
+      <a href="#doctor">环境自检</a>
+      <a href="#journal">告警与日志</a>
+    </nav>
+    <div class="local-label"><span></span>仅本机 · 只读</div>
+  </aside>
+
+  <main id="content">
+    <header class="top" id="overview">
+      <div>
+        <h1>转发总台</h1>
+        <div class="top-status">
+          <span id="mode" class="pill neutral">正在读取</span>
+          <span id="database" class="pill neutral">SQLite</span>
+          <span id="paused" class="pill caution" hidden>投递已全局暂停</span>
+        </div>
+      </div>
+      <div class="refresh">
+        <div class="refresh-controls">
+          <label class="toggle"><input type="checkbox" id="auto" checked>每 5 秒刷新</label>
+          <button id="refresh" type="button">立即刷新</button>
+        </div>
+        <p id="updated" role="status" aria-live="polite">读取本地快照…</p>
+      </div>
+    </header>
+
+    <dl class="metrics" aria-label="投递概览">
+      <div><dt>转发线路</dt><dd id="route-total">—</dd></div>
+      <div><dt>今日成功</dt><dd id="success-total" class="good-ink">—</dd></div>
+      <div><dt>今日失败</dt><dd id="failed-total">—</dd></div>
+      <div><dt>待处理告警</dt><dd id="alert-total">—</dd></div>
+    </dl>
+    <div class="config-line">
+      <span>部署配置</span><strong id="config-format">—</strong>
+      <code id="config-path">—</code><span id="config-version">版本 —</span>
+    </div>
+    <p id="load-error" class="notice" hidden></p>
+
+    <div class="activity layout">
+      <section class="panel" id="deliveries" aria-labelledby="deliveries-title">
+        <div class="panel-head">
+          <h2 id="deliveries-title">最近投递</h2>
+          <span class="muted">最多 30 条</span>
+        </div>
+        <div class="table-wrap scroll" tabindex="0" role="region" aria-label="最近投递记录">
+          <table>
+            <thead><tr><th scope="col">时间</th><th scope="col">源 → 目标</th><th scope="col">通道</th>
+              <th scope="col">状态</th><th scope="col">耗时</th><th scope="col">同步</th></tr></thead>
+            <tbody id="delivery-rows"></tbody>
+          </table>
+        </div>
+        <p id="delivery-empty" class="empty">正在读取投递记录…</p>
+      </section>
+
+      <section class="panel" id="alerts" aria-labelledby="alerts-title">
+        <div class="panel-head">
+          <h2 id="alerts-title">未处理告警</h2><span id="alert-state" class="pill neutral">正在读取</span>
+        </div>
+        <p id="alert-empty" class="empty">正在读取告警队列…</p>
+        <ol id="alert-rows" class="entry-list scroll"></ol>
+      </section>
+    </div>
+
+    <div class="layout" id="rules">
+      <section class="panel" aria-labelledby="rules-title">
+        <div class="panel-head"><h2 id="rules-title">转发规则</h2><span id="rule-count" class="muted"></span></div>
+        <div class="table-wrap scroll" tabindex="0" role="region" aria-label="转发规则列表">
+          <table>
+            <thead><tr><th scope="col">源 → 目标</th><th scope="col">通道</th>
+              <th scope="col">过滤条件</th><th scope="col">状态</th></tr></thead>
+            <tbody id="rule-rows"></tbody>
+          </table>
+        </div>
+        <p id="rule-empty" class="empty">正在读取规则…</p>
+      </section>
+      <section class="panel" aria-labelledby="sessions-title">
+        <div class="panel-head"><h2 id="sessions-title">会话健康</h2></div>
+        <h3>采集源</h3><ul id="source-rows" class="entry-list scroll"></ul>
+        <h3>发送账号</h3><ul id="account-rows" class="entry-list scroll"></ul>
+      </section>
+    </div>
+
+    <section class="panel" id="doctor" aria-labelledby="doctor-title">
+      <div class="panel-head"><h2 id="doctor-title">环境自检</h2><span id="config-state" class="pill neutral">正在读取</span></div>
+      <div class="doctor-grid">
+        <div><h3>目录与数据库</h3><ul id="path-rows" class="entry-list"></ul></div>
+        <div><h3>通道绑定</h3><ul id="channel-rows" class="entry-list"></ul></div>
+        <div class="env-section"><h3>环境变量</h3><ul id="env-rows" class="entry-list env-list"></ul></div>
+      </div>
+    </section>
+
+    <section class="panel" id="journal" aria-labelledby="journal-title">
+      <div class="panel-head log-head">
+        <div><h2 id="journal-title">实时滚动日志</h2><p id="log-state" class="muted">正在读取日志文件…</p></div>
+        <div class="log-controls">
+          <label for="log-level">级别</label>
+          <select id="log-level">
+            <option value="">ALL</option><option>INFO</option><option>WARNING</option><option>ERROR</option>
+          </select>
+          <label for="log-search">关键词</label>
+          <input id="log-search" type="search" placeholder="搜索日志" autocomplete="off">
+        </div>
+      </div>
+      <p id="log-empty" class="empty" hidden></p>
+      <ol id="log-rows" class="log-list scroll" tabindex="0" aria-label="日志列表"></ol>
+    </section>
+  </main>
+</body>
+</html>
