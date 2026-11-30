@@ -15,4 +15,11 @@ browser_profiles/
 profiles/
 browsers/
 local_deployment.py
+deployment.yaml
+deployment.yaml.bak
+deployment.yaml.lock
+deployment.yml
+deployment.yml.bak
+deployment.yml.lock
+/runtime/
 rules.yaml
