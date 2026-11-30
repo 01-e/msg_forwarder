@@ -1,15 +1,14 @@
 """Load and atomically save data-only deployment bindings."""
 
-import os
-import sys
+import os as os
 from importlib import import_module
 from pathlib import Path
-from stat import S_ISREG
-from tempfile import NamedTemporaryFile
 from typing import TYPE_CHECKING, Annotated, Any, Literal, TypedDict
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationError
 
+from fwd.adapters.config_files import _lock_file as _lock_file
+from fwd.adapters.config_files import replace_config
 from fwd.adapters.feishu_dom import messenger_url, native_id
 from fwd.adapters.senders.feishu_app_bot import AppBotDestination
 from fwd.adapters.senders.feishu_real_acct import AccountProfile, ConversationTarget
@@ -181,7 +180,7 @@ class _Document(_StrictModel):
         )
 
 
-def _parse(text: str, base: Path) -> DeploymentValues:
+def parse_config_yaml(text: str) -> object:
     yaml = import_module("yaml")
     loader: Any = type("DeploymentSafeLoader", (yaml.SafeLoader,), {})
 
@@ -208,11 +207,25 @@ def _parse(text: str, base: Path) -> DeploymentValues:
         raw = yaml.load(text, Loader=loader)
     except (yaml.YAMLError, RecursionError):
         raise ConfigError("Invalid deployment YAML syntax") from None
+    return raw
+
+
+def _document(raw: object) -> _Document:
     try:
         document = _Document.model_validate(raw)
     except (ValidationError, RecursionError):
         raise ConfigError("Invalid deployment YAML schema") from None
-    return document.to_values(base)
+    return document
+
+
+def parse_deployment(text: str, path: Path) -> DeploymentValues:
+    return _document(parse_config_yaml(text)).to_values(path.absolute().parent)
+
+
+def deployment_document(text: str, path: Path) -> dict[str, Any]:
+    document = _document(parse_config_yaml(text))
+    document.to_values(path.absolute().parent)
+    return document.model_dump(mode="json")
 
 
 def load_deployment_yaml(path: Path) -> DeploymentValues:
@@ -220,7 +233,7 @@ def load_deployment_yaml(path: Path) -> DeploymentValues:
         text = path.read_text(encoding="utf-8")
     except (OSError, UnicodeError, ValueError):
         raise ConfigError("Cannot read deployment YAML as UTF-8") from None
-    return _parse(text, path.absolute().parent)
+    return parse_deployment(text, path)
 
 
 def deployment_yaml(deployment: "Deployment") -> str:
@@ -285,65 +298,14 @@ def deployment_yaml(deployment: "Deployment") -> str:
     return text
 
 
-def _atomic_replace(path: Path, content: bytes) -> None:
-    temporary = None
-    try:
-        with NamedTemporaryFile(
-            dir=path.parent, prefix=f".{path.name}.", suffix=".tmp", delete=False
-        ) as stream:
-            temporary = Path(stream.name)
-            stream.write(content)
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.replace(temporary, path)
-    finally:
-        if temporary is not None:
-            temporary.unlink(missing_ok=True)
-
-
-def _lock_file(descriptor: int) -> None:
-    if sys.platform == "win32":
-        import msvcrt
-
-        msvcrt.locking(descriptor, msvcrt.LK_NBLCK, 1)
-    else:
-        import fcntl
-
-        fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
-
 
 def save_deployment_yaml(path: Path, text: str, *, overwrite: bool = True) -> None:
-    """Validate and safely replace a private deployment file and its backup."""
     if path.suffix.lower() not in YAML_SUFFIXES:
         raise ConfigError("Deployment output must use .yaml or .yml")
-    _parse(text, path.absolute().parent)
-    backup = path.with_name(path.name + ".bak")
-    lock = path.with_name(path.name + ".lock")
+    parse_deployment(text, path)
     try:
-        content = text.encode("utf-8")
-        if lock.is_symlink():
-            raise ConfigError("Deployment lock must be a regular file")
-        descriptor = os.open(
-            lock, os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600
-        )
-        try:
-            if not S_ISREG(os.fstat(descriptor).st_mode):
-                raise ConfigError("Deployment lock must be a regular file")
-            _lock_file(descriptor)
-            if path.is_symlink() or backup.is_symlink():
-                raise ConfigError("Deployment file and backup must be regular files")
-            if path.exists():
-                if not path.is_file():
-                    raise ConfigError("Deployment output must be a regular file")
-                if not overwrite:
-                    raise ConfigError(
-                        "Deployment output already exists. Use --overwrite to replace it."
-                    )
-                _atomic_replace(backup, path.read_bytes())
-            _atomic_replace(path, content)
-        finally:
-            os.close(descriptor)
-    except ConfigError:
-        raise
+        replace_config(path, text.encode("utf-8"), overwrite=overwrite)
+    except FileExistsError:
+        raise ConfigError("Deployment output already exists. Use --overwrite to replace it.") from None
     except (OSError, ValueError):
         raise ConfigError("Cannot safely save deployment YAML") from None

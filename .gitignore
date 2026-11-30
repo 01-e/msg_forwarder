@@ -23,3 +23,7 @@ deployment.yml.bak
 deployment.yml.lock
 /runtime/
 rules.yaml
+rules.yaml.bak
+rules.yaml.lock
+.fwd-console.lock
+*.engine.lock
