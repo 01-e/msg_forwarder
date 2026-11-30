@@ -7,6 +7,7 @@ import logging
 import os
 import re
 import signal
+import subprocess
 import sys
 import time
 from collections.abc import (
@@ -45,6 +46,7 @@ from structlog.typing import EventDict, Processor
 
 from fwd.adapters.alerts.admin_feishu import AdminFeishuAlertAdapter
 from fwd.adapters.alerts.admin_smtp import AdminSmtpAlertAdapter, AdminSmtpConfig
+from fwd.adapters.config_files import LockUnavailable, engine_lock, file_lock
 from fwd.adapters.console_snapshot import ConsoleInputs, ConsoleSnapshot
 from fwd.adapters.db.connection import open_database
 from fwd.adapters.db.sqlite_repos import SQLiteMaintenanceStore, SQLiteRepositoryStore
@@ -87,10 +89,13 @@ from fwd.application.ingestion_service import IngestionService, route_identity
 from fwd.application.maintenance_service import MaintenanceService
 from fwd.application.mutation_service import MutationService
 from fwd.application.recovery_scanner import RecoveryScanner
+from fwd.cli.console_configuration import Candidate, ConsoleConfiguration, RestartPlan
 from fwd.cli.deployment_config import (
     YAML_SUFFIXES,
+    DeploymentValues,
     deployment_yaml,
     load_deployment_yaml,
+    parse_config_yaml,
     save_deployment_yaml,
 )
 from fwd.domain.masking import mask_secret, mask_text
@@ -1040,7 +1045,7 @@ class Runtime:
             await asyncio.sleep(2)
 
 
-async def _cancel(tasks: Sequence[asyncio.Task[None]]) -> None:
+async def _cancel(tasks: Sequence[asyncio.Task[Any]]) -> None:
     for task in tasks:
         if not task.done() and not task.cancelling():
             task.cancel()
@@ -1268,33 +1273,153 @@ async def _wait_for_console(worker: Thread) -> None:
     raise RuntimeError("Local console service stopped")
 
 
+def _console_candidate(
+    db: Path, values: DeploymentValues | None, env: Mapping[str, str],
+    previous: ConfigSnapshot, startup: Settings | None,
+) -> Candidate:
+    legacy = bool(env.get("FWD_DEPLOYMENT")) and values is None
+    if legacy:
+        if startup is None or dict(env) != dict(startup.env):
+            raise ConfigError("Apply legacy Python settings from the CLI after environment changes")
+        pending = startup
+    else:
+        deployment = Deployment(**values) if values is not None else Deployment()
+        if deployment.feishu_home_url is None and env.get("FEISHU_WEB_HOME_URL"):
+            deployment = replace(deployment, feishu_home_url=env["FEISHU_WEB_HOME_URL"])
+        pending = Settings(db, env, deployment)
+
+    restart = startup is not None and (pending.deployment != startup.deployment or dict(env) != dict(startup.env))
+    if startup is not None and restart:
+        original = startup.deployment
+        for rule in previous.rules:
+            for target in rule.targets:
+                before = original.conversation(target.sender_type, target.target_id)
+                after = pending.deployment.conversation(target.sender_type, target.target_id)
+                if before is not None and after != before:
+                    raise ConfigError("Use a new target alias when the physical conversation changes")
+        for source in previous.sources:
+            sid = source.source_id
+            if original.source_conversations.get(sid, source.target_endpoint) != pending.deployment.source_conversations.get(sid, source.target_endpoint):
+                raise ConfigError("Use a new source alias when the physical conversation changes")
+
+        async def validate_alerts() -> None:
+            async with httpx.AsyncClient() as client:
+                _alerts(pending, SQLiteRepositoryStore(db), client)
+
+        asyncio.run(validate_alerts())
+
+    return Candidate(ConfigService(
+        SQLiteRepositoryStore(db), parse_config_yaml,
+        identify_source=pending.deployment.identify_source, identify_target=pending.identify_target,
+    ), restart)
+
+
+async def _serve_companion(
+    settings: Settings, requested: asyncio.Queue[RestartPlan], editor: ConsoleConfiguration,
+    browser_url: str | None,
+) -> bool:
+    browser = None
+    try:
+        while True:
+            engine = asyncio.create_task(_daemon(settings))
+            if browser_url is not None and browser is None:
+                browser = asyncio.create_task(_open_console_browser(browser_url))
+            waiting = asyncio.create_task(requested.get())
+            plan = None
+            try:
+                done, _ = await asyncio.wait((engine, waiting), return_when=asyncio.FIRST_COMPLETED)
+                if waiting in done:
+                    plan = waiting.result()
+                if engine in done:
+                    await engine
+                    return False
+                assert plan is not None
+                engine.cancel()
+                try:
+                    await engine
+                except asyncio.CancelledError:
+                    pass
+                commit = asyncio.create_task(asyncio.to_thread(plan.apply))
+                try:
+                    try:
+                        await asyncio.shield(commit)
+                    finally:
+                        await commit
+                except Exception:
+                    editor.restart_failed()
+                    structlog.get_logger().warning("Console restart apply failed; restoring the preceding engine")
+                else:
+                    return True
+            finally:
+                await _cancel([engine, waiting])
+                if plan is None and waiting.done() and not waiting.cancelled():
+                    plan = waiting.result()
+                if plan is not None:
+                    plan.close()
+    finally:
+        if browser is not None:
+            await _cancel([browser])
+
+
 async def _serve_local_console(
     host: str, port: int, open_browser: bool, *, db: Path | None = None,
     settings: Settings | None = None,
-) -> None:
+) -> bool:
     with ExitStack() as shutdown:
         try:
             env = settings.env if settings is not None else _runtime_env()
             path = settings.db if settings is not None else db or Path(env.get("FWD_DB_PATH", "forwarder.db"))
             view = _console_snapshot(path, env, settings)
+            loop = asyncio.get_running_loop()
+            requested: asyncio.Queue[RestartPlan] = asyncio.Queue()
+            def schedule_restart(plan: RestartPlan) -> None:
+                loop.call_soon_threadsafe(requested.put_nowait, plan)
+
+            editor = ConsoleConfiguration(
+                origin=f"http://{host}:{port}", root=Path.cwd(), db=path,
+                reference=env.get("FWD_DEPLOYMENT"), overrides=os.environ,
+                build=lambda values, data, previous: _console_candidate(path, values, data, previous, settings),
+                restart=schedule_restart if settings is not None else None,
+            )
+            view.configuration = editor
             worker = shutdown.enter_context(start_console(host, port, view))
         except Exception:
             if settings is None:
                 raise ConfigError("Cannot start local console. Check the port and bundled assets.") from None
             structlog.get_logger().warning("Local console could not start; forwarding continues")
             await _daemon(settings)
-            return
+            return False
         url = f"http://{host}:{port}/"
         typer.echo(f"Local console {url}", err=True)
-        browser = asyncio.create_task(_open_console_browser(url)) if open_browser else None
+        browser = asyncio.create_task(_open_console_browser(url)) if open_browser and settings is None else None
         try:
             if settings is None:
                 await _until_signal(_wait_for_console(worker))
-            else:
-                await _daemon(settings)
+                return False
+            return await _serve_companion(settings, requested, editor, url if open_browser else None)
         finally:
             if browser is not None:
                 await _cancel([browser])
+            shutdown.close()
+            await asyncio.sleep(0)
+            while not requested.empty():
+                requested.get_nowait().close()
+
+
+def _restart_console_process(db: Path, port: int) -> None:
+    if os.environ.get("FWD_CONSOLE_RESTART_MODE") == "systemd":
+        raise typer.Exit(75)
+    args = [
+        sys.executable, "-m", "fwd.cli.main", "--db", str(db), "run",
+        "--console", "--console-port", str(port),
+    ]
+    if os.name == "nt":
+        args = [subprocess.list2cmdline([item]) for item in args]
+    try:
+        os.execv(sys.executable, args)
+    except OSError:
+        typer.echo("Could not re-execute the console daemon. Start fwd-cli run --console.", err=True)
+        raise typer.Exit(1) from None
 
 
 ConsolePort = Annotated[int, typer.Option(min=1, max=65535)]
@@ -1330,10 +1455,27 @@ def run(
     for endpoint in settings.deployment.webhooks.values():
         secrets.extend((endpoint.webhook_url, endpoint.secret or ""))
     ctx.call_on_close(configure_logging(log_path=_log_path(settings.env), secrets=secrets))
-    if console:
-        _execute(_serve_local_console(HOST, console_port, open_browser, settings=settings))
-    else:
-        _execute(_daemon(settings))
+    restart = False
+    try:
+        with ExitStack() as lease:
+            try:
+                lease.enter_context(file_lock(engine_lock(settings.db)))
+            except OSError as error:
+                message = (
+                    "A forwarding daemon already holds this database"
+                    if isinstance(error, LockUnavailable) else "Cannot acquire forwarding database lock"
+                )
+                typer.echo(message, err=True)
+                raise typer.Exit(1) from None
+            if console:
+                restart = _execute(_serve_local_console(HOST, console_port, open_browser, settings=settings))
+            else:
+                _execute(_daemon(settings))
+    finally:
+        if restart:
+            ctx.close()
+    if restart:
+        _restart_console_process(settings.db, console_port)
 
 
 @app.command()
