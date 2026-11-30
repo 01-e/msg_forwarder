@@ -1,3 +1,7 @@
+[build-system]
+requires = ["uv_build>=0.13.0,<0.14.0"]
+build-backend = "uv_build"
+
 [project]
 name = "msg-forwarder"
 version = "0.1.0"
@@ -27,6 +31,10 @@ dev = [
     "pytest-asyncio",
     "ruff",
 ]
+
+[tool.uv.build-backend]
+module-name = "fwd"
+namespace = true
 
 [tool.ruff]
 target-version = "py311"
