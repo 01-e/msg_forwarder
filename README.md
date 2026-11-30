@@ -61,13 +61,14 @@ sudo -u fwd env PLAYWRIGHT_BROWSERS_PATH=/srv/fwd_runtime/browsers \
 cd /srv/msg_forwarder
 sudo install -m 0600 -o fwd -g fwd .env.example /srv/fwd_runtime/config/.env
 sudo install -m 0600 -o fwd -g fwd examples/rules.example.yaml /srv/fwd_runtime/config/rules.yaml
-sudo install -m 0600 -o fwd -g fwd examples/local_deployment.example.py \
-  /srv/fwd_runtime/config/local_deployment.py
+sudo install -m 0600 -o fwd -g fwd examples/deployment.example.yaml \
+  /srv/fwd_runtime/config/deployment.yaml
 ```
 
 - 在 [.env.example](.env.example) 的本地副本填写 `FEISHU_WEB_HOME_URL`、所选发送通道的凭据和管理员告警配置。Webhook 示例使用单目标环境变量绑定。SMTP TLS 模式可显式填写 `implicit` 或 `starttls`，留空时 465 端口使用 `implicit`，其他端口使用 `starttls`。
 - 按 [规则模板](examples/rules.example.yaml) 替换源会话 ID、发言人和目标。首次只接一种通道时，从快照中移除其他演示规则。飞书网页源和真人发送各自使用独立、已登录且归 `fwd` 所有的 Chromium Profile。真人发送需要至少 32 个 UTF-8 字节且跨重启保持一致的 `FEISHU_RECEIPT_HMAC_KEY`。
-- 在 [部署绑定模板](examples/local_deployment.example.py) 填入实际会话身份。App Bot 的 OpenAPI `oc_…` 接收 ID 和用于防环的实际会话 ID 分开配置。同一会话的各通道或别名应使用相同的会话身份。小众网站通过部署模块提供具体协议或 DOM 适配器。
+- 在 [YAML 部署绑定模板](examples/deployment.example.yaml) 填入实际会话身份，并在私有 `.env` 中设定 `FWD_DEPLOYMENT=deployment.yaml`。App Bot 的 OpenAPI `oc_…` 收件 ID 和用于防环的实际会话 ID 分开配置。内置飞书网页源的 `source_conversations` 可省略，填写时须与规则中的真实源会话 ID 一致。相同会话的各通道或别名共用同一个实际会话 ID。
+- 旧部署可继续使用 `FWD_DEPLOYMENT=local_deployment.py` 或模块名 `local_deployment`。小众网站协议、DOM 适配器和其他高级扩展继续使用受信任的 [Python 部署模块](examples/local_deployment.example.py)。
 
 ### 4. 应用规则并启动
 
@@ -85,9 +86,17 @@ fwd_cli status
 fwd_cli run
 ```
 
+已有纯数据 Python 部署可在同一私有配置目录导出 YAML。转换命令会加载并执行受信任的源文件。输出保留已有的显式凭据，使用私有运行目录存放。
+
+```bash
+fwd_cli convert-deployment --source local_deployment.py --output deployment.yaml
+```
+
+命令会列出已启用的高级 Python 字段并退出。成功导出后核对绑定，再切换 `.env` 中的 `FWD_DEPLOYMENT`、重新 `apply` 并重启守护进程。如果需要替换已有 YAML，显式传入 `--overwrite`。旧 YAML 会保存为同目录的 `deployment.yaml.bak`。
+
 ### 5. 交给 systemd
 
-前台检查完成后用 `Ctrl+C` 正常结束进程，再安装 [服务模板](deploy/fwd.service.example)。服务使用相同的配置、数据库及浏览器路径，异常退出后自动重启，日志写入 journal。
+前台检查完成后用 `Ctrl+C` 正常结束进程，再安装 [服务模板](deploy/fwd.service.example)。服务使用相同的配置、数据库及浏览器路径，异常退出后自动重启。日志同时写入 journal 和 `/srv/fwd_runtime/logs/fwd.log`。文件为脱敏 UTF-8 JSON，每个文件最多 20 MiB，共保留当前文件及 6 份轮转副本。前台运行采用 `.env` 的 `FWD_LOG_PATH`。未配置时写入工作目录的 `runtime/logs/fwd.log`。
 
 ```bash
 sudo install -m 0644 /srv/msg_forwarder/deploy/fwd.service.example /etc/systemd/system/fwd.service

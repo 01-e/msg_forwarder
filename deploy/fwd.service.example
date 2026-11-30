@@ -7,10 +7,14 @@ After=network-online.target
 Type=simple
 User=fwd
 Group=fwd
+# This directory contains .env, rules.yaml and the selected deployment file.
+# Set FWD_DEPLOYMENT=deployment.yaml in .env. Legacy local_deployment.py
+# and the importable module name local_deployment remain supported.
 WorkingDirectory=/srv/fwd_runtime/config
 Environment=PYTHONPATH=/srv/msg_forwarder/src:/srv/fwd_runtime/config
 Environment=PLAYWRIGHT_BROWSERS_PATH=/srv/fwd_runtime/browsers
 Environment=PYTHONUNBUFFERED=1
+Environment=FWD_LOG_PATH=/srv/fwd_runtime/logs/fwd.log
 ExecStart=/srv/msg_forwarder/.venv/bin/python -m fwd.cli.main run
 Restart=on-failure
 RestartSec=5s
