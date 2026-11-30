@@ -15,8 +15,12 @@ Environment=PYTHONPATH=/srv/msg_forwarder/src:/srv/fwd_runtime/config
 Environment=PLAYWRIGHT_BROWSERS_PATH=/srv/fwd_runtime/browsers
 Environment=PYTHONUNBUFFERED=1
 Environment=FWD_LOG_PATH=/srv/fwd_runtime/logs/fwd.log
+Environment=FWD_CONSOLE_RESTART_MODE=systemd
+# Append --console to enable the loopback configuration center.
 ExecStart=/srv/msg_forwarder/.venv/bin/python -m fwd.cli.main run
 Restart=on-failure
+# Exit 75 is emitted only after an accepted console restart has drained and applied.
+RestartForceExitStatus=75
 RestartSec=5s
 UMask=0077
 StandardOutput=journal
