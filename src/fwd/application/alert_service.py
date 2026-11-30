@@ -95,6 +95,18 @@ class _Entry:
         return cls("legacy", text=mask_text(row.redacted_text))
 
 
+def pending_alert_preview(row: PendingAlert) -> tuple[str, str] | None:
+    """Project a queued notification without exposing journal control records."""
+    entry = _Entry.decode(row)
+    if entry.kind == "event" and isinstance(entry.category, str) and isinstance(entry.text, str):
+        return entry.category, entry.text
+    if entry.kind == "legacy":
+        if row.redacted_text.startswith(_PREFIX):
+            return "", "通知内容无法解析"
+        return "", entry.text
+    return None
+
+
 @dataclass(frozen=True)
 class _Row:
     id: int
