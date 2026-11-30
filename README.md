@@ -106,6 +106,26 @@ sudo systemctl status fwd.service
 sudo journalctl -u fwd.service -f
 ```
 
+## 本地只读总台
+
+在运行目录的配置目录中使用同一套 `.env`、数据库和日志路径。沿用上面的 `fwd_cli` 函数，或者在已有 CLI 入口的环境中使用 `fwd-cli`。
+
+```bash
+fwd_cli console
+fwd_cli console --host 127.0.0.1 --port 8865 --open-browser
+fwd_cli run --console --console-port 8765
+```
+
+独立查看直接读取现有 SQLite 和日志，适用于已经有守护进程或守护进程已停止的情况。伴随模式适用于启动新的守护进程。两个命令都在终端显示访问地址。显式传入 `--open-browser` 时会尝试打开本机浏览器。缺少图形会话时仍可使用终端给出的地址。
+
+在服务器使用独立或伴随模式后，从客户端建立 SSH 隧道。在客户端浏览器打开隧道本地的 `http://127.0.0.1:8765/`。
+
+```bash
+ssh -N -L 127.0.0.1:8765:127.0.0.1:8765 ops@your-server
+```
+
+总台每 5 秒自动刷新，可关闭自动刷新或手动刷新。环境自检仅显示固定环境项是否已配置。规则展示过滤条件数量摘要，投递耗时从源消息产生到下游送达。日志支持按级别和关键词筛选。总台信任能访问回环端口的本机进程。SSH 隧道的两端均使用回环地址。
+
 ## 许可证
 
 本项目采用 [MIT License](LICENSE)。
