@@ -1,0 +1,203 @@
+"""Loopback HTTP transport for the read-only local console."""
+
+import json
+import re
+import socket
+from collections.abc import Iterator
+from contextlib import contextmanager
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+from threading import Event, Lock, Thread
+from time import time_ns
+from typing import cast
+from urllib.parse import urlsplit
+
+import structlog
+
+from fwd.adapters.console_snapshot import ConsoleSnapshot
+
+HOST = "127.0.0.1"
+PORT = 8765
+_ASSETS = {
+    "/": ("local_console.html", "text/html; charset=utf-8"),
+    "/console.js": ("local_console.js", "text/javascript; charset=utf-8"),
+    "/console.css": ("local_console.css", "text/css; charset=utf-8"),
+}
+_LOOPBACK_AUTHORITY = re.compile(r"127\.0\.0\.1(?::([1-9][0-9]{0,4}))?")
+_CSP = (
+    "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; "
+    "base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+)
+_LOG = structlog.get_logger(__name__)
+
+
+def validate_address(host: str, port: int) -> None:
+    if host != HOST:
+        raise ValueError("Console host must be 127.0.0.1")
+    if type(port) is not int or not 1 <= port <= 65535:
+        raise ValueError("Console port must be between 1 and 65535")
+
+
+class _Handler(BaseHTTPRequestHandler):
+    server_version = "msg-forwarder"
+    sys_version = ""
+
+    def log_message(self, format: str, *args: object) -> None:
+        # Request lines can contain arbitrary credentials and are never logged.
+        pass
+
+    def _respond(self, status: HTTPStatus, content_type: str, body: bytes) -> None:
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("Content-Security-Policy", _CSP)
+        self.send_header("Connection", "close")
+        if status == HTTPStatus.METHOD_NOT_ALLOWED:
+            self.send_header("Allow", "GET")
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(body)
+
+    def _json(self, status: HTTPStatus, value: object) -> None:
+        body = json.dumps(value, separators=(",", ":")).encode("ascii")
+        self._respond(status, "application/json; charset=utf-8", body)
+
+    def send_error(
+        self,
+        code: int,
+        message: str | None = None,
+        explain: str | None = None,
+    ) -> None:
+        status = HTTPStatus(code)
+        self._json(status, {"error": status.phrase})
+
+    def parse_request(self) -> bool:
+        if not super().parse_request():
+            return False
+        if self.command != "GET":
+            self.send_error(HTTPStatus.METHOD_NOT_ALLOWED)
+            return False
+        hosts = self.headers.get_all("Host", [])
+        origins = self.headers.get_all("Origin", [])
+        authority = _LOOPBACK_AUTHORITY.fullmatch(hosts[0]) if len(hosts) == 1 else None
+        if (
+            authority is None
+            or (authority[1] is not None and int(authority[1]) > 65535)
+            or (origins and origins != [f"http://{hosts[0]}"])
+            or self.headers.get("Sec-Fetch-Site") == "cross-site"
+        ):
+            self.send_error(HTTPStatus.FORBIDDEN)
+            return False
+        return True
+
+    def do_GET(self) -> None:
+        try:
+            request = urlsplit(self.path)
+        except ValueError:
+            self.send_error(HTTPStatus.BAD_REQUEST)
+            return
+        if request.scheme or request.netloc or request.fragment or request.query:
+            self.send_error(HTTPStatus.NOT_FOUND)
+            return
+        server = cast(_Server, self.server)
+        if request.path == "/api/snapshot":
+            try:
+                payload = server.snapshot.read(
+                    now_ms=time_ns() // 1_000_000,
+                    stopped=server.stopping.is_set,
+                )
+            except Exception:
+                _LOG.warning("Local console snapshot unavailable")
+                self.send_error(HTTPStatus.SERVICE_UNAVAILABLE)
+                return
+            self._json(HTTPStatus.OK, payload)
+        elif request.path in server.assets:
+            content_type, body = server.assets[request.path]
+            self._respond(HTTPStatus.OK, content_type, body)
+        else:
+            self.send_error(HTTPStatus.NOT_FOUND)
+
+
+class _Server(HTTPServer):
+    allow_reuse_address = False
+    timeout = 0.15
+    request_queue_size = 8
+
+    def __init__(
+        self,
+        host: str,
+        port: int,
+        snapshot: ConsoleSnapshot,
+        assets: dict[str, tuple[str, bytes]],
+    ) -> None:
+        self.snapshot = snapshot
+        self.assets = assets
+        self.stopping = Event()
+        self._active_lock = Lock()
+        self._active: socket.socket | None = None
+        super().__init__((host, port), _Handler)
+
+    def process_request(
+        self,
+        request: socket.socket | tuple[bytes, socket.socket],
+        client_address: tuple[str, int],
+    ) -> None:
+        client = cast(socket.socket, request)
+        with self._active_lock:
+            if self.stopping.is_set():
+                self.shutdown_request(client)
+                return
+            self._active = client
+            client.settimeout(1.0)
+        try:
+            super().process_request(request, client_address)
+        finally:
+            with self._active_lock:
+                self._active = None
+
+    def handle_error(
+        self,
+        request: socket.socket | tuple[bytes, socket.socket],
+        client_address: tuple[str, int],
+    ) -> None:
+        if not self.stopping.is_set():
+            _LOG.warning("Local console request interrupted")
+
+    def serve(self) -> None:
+        try:
+            while not self.stopping.is_set():
+                self.handle_request()
+        except Exception:
+            _LOG.warning("Local console service stopped")
+
+    def stop(self) -> None:
+        with self._active_lock:
+            self.stopping.set()
+            if self._active is not None:
+                try:
+                    self._active.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+
+
+@contextmanager
+def start_console(host: str, port: int, snapshot: ConsoleSnapshot) -> Iterator[Thread]:
+    validate_address(host, port)
+    root = Path(__file__).parent
+    assets = {
+        url: (content_type, root.joinpath(filename).read_bytes())
+        for url, (filename, content_type) in _ASSETS.items()
+    }
+    with _Server(host, port, snapshot, assets) as server:
+        worker = Thread(target=server.serve, name="fwd-console")
+        worker.start()
+        try:
+            yield worker
+        finally:
+            server.stop()
+            worker.join()
