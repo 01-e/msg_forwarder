@@ -10,13 +10,20 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from time import monotonic
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, TypeVar
 from urllib.parse import unquote, urlsplit
 
+from fwd.adapters.db.sqlite_repos import _customer, _rule, _source
 from fwd.application.alert_service import pending_alert_preview
+from fwd.application.config_service import ConfigSnapshot
 from fwd.domain.masking import mask_secret, mask_text
 from fwd.domain.models import SenderType
 from fwd.ports.repositories import PendingAlert
+
+if TYPE_CHECKING:
+    from fwd.adapters.local_console import ConfigEditor
+
+_T = TypeVar('_T')
 
 _DEFAULT_ENV_FIELDS = (
     "FWD_DEPLOYMENT",
@@ -429,50 +436,67 @@ def _file_identity(path: Path) -> tuple[int, int, int, int, int]:
     )
 
 
-def _read_database(
-    path: Path,
-    safe: Callable[[str], str],
-    now_ms: int,
-    stopped: Callable[[], bool],
-) -> dict[str, Any]:
+def _inspect_database(
+    path: Path, read: Callable[[sqlite3.Connection], _T], stopped: Callable[[], bool],
+) -> _T | None:
     deadline = monotonic() + 1
 
     def interrupt() -> int:
         return int(stopped() or monotonic() >= deadline)
 
+    if not path.exists():
+        return None
+    path = path.resolve(strict=True)
+    if not path.is_file():
+        raise OSError("Database is not a regular file")
+    wal, shared, journal = _sqlite_sidecars(path)
+    if wal != shared or journal:
+        raise sqlite3.OperationalError("Database sidecars are incomplete")
+    # Avoid creating WAL sidecars when inspecting a checkpointed database.
+    cold = _file_identity(path) if not wal else None
+    uri = path.as_uri() + "?mode=ro"
+    if cold is not None:
+        uri += "&immutable=1"
+    with closing(sqlite3.connect(uri, uri=True, timeout=0.2)) as db:
+        db.row_factory = sqlite3.Row
+        db.set_progress_handler(interrupt, 500)
+        db.execute("PRAGMA query_only=ON")
+        db.execute("BEGIN")
+        data = read(db)
+    if cold is not None and (
+        _sqlite_sidecars(path) != (False, False, False) or _file_identity(path) != cold
+    ):
+        raise sqlite3.OperationalError("Database changed during cold read")
+    return data
+
+
+def _read_database(
+    path: Path, safe: Callable[[str], str], now_ms: int, stopped: Callable[[], bool],
+) -> dict[str, Any]:
     try:
-        if not path.exists():
-            return _empty_database("missing")
-        path = path.resolve(strict=True)
-        if not path.is_file():
-            return _empty_database("unavailable")
-        wal, shared, journal = _sqlite_sidecars(path)
-        if wal != shared or journal:
-            return _empty_database("unavailable")
-        # Cold WAL reads can otherwise create sidecars. Reject the snapshot if
-        # a writer or replacement is observed while reading the main file.
-        cold = _file_identity(path) if not wal else None
-        uri = path.as_uri() + "?mode=ro"
-        if cold is not None:
-            uri += "&immutable=1"
-        with closing(sqlite3.connect(uri, uri=True, timeout=0.2)) as db:
-            db.row_factory = sqlite3.Row
-            db.set_progress_handler(interrupt, 500)
-            db.execute("PRAGMA query_only=ON")
-            db.execute("BEGIN")
-            data = _database_rows(db, safe, now_ms)
-        if cold is not None and (
-            _sqlite_sidecars(path) != (False, False, False)
-            or _file_identity(path) != cold
-        ):
-            return _empty_database("unavailable")
-        return data
+        data = _inspect_database(path, lambda db: _database_rows(db, safe, now_ms), stopped)
+        return data if data is not None else _empty_database("missing")
     except (sqlite3.Error, OSError, ValueError, RuntimeError):
         return _empty_database("unavailable")
 
 
+def applied_rules(path: Path) -> ConfigSnapshot:
+    def inspect(db: sqlite3.Connection) -> ConfigSnapshot:
+        if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' LIMIT 1").fetchone() is None:
+            return ConfigSnapshot(0, (), (), ())
+        return ConfigSnapshot(
+            0,
+            tuple(_customer(row) for row in db.execute("SELECT * FROM customers")),
+            tuple(_source(row) for row in db.execute("SELECT * FROM source_channels")),
+            tuple(_rule(row) for row in db.execute("SELECT * FROM forward_rules")),
+        )
+
+    return _inspect_database(path, inspect, lambda: False) or ConfigSnapshot(0, (), (), ())
+
+
 class ConsoleSnapshot:
     def __init__(self, inputs: ConsoleInputs) -> None:
+        self.configuration: ConfigEditor | None = None
         self._inputs = inputs
         self._safe = _redactor(inputs.env, inputs.webhook_credentials)
 

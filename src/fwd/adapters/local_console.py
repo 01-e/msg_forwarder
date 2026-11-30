@@ -1,6 +1,8 @@
-"""Loopback HTTP transport for the read-only local console."""
+"""Loopback HTTP transport for monitoring and private configuration."""
 
+import hmac
 import json
+import os
 import re
 import socket
 from collections.abc import Iterator
@@ -10,12 +12,13 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from threading import Event, Lock, Thread
 from time import time_ns
-from typing import cast
+from typing import Protocol, cast
 from urllib.parse import urlsplit
 
 import structlog
 
 from fwd.adapters.console_snapshot import ConsoleSnapshot
+from fwd.ports.console_config import ConfigReply, ConsoleConfigError
 
 HOST = "127.0.0.1"
 PORT = 8765
@@ -37,6 +40,35 @@ def validate_address(host: str, port: int) -> None:
         raise ValueError("Console host must be 127.0.0.1")
     if type(port) is not int or not 1 <= port <= 65535:
         raise ValueError("Console port must be between 1 and 65535")
+
+
+_POST_ROUTES = {
+    "/api/config/deployment",
+    "/api/config/rules",
+    "/api/config/env",
+    "/api/config/apply",
+    "/api/control/restart",
+}
+_BODY_LIMIT = 1024 * 1024
+
+
+class ConfigEditor(Protocol):
+    token: str
+    origin: str
+
+    def get_config(self) -> dict[str, object]: ...
+    def post(self, path: str, body: dict[str, object]) -> ConfigReply: ...
+
+
+def _json_object(items: list[tuple[str, object]]) -> dict[str, object]:
+    values = dict(items)
+    if len(items) != len(values):
+        raise ValueError("Duplicate JSON fields")
+    return values
+
+
+def _reject_constant(value: str) -> None:
+    raise ValueError("Expected finite JSON data")
 
 
 class _Handler(BaseHTTPRequestHandler):
@@ -79,9 +111,13 @@ class _Handler(BaseHTTPRequestHandler):
     def parse_request(self) -> bool:
         if not super().parse_request():
             return False
-        if self.command != "GET":
+        editor = cast(_Server, self.server).snapshot.configuration
+        if self.command != "GET" and (
+            self.command != "POST" or self.path not in _POST_ROUTES or editor is None
+        ):
             self.send_error(HTTPStatus.METHOD_NOT_ALLOWED)
             return False
+        configuration_route = self.command == "POST" or self.path == "/api/config"
         hosts = self.headers.get_all("Host", [])
         origins = self.headers.get_all("Origin", [])
         authority = _LOOPBACK_AUTHORITY.fullmatch(hosts[0]) if len(hosts) == 1 else None
@@ -91,9 +127,119 @@ class _Handler(BaseHTTPRequestHandler):
             or (origins and origins != [f"http://{hosts[0]}"])
             or self.headers.get("Sec-Fetch-Site") == "cross-site"
         ):
-            self.send_error(HTTPStatus.FORBIDDEN)
+            if configuration_route:
+                self._json(
+                    HTTPStatus.FORBIDDEN,
+                    {"code": "forbidden", "error": "Invalid console origin"},
+                )
+            else:
+                self.send_error(HTTPStatus.FORBIDDEN)
             return False
+        if configuration_route:
+            if editor is None:
+                self.send_error(HTTPStatus.NOT_FOUND)
+                return False
+            try:
+                valid_origin = f"http://{hosts[0]}" == editor.origin and all(
+                    self._origin(value) == editor.origin
+                    for value in self.headers.get_all("Referer", [])
+                )
+            except ValueError:
+                valid_origin = False
+            if not valid_origin or len(self.headers.get_all("Referer", [])) > 1:
+                self._json(
+                    HTTPStatus.FORBIDDEN,
+                    {"code": "forbidden", "error": "Invalid console origin"},
+                )
+                return False
+            if self.command == "POST":
+                tokens = self.headers.get_all("X-Console-Token", [])
+                if len(tokens) != 1 or not hmac.compare_digest(
+                    tokens[0].encode("utf-8"),
+                    editor.token.encode("ascii"),
+                ):
+                    self._json(
+                        HTTPStatus.FORBIDDEN,
+                        {"code": "forbidden", "error": "Invalid console token"},
+                    )
+                    return False
         return True
+
+    @staticmethod
+    def _origin(value: str) -> str | None:
+        parts = urlsplit(value)
+        if parts.username is not None or parts.password is not None:
+            return None
+        return f"{parts.scheme}://{parts.netloc}"
+
+    def _config_response(self, error: ConsoleConfigError) -> None:
+        self._json(error.status, {"code": error.code, "error": str(error)})
+
+    def _read_json(self) -> dict[str, object]:
+        if (
+            len(self.headers.get_all("Content-Type", [])) != 1
+            or self.headers.get_content_type() != "application/json"
+        ):
+            raise ConsoleConfigError(
+                HTTPStatus.UNSUPPORTED_MEDIA_TYPE,
+                "content_type",
+                "Expected application/json",
+            )
+        lengths = self.headers.get_all("Content-Length", [])
+        if (
+            self.headers.get("Transfer-Encoding") is not None
+            or len(lengths) != 1
+            or not re.fullmatch(r"[0-9]{1,10}", lengths[0])
+        ):
+            raise ConsoleConfigError(
+                HTTPStatus.BAD_REQUEST, "bad_request", "Invalid Content-Length"
+            )
+        size = int(lengths[0])
+        if size > _BODY_LIMIT:
+            raise ConsoleConfigError(
+                HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
+                "body_too_large",
+                "Request exceeds 1 MiB",
+            )
+        try:
+            raw = self.rfile.read(size)
+            if len(raw) != size:
+                raise ValueError
+            data = json.loads(
+                raw.decode("utf-8"),
+                object_pairs_hook=_json_object,
+                parse_constant=_reject_constant,
+            )
+            if not isinstance(data, dict):
+                raise ValueError
+            return data
+        except (ValueError, RecursionError):
+            raise ConsoleConfigError(
+                HTTPStatus.BAD_REQUEST, "bad_request", "Expected a UTF-8 JSON object"
+            ) from None
+
+    def do_POST(self) -> None:
+        editor = cast(_Server, self.server).snapshot.configuration
+        assert editor is not None
+        try:
+            reply = editor.post(self.path, self._read_json())
+        except ConsoleConfigError as error:
+            self._config_response(error)
+            return
+        except Exception:
+            self._json(
+                HTTPStatus.SERVICE_UNAVAILABLE,
+                {"code": "unavailable", "error": "Configuration operation unavailable"},
+            )
+            return
+        sent = False
+        try:
+            self._json(reply.status, reply.data)
+            self.wfile.flush()
+            sent = True
+        finally:
+            if reply.after_send is not None:
+                reply.after_send(sent)
 
     def do_GET(self) -> None:
         try:
@@ -105,7 +251,17 @@ class _Handler(BaseHTTPRequestHandler):
             self.send_error(HTTPStatus.NOT_FOUND)
             return
         server = cast(_Server, self.server)
-        if request.path == "/api/snapshot":
+        if request.path == "/api/config" and server.snapshot.configuration is not None:
+            try:
+                self._json(HTTPStatus.OK, server.snapshot.configuration.get_config())
+            except ConsoleConfigError as error:
+                self._config_response(error)
+            except Exception:
+                self._json(
+                    HTTPStatus.SERVICE_UNAVAILABLE,
+                    {"code": "unavailable", "error": "Configuration unavailable"},
+                )
+        elif request.path == "/api/snapshot":
             try:
                 payload = server.snapshot.read(
                     now_ms=time_ns() // 1_000_000,
@@ -124,7 +280,7 @@ class _Handler(BaseHTTPRequestHandler):
 
 
 class _Server(HTTPServer):
-    allow_reuse_address = False
+    allow_reuse_address = os.name != "nt"
     timeout = 0.15
     request_queue_size = 8
 
