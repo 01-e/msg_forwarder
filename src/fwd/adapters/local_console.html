@@ -95,6 +95,7 @@
             <span>告警与日志</span>
             <span id="tab-alerts-count" class="tab-badge">0</span>
           </a>
+          <a class="filter-tab" href="#config"><span>配置中心</span></a>
         </nav>
 
         <dl class="metrics-strip" aria-label="投递概览">
@@ -264,7 +265,34 @@
           <ol id="log-rows" class="log-list" tabindex="0" aria-label="日志列表"></ol>
         </div>
       </section>
+      <section class="glass-panel pane-card single-pane" id="config" aria-labelledby="config-title">
+        <div class="pane-head config-center-heading">
+          <div>
+            <h2 id="config-title">配置中心</h2>
+            <p class="pane-sub">编辑本地文件，校验后保存，再应用到运行库。</p>
+          </div>
+          <button class="action-btn" id="config-reload" type="button">重新读取</button>
+        </div>
+        <div class="config-center-tabs filter-tabs" aria-label="配置类别">
+          <button class="filter-tab" type="button" data-config-tab="deployment" aria-pressed="true">部署与通道</button>
+          <button class="filter-tab" type="button" data-config-tab="rules" aria-pressed="false">转发规则</button>
+          <button class="filter-tab" type="button" data-config-tab="env" aria-pressed="false">环境变量</button>
+        </div>
+        <p id="config-error" class="notice config-feedback" role="alert" hidden></p>
+        <div class="pane-scroll config-center-content">
+          <div id="config-fields"><p class="empty">读取配置中…</p></div>
+        </div>
+        <div class="config-actions">
+          <p id="config-status" class="pane-sub" role="status" aria-live="polite"></p>
+          <div class="topbar-actions">
+            <button class="action-btn primary-btn" id="config-save" type="button" disabled>校验并保存</button>
+            <button class="action-btn" id="config-apply" type="button" disabled>应用到数据库</button>
+            <button class="action-btn" id="config-restart" type="button" disabled>优雅重启生效</button>
+          </div>
+        </div>
+      </section>
     </main>
+    <aside id="config-toast" class="glass-panel config-toast" role="status" aria-live="polite" hidden></aside>
   </div>
 </body>
 </html>

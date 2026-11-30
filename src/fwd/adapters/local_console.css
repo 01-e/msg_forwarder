@@ -649,3 +649,47 @@ td .failure { color: var(--bad); max-width: 30ch; font-weight: 500; }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation: none !important; transition: none !important; }
 }
+
+/* Configuration center */
+main:not([data-view="config"]) #config,
+main[data-view="config"] > :not(#config) { display: none; }
+.config-center-heading { border-bottom: 0; }
+.config-center-tabs { margin: 0 26px; align-self: flex-start; }
+.config-center-tabs button { background: transparent; border: 0; font-family: inherit; cursor: pointer; }
+.config-center-tabs [aria-pressed="true"] { background: var(--violet-soft); color: var(--violet-deep); }
+.config-center-content { padding-top: 16px; }
+#config-fields { display: grid; gap: 14px; }
+.config-group { border: 1px solid var(--inner-border); border-radius: 20px; padding: 16px; min-width: 0; }
+.config-group-title, .config-record-head {
+  display: flex; align-items: baseline; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+}
+.config-group-title h3 { font-family: var(--display); font-size: 1rem; }
+.config-record { margin-top: 12px; padding: 12px 14px; border-radius: 16px; background: var(--subcard-bg); }
+.config-record-head { margin-bottom: 8px; }
+.config-add, .config-delete {
+  background: transparent; border: 0; color: var(--violet-deep); cursor: pointer;
+  font: inherit; font-weight: 700; padding: 4px 7px; border-radius: 8px;
+}
+.config-delete { color: var(--bad); }
+.config-add:hover, .config-delete:hover { background: var(--violet-soft); }
+.config-add:disabled, .config-delete:disabled { opacity: .55; cursor: wait; }
+.config-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 200px), 1fr)); gap: 10px 14px; }
+.config-field { display: grid; gap: 4px; min-width: 0; align-content: start; }
+.config-field > span { color: var(--text-muted); font-size: .82rem; font-weight: 650; overflow-wrap: anywhere; }
+.config-field .clay-input { width: 100%; min-width: 0; }
+.config-field textarea.clay-input { min-height: 70px; height: auto; padding-block: 8px; resize: vertical; }
+.config-field .clay-input:disabled { opacity: .62; }
+.config-check { align-self: center; display: flex; align-items: center; gap: 8px; }
+.config-check input { accent-color: var(--violet); }
+.config-targets { margin-top: 12px; padding: 12px 0 0; border-top: 1px solid var(--inner-border); }
+.config-feedback { margin: 12px 26px 0; }
+.config-actions {
+  display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  flex-wrap: wrap; padding: 12px 26px 16px; border-top: 1px solid var(--inner-border);
+}
+.config-toast { position: fixed; right: 24px; bottom: 24px; z-index: 40; padding: 12px 18px; border-radius: 16px; }
+@media (max-width: 640px) {
+  .config-center-tabs, .config-feedback { margin-inline: 16px; }
+  .config-actions { padding-inline: 16px; }
+  .config-group { padding: 12px; }
+}

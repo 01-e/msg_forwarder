@@ -41,6 +41,7 @@ const viewMap = {
   "#rules": "rules",
   "#doctor": "doctor",
   "#journal": "journal",
+  "#config": "config",
 };
 const dateFormat = new Intl.DateTimeFormat("zh-CN", {
   month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false,
@@ -308,6 +309,359 @@ byId("refresh").addEventListener("click", refresh);
 byId("log-level").addEventListener("change", renderLogs);
 byId("log-search").addEventListener("input", renderLogs);
 
+const configState = {
+  tab: "deployment", model: null, drafts: {}, dirty: new Set(), busy: false, toast: null,
+};
+const channels = Object.keys(channelNames);
+const enabledStates = ["ENABLED", "DISABLED"];
+const deploymentGroups = [
+  ["webhooks", "Webhook 绑定", false, [
+    ["target_id", "目标别名"], ["sender_account_id", "发送账号别名"],
+    ["webhook_url", "Webhook 地址", "secret"], ["secret", "签名密钥", "secret"],
+  ]],
+  ["app_bot_destinations", "应用机器人目标", true, [
+    ["$id", "目标别名"], ["receive_id", "OpenAPI chat_id"], ["receive_id_type", "接收 ID 类型", ["chat_id"], "chat_id"],
+  ]],
+  ["real_accounts", "真人发送账号", true, [
+    ["$id", "账号别名"], ["user_data_dir", "浏览器配置目录"], ["expected_account_id", "原生账号 ID"],
+  ]],
+  ["conversations", "真人目标会话", false, [
+    ["target_id", "目标别名"], ["sender_account_id", "发送账号别名"], ["url", "消息页地址"],
+    ["conversation_id", "原生会话 ID"],
+  ]],
+  ["source_conversations", "源会话映射", true, [["$id", "源会话别名"], ["value", "实际会话 ID"]]],
+  ["target_conversations", "目标会话映射", false, [
+    ["sender_type", "通道", channels, "FEISHU_APP_BOT"], ["target_id", "目标别名"],
+    ["conversation_id", "实际会话 ID"],
+  ]],
+];
+const ruleGroups = [
+  ["customers", "客户", false, [
+    ["customer_id", "客户 ID"], ["customer_name", "客户名称"], ["status", "状态", enabledStates, "ENABLED"],
+  ]],
+  ["sources", "采集源", false, [
+    ["source_id", "源别名"], ["source_type", "来源类型", ["FEISHU_CHAT", "NICHE_WEB_API", "NICHE_WEB_BROWSER"], "FEISHU_CHAT"],
+    ["target_endpoint", "会话 ID 或来源地址", "endpoint"], ["auth_profile_path", "浏览器配置目录"],
+    ["own_account_ids", "自有账号 ID", "list", []], ["heartbeat_interval_sec", "心跳间隔（秒）", "number", 30],
+    ["silent_alert_hours", "断流告警间隔（小时）", "number", 4],
+    ["active_window", "活跃时间", "text", "MON-FRI 08:00-23:00"],
+    ["status", "状态", enabledStates, "ENABLED"],
+  ]],
+  ["rules", "转发线路", false, [
+    ["rule_id", "规则 ID"], ["customer_id", "客户 ID"], ["source_id", "采集源别名"],
+    ["dispatch_mode", "调度模式", ["PARALLEL", "SERIAL_SAFE"], "PARALLEL"],
+    ["include_keywords", "包含关键词", "list", []], ["exclude_keywords", "排除关键词", "list", []],
+    ["speaker_whitelist", "发言人白名单", "list", []], ["speaker_blacklist", "发言人黑名单", "list", []],
+    ["serial_interval_ms", "串行间隔（毫秒）", "number", 1500],
+    ["allow_image", "转发图片", "check", true], ["status", "状态", enabledStates, "ENABLED"],
+  ]],
+];
+const targetFields = [
+  ["target_id", "目标别名"], ["sender_type", "投递通道", channels, "FEISHU_APP_BOT"],
+  ["sender_account_id", "发送账号别名"],
+];
+
+function configError(message = "") {
+  const alert = byId("config-error");
+  alert.textContent = message;
+  alert.hidden = !message;
+}
+
+function configToast(message) {
+  const toast = byId("config-toast");
+  clearTimeout(configState.toast);
+  toast.textContent = message;
+  toast.hidden = false;
+  configState.toast = setTimeout(() => { toast.hidden = true; }, 3600);
+}
+
+async function configRequest(path, body, token, timeout = 12000) {
+  const options = {cache: "no-store", signal: AbortSignal.timeout(timeout)};
+  if (body !== undefined) {
+    options.method = "POST";
+    options.headers = {"Content-Type": "application/json", "X-Console-Token": token};
+    options.body = JSON.stringify(body);
+  }
+  const res = await fetch(path, options);
+  const data = await res.json();
+  if (!res.ok) throw new Error(data.error || "配置请求失败");
+  return data;
+}
+
+function loadDraft(name, section) {
+  if (name === "env") return {};
+  if (!section.data) return {};
+  const data = structuredClone(section.data);
+  if (name === "deployment") {
+    for (const [key, , keyed] of deploymentGroups) {
+      if (!keyed) continue;
+      data[key] = Object.entries(data[key] || {}).map(([$id, item]) =>
+        key === "source_conversations" ? {$id, value: item} : {$id, ...item});
+    }
+  }
+  return data;
+}
+
+function keepConfig(snapshot, reset = false) {
+  const previous = configState.model;
+  configState.model = snapshot;
+  for (const name of ["deployment", "rules", "env"]) {
+    if (!reset && previous && configState.dirty.has(name)) {
+      snapshot[name] = previous[name];
+    } else {
+      configState.drafts[name] = loadDraft(name, snapshot[name]);
+    }
+  }
+  renderConfig();
+}
+
+function draftChanged() {
+  configState.dirty.add(configState.tab);
+  configButtons();
+}
+
+function configButtons() {
+  const model = configState.model;
+  const section = model?.[configState.tab];
+  const dirty = configState.dirty.size > 0;
+  byId("config-save").disabled = configState.busy || !section?.editable || !configState.dirty.has(configState.tab);
+  byId("config-apply").disabled = configState.busy || dirty || !model?.rules.editable;
+  byId("config-restart").disabled = configState.busy || dirty || !model?.restart_available;
+  byId("config-reload").disabled = configState.busy;
+  const status = byId("config-status");
+  status.textContent = dirty ? "有未保存的更改。"
+    : !model ? "" : model.mode === "standalone" ? "独立查看模式未托管引擎。"
+    : !model.restart_available ? "旧版 Python 部署请通过命令行重启。" : "";
+}
+
+function configButton(label, className, click) {
+  const button = element("button", label, className);
+  button.type = "button";
+  button.disabled = configState.busy;
+  button.addEventListener("click", click);
+  return button;
+}
+
+function configField([name, caption, type = "text", fallback = ""], row, hidden, edit, onChange) {
+  const container = element("label", undefined, type === "check" ? "config-field config-check" : "config-field");
+  const control = element(Array.isArray(type) ? "select" : type === "list" ? "textarea" : "input", undefined, "clay-input");
+  if (Array.isArray(type)) {
+    for (const option of type) {
+      const entry = element("option", channelNames[option] || option);
+      entry.value = option;
+      control.append(entry);
+    }
+  } else if (type === "check") {
+    control.type = "checkbox";
+    control.checked = row[name] ?? fallback;
+  } else if (type !== "list") {
+    control.type = type === "secret" || hidden ? "password" : type === "number" ? "number" : "text";
+    if (control.type === "password") control.autocomplete = "new-password";
+    if (type === "number") control.min = "0";
+  }
+  control.disabled = configState.busy || !edit;
+  if (type !== "check") {
+    const value = row[name] ?? fallback;
+    control.value = type === "list" ? (value || []).join("\n") : value;
+  }
+  if (hidden) control.placeholder = "已配置，留空保持不变";
+  control.addEventListener("input", () => {
+    if (type === "check") row[name] = control.checked;
+    else if (type === "number") {
+      if (control.value === "") delete row[name];
+      else row[name] = Number(control.value);
+    } else if (type === "list") row[name] = control.value.split("\n").filter(line => line.length);
+    else row[name] = control.value;
+    if (onChange) onChange(row[name]);
+    draftChanged();
+  });
+  container.append(element("span", caption), control);
+  return container;
+}
+
+function configLayout(fields, row, hidden = {}, edit = true) {
+  const grid = element("div", undefined, "config-grid");
+  for (const field of fields) grid.append(configField(field, row, hidden[field[0]], edit));
+  return grid;
+}
+
+function newConfigRecord(fields) {
+  return Object.fromEntries(fields.map(([key, , , fallback = ""]) => [key, structuredClone(fallback)]));
+}
+
+function configRows(title, rows, fields, protectedFields, nested = false) {
+  const section = element("section", undefined, "config-group");
+  const head = element("div", undefined, "config-group-title");
+  head.append(element("h3", title), configButton("添加", "config-add", () => {
+    const row = newConfigRecord(fields);
+    if (nested) row.targets = [newConfigRecord(targetFields)];
+    rows.push(row);
+    draftChanged();
+    renderConfig();
+  }));
+  section.append(head);
+  if (!rows.length) section.append(element("p", "暂无记录", "pane-sub"));
+  rows.forEach((row, index) => {
+    const item = element("div", undefined, "config-record");
+    const heading = element("div", undefined, "config-record-head");
+    heading.append(element("strong", row.$id || row.rule_id || row.target_id || row.source_id || row.customer_id || "新记录"),
+      configButton("删除", "config-delete", () => {
+        rows.splice(index, 1);
+        draftChanged();
+        renderConfig();
+      }));
+    item.append(heading, configLayout(fields, row, protectedFields(row)));
+    if (nested) {
+      const targets = configRows("投递目标", row.targets ||= [], targetFields, () => ({}));
+      targets.className = "config-targets";
+      item.append(targets);
+    }
+    section.append(item);
+  });
+  return section;
+}
+
+function renderConfig() {
+  configButtons();
+  const parent = byId("config-fields");
+  const tab = configState.tab;
+  const section = configState.model?.[tab];
+  for (const button of document.querySelectorAll("[data-config-tab]")) {
+    button.setAttribute("aria-pressed", String(button.dataset.configTab === tab));
+  }
+  if (!section) return;
+  parent.replaceChildren();
+  if (!section.editable) {
+    parent.append(element("p", section.error || "该配置由命令行管理。", "empty"));
+    return;
+  }
+  const draft = configState.drafts[tab];
+  if (tab === "env") {
+    const fields = element("div", undefined, "config-grid config-group");
+    for (const [name, field] of Object.entries(section.fields)) {
+      const row = {[name]: draft[name] ?? (field.secret ? "" : field.value)};
+      fields.append(configField([name, name, field.secret ? "secret" : "text"], row,
+        field.secret && field.is_set, field.editable, value => { draft[name] = value; }));
+    }
+    parent.append(fields);
+    return;
+  }
+
+  const protection = new Map();
+  const sourceRows = tab === "deployment" ? section.data.webhooks : section.data.sources;
+  for (const [index, row] of (sourceRows || []).entries()) {
+    const key = tab === "deployment" ? JSON.stringify([row.target_id, row.sender_account_id || ""]) : row.source_id;
+    const info = section.protected[index];
+    if (!info) continue;
+    protection.set(key, tab === "deployment"
+      ? {webhook_url: info.webhook_url.is_set, secret: info.secret.is_set} : {target_endpoint: info.is_set});
+  }
+  if (tab === "deployment") {
+    const home = element("div", undefined, "config-group");
+    home.append(configField(["feishu_home_url", "飞书消息页入口（可选）"], draft, false, true));
+    parent.append(home);
+  }
+  const groups = tab === "deployment" ? deploymentGroups : ruleGroups;
+  for (const [key, label, , fields] of groups) {
+    const hidden = row => key === "webhooks" ? protection.get(JSON.stringify([row.target_id, row.sender_account_id || ""])) || {}
+      : key === "sources" ? protection.get(row.source_id) || {} : {};
+    parent.append(configRows(label, draft[key] ||= [], fields, hidden, key === "rules"));
+  }
+}
+
+function configData(name) {
+  const draft = structuredClone(configState.drafts[name]);
+  if (name !== "deployment") return draft;
+  if (draft.feishu_home_url === "") draft.feishu_home_url = null;
+  for (const [key, , keyed] of deploymentGroups) {
+    if (!keyed) continue;
+    const entries = draft[key].map(({$id, ...row}) => {
+      if (!$id.trim()) throw new Error("映射别名不能为空。");
+      return [$id, key === "source_conversations" ? row.value : row];
+    });
+    if (new Set(entries.map(([key]) => key)).size !== entries.length) throw new Error("映射中有重复别名。");
+    draft[key] = Object.fromEntries(entries);
+  }
+  return draft;
+}
+
+async function readConfig(reset = false) {
+  if (configState.busy) return;
+  if (reset && configState.dirty.size && !window.confirm("重新读取会丢弃未保存的编辑。继续吗？")) return;
+  configState.busy = true;
+  configButtons();
+  configError();
+  try {
+    const snapshot = await configRequest("/api/config");
+    if (reset) configState.dirty.clear();
+    keepConfig(snapshot, reset);
+  } catch (error) {
+    configError(error.message);
+  } finally {
+    configState.busy = false;
+    renderConfig();
+  }
+}
+
+async function waitForRestart(token) {
+  const deadline = Date.now() + 60000;
+  while (Date.now() < deadline) {
+    await new Promise(resolve => setTimeout(resolve, 1000));
+    let current;
+    try { current = await configRequest("/api/config", undefined, undefined, 1500); } catch { continue; }
+    if (current.token !== token) return current;
+    if (current.restart_error) throw new Error(current.restart_error);
+  }
+  throw new Error("等待重启超时。请检查守护进程状态。");
+}
+
+async function changeConfig(action) {
+  if (configState.busy || !configState.model) return;
+  const {model, tab} = configState;
+  if (action === "restart" && !window.confirm("将先停止旧引擎，再应用配置并重启。继续吗？")) return;
+  configState.busy = true;
+  configError();
+  renderConfig();
+  try {
+    if (action === "save") {
+      await configRequest("/api/config/" + tab, {revision: model[tab].revision, data: configData(tab)}, model.token);
+      configState.dirty.delete(tab);
+      keepConfig(await configRequest("/api/config"));
+      configToast("配置已校验并保存");
+    } else {
+      const revisions = Object.fromEntries(["deployment", "rules", "env"].map(name => [name, model[name].revision]));
+      if (action === "apply") {
+        const data = await configRequest("/api/config/apply", {revisions}, model.token);
+        configToast("已应用数据库版本 " + data.version);
+      } else {
+        await configRequest("/api/control/restart", {revisions}, model.token);
+        configToast("引擎正在优雅重启");
+        keepConfig(await waitForRestart(model.token), true);
+        configToast("服务已恢复");
+      }
+      refresh();
+    }
+  } catch (error) {
+    configError(error.message);
+  } finally {
+    configState.busy = false;
+    renderConfig();
+  }
+}
+
+for (const button of document.querySelectorAll("[data-config-tab]")) {
+  button.addEventListener("click", () => {
+    if (configState.busy) return;
+    configState.tab = button.dataset.configTab;
+    configError();
+    renderConfig();
+  });
+}
+byId("config-reload").addEventListener("click", () => readConfig(true));
+byId("config-save").addEventListener("click", () => changeConfig("save"));
+byId("config-apply").addEventListener("click", () => changeConfig("apply"));
+byId("config-restart").addEventListener("click", () => changeConfig("restart"));
+
 const navLinks = [...document.querySelectorAll("nav a[href^='#']")];
 function currentSection() {
   const hash = viewMap[location.hash] ? location.hash : "#overview";
@@ -318,6 +672,7 @@ function currentSection() {
     else link.removeAttribute("aria-current");
   }
   setCompact(false);
+  if (hash === "#config" && !configState.model) readConfig();
 }
 window.addEventListener("hashchange", currentSection);
 currentSection();
