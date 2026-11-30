@@ -10,228 +10,261 @@
 <body>
   <a class="skip" href="#content">跳至主内容</a>
 
-  <aside class="sidebar">
-    <a class="brand" href="#overview">
-      <span class="brand-mark" aria-hidden="true">
-        <svg viewBox="0 0 20 20" fill="none"><rect x="2.5" y="2.5" width="15" height="15" rx="4" stroke="currentColor" stroke-width="1.6"/><path d="M6.5 10h7m-2.75-2.75L13.5 10l-2.75 2.75" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
-      </span>
-      <span class="brand-text">
-        <strong>msg_forwarder</strong>
-        <small>Local Console</small>
-      </span>
-    </a>
-
-    <nav aria-label="总台面板">
-      <a href="#overview" aria-current="location">
-        <svg viewBox="0 0 20 20" fill="none" aria-hidden="true"><rect x="3" y="3" width="6" height="6" rx="1.5" stroke="currentColor" stroke-width="1.5"/><rect x="11" y="3" width="6" height="6" rx="1.5" stroke="currentColor" stroke-width="1.5"/><rect x="3" y="11" width="6" height="6" rx="1.5" stroke="currentColor" stroke-width="1.5"/><rect x="11" y="11" width="6" height="6" rx="1.5" stroke="currentColor" stroke-width="1.5"/></svg>
-        <span>运行总览</span>
-      </a>
-      <a href="#deliveries">
-        <svg viewBox="0 0 20 20" fill="none" aria-hidden="true"><path d="M4 6h12M4 10h12M4 14h8" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>
-        <span>投递流水</span>
-      </a>
-      <a href="#rules">
-        <svg viewBox="0 0 20 20" fill="none" aria-hidden="true"><circle cx="5" cy="5.5" r="2" stroke="currentColor" stroke-width="1.5"/><circle cx="15" cy="10" r="2" stroke="currentColor" stroke-width="1.5"/><circle cx="5" cy="14.5" r="2" stroke="currentColor" stroke-width="1.5"/><path d="M7 5.5h3a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2H7m5-4.5h1" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>
-        <span>规则与会话</span>
-      </a>
-      <a href="#doctor">
-        <svg viewBox="0 0 20 20" fill="none" aria-hidden="true"><path d="M10 2.75 16 5.2v4.6c0 3.7-2.55 6.4-6 7.45-3.45-1.05-6-3.75-6-7.45V5.2l6-2.45Z" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/><path d="m7.5 10.2 1.7 1.7 3.4-3.6" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
-        <span>环境自检</span>
-      </a>
-      <a href="#journal">
-        <svg viewBox="0 0 20 20" fill="none" aria-hidden="true"><rect x="3" y="3.5" width="14" height="13" rx="2.2" stroke="currentColor" stroke-width="1.5"/><path d="m6.5 8 2.2 2-2.2 2M10.5 12h3" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
-        <span>告警与日志</span>
-      </a>
-    </nav>
-
-    <div class="local-label">
-      <span class="pulse" aria-hidden="true"></span>
-      <span>127.0.0.1 · 仅本机只读</span>
+  <div class="bg-stage" aria-hidden="true">
+    <div class="orb orb-1"></div>
+    <div class="orb orb-2"></div>
+    <div class="orb orb-3"></div>
+    <div class="orb orb-4"></div>
+    <div class="brand-watermark">
+      <span class="brand-sub">MSG FORWARDER · LOCAL CONSOLE</span>
+      <span class="brand-title">FORWARDER</span>
     </div>
-  </aside>
+  </div>
 
-  <main id="content" data-view="overview">
-    <header class="top" id="overview">
-      <div class="top-title">
-        <div class="heading-row">
-          <h1>转发总台</h1>
-          <span id="view-badge" class="view-badge">运行总览</span>
+  <div class="app-shell" id="app">
+    <header class="glass-panel topbar" id="overview">
+      <div class="topbar-head">
+        <div class="topbar-title-group">
+          <div class="eyebrow">MSG_FORWARDER · 127.0.0.1 LOCAL WORKBENCH</div>
+          <div class="title-row">
+            <h1 class="report-title">跨群消息转发总台</h1>
+            <span id="paused" class="pill caution" hidden>投递已全局暂停</span>
+          </div>
+          <div class="report-meta">
+            <span id="mode" class="pill neutral">正在读取</span>
+            <span id="database" class="pill neutral">SQLite</span>
+            <span class="dot-sep">·</span>
+            <span id="updated" role="status" aria-live="polite">读取本地快照…</span>
+          </div>
         </div>
-        <div class="top-status">
-          <span id="mode" class="pill neutral">正在读取</span>
-          <span id="database" class="pill neutral">SQLite</span>
-          <span id="paused" class="pill caution" hidden>投递已全局暂停</span>
-        </div>
-      </div>
 
-      <div class="refresh">
-        <div class="refresh-controls">
-          <label class="toggle">
+        <div class="topbar-actions">
+          <label class="action-btn toggle-pill">
             <input type="checkbox" id="auto" checked>
             <span>5s 自动刷新</span>
           </label>
-          <button id="refresh" type="button">立即刷新</button>
+          <button id="toggle-config" class="action-btn" type="button" aria-expanded="false">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/><line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/><line x1="20" y1="21" x2="20" y2="16"/><line x1="20" y1="12" x2="20" y2="3"/><line x1="1" y1="14" x2="7" y2="14"/><line x1="9" y1="8" x2="15" y2="8"/><line x1="17" y1="16" x2="23" y2="16"/></svg>
+            <span>配置信息</span>
+          </button>
+          <button id="refresh" class="action-btn primary-btn" type="button">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg>
+            <span>立即刷新</span>
+          </button>
         </div>
-        <p id="updated" role="status" aria-live="polite">读取本地快照…</p>
       </div>
+
+      <div class="config-drawer" id="configDrawer">
+        <div class="config-drawer-inner">
+          <div class="config-chip">
+            <span class="config-label">部署格式</span>
+            <strong id="config-format">—</strong>
+          </div>
+          <div class="config-chip config-chip-wide">
+            <span class="config-label">配置路径</span>
+            <code id="config-path">—</code>
+          </div>
+          <div class="config-chip">
+            <span class="config-label">运行版本</span>
+            <span id="config-version">版本 —</span>
+          </div>
+          <div class="config-chip">
+            <span class="config-label">访问边界</span>
+            <span>仅本机回环 · 只读</span>
+          </div>
+        </div>
+      </div>
+
+      <div class="topbar-controls">
+        <nav class="filter-tabs" aria-label="总台面板">
+          <a class="filter-tab" href="#overview" aria-current="location">
+            <span>运行总览</span>
+          </a>
+          <a class="filter-tab" href="#deliveries">
+            <span>投递流水</span>
+            <span id="tab-deliveries-count" class="tab-badge">0</span>
+          </a>
+          <a class="filter-tab" href="#rules">
+            <span>规则与会话</span>
+            <span id="tab-rules-count" class="tab-badge">0</span>
+          </a>
+          <a class="filter-tab" href="#doctor">
+            <span>环境自检</span>
+          </a>
+          <a class="filter-tab" href="#journal">
+            <span>告警与日志</span>
+            <span id="tab-alerts-count" class="tab-badge">0</span>
+          </a>
+        </nav>
+
+        <dl class="metrics-strip" aria-label="投递概览">
+          <div class="metric-pill">
+            <dt>线路</dt>
+            <dd id="route-total">—</dd>
+          </div>
+          <div class="metric-pill metric-good">
+            <dt>今日成功</dt>
+            <dd id="success-total" class="good-ink">—</dd>
+          </div>
+          <div class="metric-pill">
+            <dt>今日失败</dt>
+            <dd id="failed-total">—</dd>
+          </div>
+          <div class="metric-pill">
+            <dt>待处理告警</dt>
+            <dd id="alert-total">—</dd>
+          </div>
+        </dl>
+      </div>
+
+      <p id="load-error" class="notice" hidden></p>
     </header>
 
-    <p id="load-error" class="notice" hidden></p>
-
-    <dl class="metrics" aria-label="投递概览">
-      <div class="metric-card">
-        <dt>转发线路</dt>
-        <dd id="route-total">—</dd>
-      </div>
-      <div class="metric-card">
-        <dt>今日成功</dt>
-        <dd id="success-total" class="good-ink">—</dd>
-      </div>
-      <div class="metric-card">
-        <dt>今日失败</dt>
-        <dd id="failed-total">—</dd>
-      </div>
-      <div class="metric-card">
-        <dt>待处理告警</dt>
-        <dd id="alert-total">—</dd>
-      </div>
-    </dl>
-
-    <div class="config-line">
-      <span class="config-tag">部署配置</span>
-      <strong id="config-format">—</strong>
-      <code id="config-path">—</code>
-      <span id="config-version" class="config-ver">版本 —</span>
-    </div>
-
-    <div class="activity layout">
-      <section class="panel" id="deliveries" aria-labelledby="deliveries-title">
-        <div class="panel-head">
-          <div>
-            <h2 id="deliveries-title">最近投递</h2>
-            <p class="panel-sub">展示最近 30 条跨群投递与端到端耗时</p>
+    <main id="content" class="workspace-shell" data-view="overview">
+      <div class="workspace activity">
+        <section class="glass-panel pane-card" id="deliveries" aria-labelledby="deliveries-title">
+          <div class="pane-head">
+            <div>
+              <h2 id="deliveries-title">最近投递流水</h2>
+              <p class="pane-sub">实时追踪跨群转发状态、端到端耗时与编辑撤回同步</p>
+            </div>
+            <span class="meta-pill">最近 30 条</span>
           </div>
-          <span class="meta-chip">最多 30 条</span>
+          <div class="pane-scroll">
+            <div class="table-wrap" tabindex="0" role="region" aria-label="最近投递记录">
+              <table>
+                <thead>
+                  <tr>
+                    <th scope="col">时间</th>
+                    <th scope="col">源 → 目标</th>
+                    <th scope="col">通道</th>
+                    <th scope="col">状态</th>
+                    <th scope="col">耗时</th>
+                    <th scope="col">同步</th>
+                  </tr>
+                </thead>
+                <tbody id="delivery-rows"></tbody>
+              </table>
+            </div>
+            <p id="delivery-empty" class="empty">正在读取投递记录…</p>
+          </div>
+        </section>
+
+        <section class="glass-panel pane-card" id="alerts" aria-labelledby="alerts-title">
+          <div class="pane-head">
+            <div>
+              <h2 id="alerts-title">未处理告警</h2>
+              <p class="pane-sub">会话离线、死信与资源压力预警</p>
+            </div>
+            <span id="alert-state" class="pill neutral">正在读取</span>
+          </div>
+          <div class="pane-scroll">
+            <p id="alert-empty" class="empty">正在读取告警队列…</p>
+            <ol id="alert-rows" class="entry-list"></ol>
+          </div>
+        </section>
+      </div>
+
+      <div class="workspace rules-workspace" id="rules">
+        <section class="glass-panel pane-card" aria-labelledby="rules-title">
+          <div class="pane-head">
+            <div>
+              <h2 id="rules-title">转发规则</h2>
+              <p class="pane-sub">已应用的源群路由、投递通道与过滤条件</p>
+            </div>
+            <span id="rule-count" class="meta-pill"></span>
+          </div>
+          <div class="pane-scroll">
+            <div class="table-wrap" tabindex="0" role="region" aria-label="转发规则列表">
+              <table>
+                <thead>
+                  <tr>
+                    <th scope="col">源 → 目标</th>
+                    <th scope="col">通道</th>
+                    <th scope="col">过滤条件</th>
+                    <th scope="col">状态</th>
+                  </tr>
+                </thead>
+                <tbody id="rule-rows"></tbody>
+              </table>
+            </div>
+            <p id="rule-empty" class="empty">正在读取规则…</p>
+          </div>
+        </section>
+
+        <section class="glass-panel pane-card" aria-labelledby="sessions-title">
+          <div class="pane-head">
+            <div>
+              <h2 id="sessions-title">会话健康</h2>
+              <p class="pane-sub">采集源与发送账号在线心跳</p>
+            </div>
+          </div>
+          <div class="pane-scroll">
+            <div class="sub-block">
+              <h3 class="section-heading">采集源</h3>
+              <ul id="source-rows" class="entry-list"></ul>
+            </div>
+            <div class="sub-block">
+              <h3 class="section-heading">发送账号</h3>
+              <ul id="account-rows" class="entry-list"></ul>
+            </div>
+          </div>
+        </section>
+      </div>
+
+      <section class="glass-panel pane-card single-pane" id="doctor" aria-labelledby="doctor-title">
+        <div class="pane-head">
+          <div>
+            <h2 id="doctor-title">环境自检</h2>
+            <p class="pane-sub">运行目录权限、通道绑定摘要与脱敏环境变量状态</p>
+          </div>
+          <span id="config-state" class="pill neutral">正在读取</span>
         </div>
-        <div class="table-wrap scroll" tabindex="0" role="region" aria-label="最近投递记录">
-          <table>
-            <thead>
-              <tr>
-                <th scope="col">时间</th>
-                <th scope="col">源 → 目标</th>
-                <th scope="col">通道</th>
-                <th scope="col">状态</th>
-                <th scope="col">耗时</th>
-                <th scope="col">同步</th>
-              </tr>
-            </thead>
-            <tbody id="delivery-rows"></tbody>
-          </table>
+        <div class="pane-scroll">
+          <div class="doctor-grid">
+            <div class="clay-card">
+              <h3 class="section-heading">目录与数据库</h3>
+              <ul id="path-rows" class="entry-list"></ul>
+            </div>
+            <div class="clay-card">
+              <h3 class="section-heading">通道绑定</h3>
+              <ul id="channel-rows" class="entry-list"></ul>
+            </div>
+            <div class="clay-card env-section">
+              <h3 class="section-heading">环境变量（严格脱敏）</h3>
+              <ul id="env-rows" class="entry-list env-list"></ul>
+            </div>
+          </div>
         </div>
-        <p id="delivery-empty" class="empty">正在读取投递记录…</p>
       </section>
 
-      <section class="panel" id="alerts" aria-labelledby="alerts-title">
-        <div class="panel-head">
+      <section class="glass-panel pane-card single-pane" id="journal" aria-labelledby="journal-title">
+        <div class="pane-head log-head">
           <div>
-            <h2 id="alerts-title">未处理告警</h2>
-            <p class="panel-sub">异常投递与会话掉线会汇总于此</p>
+            <h2 id="journal-title">实时滚动日志</h2>
+            <p id="log-state" class="pane-sub">正在读取日志文件…</p>
           </div>
-          <span id="alert-state" class="pill neutral">正在读取</span>
-        </div>
-        <p id="alert-empty" class="empty">正在读取告警队列…</p>
-        <ol id="alert-rows" class="entry-list scroll"></ol>
-      </section>
-    </div>
-
-    <div class="layout rules-layout" id="rules">
-      <section class="panel" aria-labelledby="rules-title">
-        <div class="panel-head">
-          <div>
-            <h2 id="rules-title">转发规则</h2>
-            <p class="panel-sub">当前已生效的源群与目标群路由映射</p>
-          </div>
-          <span id="rule-count" class="meta-chip"></span>
-        </div>
-        <div class="table-wrap scroll" tabindex="0" role="region" aria-label="转发规则列表">
-          <table>
-            <thead>
-              <tr>
-                <th scope="col">源 → 目标</th>
-                <th scope="col">通道</th>
-                <th scope="col">过滤条件</th>
-                <th scope="col">状态</th>
-              </tr>
-            </thead>
-            <tbody id="rule-rows"></tbody>
-          </table>
-        </div>
-        <p id="rule-empty" class="empty">正在读取规则…</p>
-      </section>
-
-      <section class="panel" aria-labelledby="sessions-title">
-        <div class="panel-head">
-          <div>
-            <h2 id="sessions-title">会话健康</h2>
-            <p class="panel-sub">采集源与发送账号在线心跳</p>
+          <div class="log-controls">
+            <label class="sr-only" for="log-level">级别</label>
+            <select id="log-level" class="clay-input" aria-label="日志级别">
+              <option value="">全部级别</option>
+              <option value="INFO">INFO</option>
+              <option value="WARNING">WARNING</option>
+              <option value="ERROR">ERROR</option>
+            </select>
+            <div class="search-wrap">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="8"/><path d="M21 21l-4.35-4.35"/></svg>
+              <label class="sr-only" for="log-search">关键词</label>
+              <input id="log-search" class="clay-input" type="search" placeholder="搜索日志事件或模块…" autocomplete="off">
+            </div>
           </div>
         </div>
-        <div class="session-group">
-          <h3>采集源</h3>
-          <ul id="source-rows" class="entry-list scroll"></ul>
-        </div>
-        <div class="session-group">
-          <h3>发送账号</h3>
-          <ul id="account-rows" class="entry-list scroll"></ul>
+        <div class="pane-scroll">
+          <p id="log-empty" class="empty" hidden></p>
+          <ol id="log-rows" class="log-list" tabindex="0" aria-label="日志列表"></ol>
         </div>
       </section>
-    </div>
-
-    <section class="panel" id="doctor" aria-labelledby="doctor-title">
-      <div class="panel-head">
-        <div>
-          <h2 id="doctor-title">环境自检</h2>
-          <p class="panel-sub">运行时权限、通道绑定与脱敏环境变量状态</p>
-        </div>
-        <span id="config-state" class="pill neutral">正在读取</span>
-      </div>
-      <div class="doctor-grid">
-        <div class="doctor-card">
-          <h3>目录与数据库</h3>
-          <ul id="path-rows" class="entry-list"></ul>
-        </div>
-        <div class="doctor-card">
-          <h3>通道绑定</h3>
-          <ul id="channel-rows" class="entry-list"></ul>
-        </div>
-        <div class="doctor-card env-section">
-          <h3>环境变量（已脱敏）</h3>
-          <ul id="env-rows" class="entry-list env-list"></ul>
-        </div>
-      </div>
-    </section>
-
-    <section class="panel" id="journal" aria-labelledby="journal-title">
-      <div class="panel-head log-head">
-        <div>
-          <h2 id="journal-title">实时滚动日志</h2>
-          <p id="log-state" class="panel-sub">正在读取日志文件…</p>
-        </div>
-        <div class="log-controls">
-          <label class="sr-only" for="log-level">级别</label>
-          <select id="log-level" aria-label="日志级别">
-            <option value="">全部级别</option>
-            <option value="INFO">INFO</option>
-            <option value="WARNING">WARNING</option>
-            <option value="ERROR">ERROR</option>
-          </select>
-          <label class="sr-only" for="log-search">关键词</label>
-          <input id="log-search" type="search" placeholder="筛选事件或模块…" autocomplete="off">
-        </div>
-      </div>
-      <p id="log-empty" class="empty" hidden></p>
-      <ol id="log-rows" class="log-list scroll" tabindex="0" aria-label="日志列表"></ol>
-    </section>
-  </main>
+    </main>
+  </div>
 </body>
 </html>

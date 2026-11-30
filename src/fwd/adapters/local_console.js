@@ -35,12 +35,12 @@ const alertNames = {
   MEMORY_PRESSURE: "内存压力",
   DISK_PRESSURE: "磁盘压力",
 };
-const viewMeta = {
-  "#overview": ["overview", "运行总览"],
-  "#deliveries": ["deliveries", "投递流水"],
-  "#rules": ["rules", "规则与会话"],
-  "#doctor": ["doctor", "环境自检"],
-  "#journal": ["journal", "告警与日志"],
+const viewMap = {
+  "#overview": "overview",
+  "#deliveries": "deliveries",
+  "#rules": "rules",
+  "#doctor": "doctor",
+  "#journal": "journal",
 };
 const dateFormat = new Intl.DateTimeFormat("zh-CN", {
   month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false,
@@ -49,6 +49,8 @@ const countFormat = new Intl.NumberFormat("zh-CN");
 let logItems = [];
 let logState = "missing";
 let loading = false;
+let isCompact = false;
+let compactLockUntil = 0;
 
 function element(tag, text, className) {
   const item = document.createElement(tag);
@@ -187,6 +189,11 @@ function renderLogs() {
     : logItems.length ? "没有符合当前条件的日志。" : "日志文件尚无有效记录。";
 }
 
+function setBadge(id, value) {
+  const node = byId(id);
+  if (node) node.textContent = countFormat.format(value);
+}
+
 function render(snapshot) {
   const overview = snapshot.overview;
   const hasData = overview.database === "ready";
@@ -207,6 +214,10 @@ function render(snapshot) {
   byId("config-format").textContent = overview.config_format === "PY" ? "旧版 PY" : overview.config_format;
   byId("config-path").textContent = overview.config_path || "—";
   byId("config-version").textContent = "版本 " + (overview.version ?? "—");
+
+  setBadge("tab-deliveries-count", snapshot.deliveries.length);
+  setBadge("tab-rules-count", snapshot.rules.length);
+  setBadge("tab-alerts-count", snapshot.alerts.total);
 
   tableRows("delivery-rows", "delivery-empty", snapshot.deliveries, deliveryRow,
     hasData ? "收到第一条投递任务后，记录会显示在这里。" : "等待可读的投递数据库。");
@@ -263,23 +274,50 @@ async function refresh() {
   }
 }
 
+function setCompact(next) {
+  if (next === isCompact) return;
+  const now = Date.now();
+  if (now < compactLockUntil) return;
+  compactLockUntil = now + 360;
+  isCompact = next;
+  const app = byId("app");
+  if (app) app.classList.toggle("is-compact", isCompact);
+}
+
+const configBtn = byId("toggle-config");
+const configDrawer = byId("configDrawer");
+if (configBtn && configDrawer) {
+  configBtn.addEventListener("click", () => {
+    const open = configDrawer.classList.toggle("open");
+    configBtn.classList.toggle("active", open);
+    configBtn.setAttribute("aria-expanded", String(open));
+  });
+}
+
+for (const pane of document.querySelectorAll(".pane-scroll")) {
+  let lastTop = 0;
+  pane.addEventListener("scroll", () => {
+    const top = pane.scrollTop;
+    if (top > lastTop && top > 24) setCompact(true);
+    else if (top < lastTop && top <= 2) setCompact(false);
+    lastTop = top;
+  }, {passive: true});
+}
+
 byId("refresh").addEventListener("click", refresh);
 byId("log-level").addEventListener("change", renderLogs);
 byId("log-search").addEventListener("input", renderLogs);
 
-const navLinks = [...document.querySelectorAll(".sidebar nav a")];
+const navLinks = [...document.querySelectorAll("nav a[href^='#']")];
 function currentSection() {
-  const hash = viewMeta[location.hash] ? location.hash : "#overview";
-  const [view, label] = viewMeta[hash];
+  const hash = viewMap[location.hash] ? location.hash : "#overview";
   const main = byId("content");
-  if (main) main.setAttribute("data-view", view);
-  const badge = byId("view-badge");
-  if (badge) badge.textContent = label;
+  if (main) main.setAttribute("data-view", viewMap[hash]);
   for (const link of navLinks) {
     if (link.hash === hash) link.setAttribute("aria-current", "location");
     else link.removeAttribute("aria-current");
   }
-  if (typeof window.scrollTo === "function") window.scrollTo(0, 0);
+  setCompact(false);
 }
 window.addEventListener("hashchange", currentSection);
 currentSection();
