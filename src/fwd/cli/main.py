@@ -45,7 +45,7 @@ from structlog.stdlib import ProcessorFormatter
 from structlog.typing import EventDict, Processor
 
 from fwd.adapters.alerts.admin_feishu import AdminFeishuAlertAdapter
-from fwd.adapters.alerts.admin_smtp import AdminSmtpAlertAdapter, AdminSmtpConfig
+from fwd.adapters.alerts.admin_smtp import AdminSmtpAlertAdapter
 from fwd.adapters.config_files import LockUnavailable, engine_lock, file_lock
 from fwd.adapters.console_snapshot import ConsoleInputs, ConsoleSnapshot
 from fwd.adapters.db.connection import open_database
@@ -90,7 +90,12 @@ from fwd.application.maintenance_service import MaintenanceService
 from fwd.application.mutation_service import MutationService
 from fwd.application.recovery_scanner import RecoveryScanner
 from fwd.cli.console_configuration import Candidate, ConsoleConfiguration, RestartPlan
-from fwd.cli.console_env import RECEIPT_KEY, initialize_receipt_key, merge_env
+from fwd.cli.console_env import (
+    RECEIPT_KEY,
+    admin_alert_config,
+    initialize_receipt_key,
+    merge_env,
+)
 from fwd.cli.deployment_config import (
     YAML_SUFFIXES,
     DeploymentValues,
@@ -763,32 +768,9 @@ def _console_snapshot(
 def _alerts(
     settings: Settings, store: SQLiteRepositoryStore, client: httpx.AsyncClient
 ) -> AlertService:
-    env = settings.env
-    smtp_mode = env.get("ADMIN_SMTP_TLS_MODE", "").strip().lower()
-    if smtp_mode not in ("", "implicit", "starttls"):
-        raise ConfigError("Invalid ADMIN_SMTP_TLS_MODE. Expected implicit or starttls.")
-    try:
-        smtp_port = int(env["ADMIN_SMTP_PORT"])
-        primary = AdminFeishuAlertAdapter(
-            webhook_url=env["ADMIN_FEISHU_WEBHOOK_URL"], client=client
-        )
-        fallback = AdminSmtpAlertAdapter(
-            config=AdminSmtpConfig(
-                host=env["ADMIN_SMTP_HOST"],
-                port=smtp_port,
-                from_addr=env["ADMIN_EMAIL_FROM"],
-                to_addr=env["ADMIN_EMAIL_TO"],
-                username=env.get("ADMIN_SMTP_USERNAME") or None,
-                password=env.get("ADMIN_SMTP_PASSWORD") or None,
-                tls_mode=(
-                    "implicit"
-                    if smtp_mode == "implicit" or (not smtp_mode and smtp_port == 465)
-                    else "starttls"
-                ),
-            )
-        )
-    except (KeyError, ValueError):
-        raise ConfigError("Invalid administrator alert configuration") from None
+    webhook, smtp = admin_alert_config(settings.env)
+    primary = AdminFeishuAlertAdapter(webhook_url=webhook, client=client) if webhook else None
+    fallback = AdminSmtpAlertAdapter(config=smtp) if smtp else None
     return AlertService(store, primary=primary, fallback=fallback)
 
 
@@ -1303,11 +1285,7 @@ def _console_candidate(
             if original.source_conversations.get(sid, source.target_endpoint) != pending.deployment.source_conversations.get(sid, source.target_endpoint):
                 raise ConfigError("Use a new source alias when the physical conversation changes")
 
-        async def validate_alerts() -> None:
-            async with httpx.AsyncClient() as client:
-                _alerts(pending, SQLiteRepositoryStore(db), client)
-
-        asyncio.run(validate_alerts())
+    admin_alert_config(pending.env)
 
     return Candidate(ConfigService(
         SQLiteRepositoryStore(db), parse_config_yaml,
@@ -1453,6 +1431,11 @@ def run(
         raise typer.BadParameter("--open-browser requires --console", param_hint="--open-browser")
     settings = cast(Settings, ctx.obj)
     if settings.env_file is not None:
+        try:
+            admin_alert_config(settings.env)
+        except ConfigError as exc:
+            typer.echo(_safe_text(str(exc)), err=True)
+            raise typer.Exit(2) from None
         try:
             file_key = initialize_receipt_key(settings.env_file)
         except (OSError, ValueError):

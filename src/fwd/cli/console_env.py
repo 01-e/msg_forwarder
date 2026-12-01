@@ -13,6 +13,7 @@ from urllib.parse import urlsplit
 from dotenv import dotenv_values
 from dotenv.parser import Binding, parse_stream
 
+from fwd.adapters.alerts.admin_smtp import AdminSmtpConfig
 from fwd.adapters.config_files import file_lock, private_bytes, replace_config
 from fwd.adapters.feishu_dom import messenger_url
 from fwd.application.config_service import ConfigError
@@ -67,6 +68,8 @@ _ID_FIELDS = frozenset(
     {"FEISHU_APP_ID", "FEISHU_SENDER_ACCOUNT_ID", "FEISHU_DELIVERY_TARGET_ID"}
 )
 _PATH_FIELDS = frozenset({"FWD_MEDIA_ROOT", "FWD_LOG_PATH"})
+_SMTP_REQUIRED = ("ADMIN_SMTP_HOST", "ADMIN_SMTP_PORT", "ADMIN_EMAIL_FROM", "ADMIN_EMAIL_TO")
+_SMTP_AUTH = ("ADMIN_SMTP_USERNAME", "ADMIN_SMTP_PASSWORD")
 _INTEGER_RANGES = {
     "ADMIN_SMTP_PORT": (1, 65535, "端口必须是 1–65535 之间的整数，或留空清除"),
     "FEISHU_MEMORY_LIMIT_BYTES": (
@@ -168,7 +171,8 @@ def _invalid(name: str, value: str) -> str | None:
         return "不能是纯空白（不修改请留空）"
     if name in _INTEGER_RANGES:
         low, high, reason = _INTEGER_RANGES[name]
-        if not re.fullmatch(r"[0-9]+", value) or not low <= int(value) <= high:
+        digits = value.lstrip("0") or "0"
+        if not re.fullmatch(r"[0-9]+", value) or len(digits) > len(str(high)) or not low <= int(digits) <= high:
             return reason
     elif name == "ADMIN_SMTP_TLS_MODE":
         if value not in {"implicit", "starttls"}:
@@ -202,6 +206,35 @@ def _invalid(name: str, value: str) -> str | None:
         if not value.strip() or value != value.strip():
             return "路径不能是纯空白，也不能有首尾空格"
     return None
+
+
+def admin_alert_config(env: Mapping[str, str]) -> tuple[str | None, AdminSmtpConfig | None]:
+    """Parse the effective administrator channels for startup and Web preflight."""
+    webhook = env.get("ADMIN_FEISHU_WEBHOOK_URL") or None
+    if webhook and (not _https_url(webhook) or not _host(urlsplit(webhook).hostname or "")):
+        raise FieldError("ADMIN_FEISHU_WEBHOOK_URL：必须是包含合法主机名的 HTTPS 地址")
+    mode = env.get("ADMIN_SMTP_TLS_MODE", "").strip().lower()
+    if mode not in ("", "implicit", "starttls"):
+        raise ConfigError("Invalid ADMIN_SMTP_TLS_MODE. Expected implicit or starttls.")
+    if not mode and not any(env.get(name) for name in (*_SMTP_REQUIRED, *_SMTP_AUTH)):
+        return webhook, None
+    for name in (*_SMTP_REQUIRED, *_SMTP_AUTH):
+        value = env.get(name)
+        if value and (reason := _invalid(name, value)):
+            raise FieldError(f"{name}：{reason}")
+    missing = [name for name in _SMTP_REQUIRED if not env.get(name)]
+    if missing:
+        raise FieldError("SMTP 可整组留空。启用时缺少 " + "、".join(missing))
+    username, password = (env.get(name) or None for name in _SMTP_AUTH)
+    if (username is None) != (password is None):
+        raise FieldError("ADMIN_SMTP_USERNAME 和 ADMIN_SMTP_PASSWORD 须同时填写或同时留空")
+    port = int(env["ADMIN_SMTP_PORT"].lstrip("0"))
+    return webhook, AdminSmtpConfig(
+        host=env["ADMIN_SMTP_HOST"], port=port,
+        from_addr=env["ADMIN_EMAIL_FROM"], to_addr=env["ADMIN_EMAIL_TO"],
+        username=username, password=password,
+        tls_mode="implicit" if mode == "implicit" or (not mode and port == 465) else "starttls",
+    )
 
 
 def _quoted(value: str) -> str:
