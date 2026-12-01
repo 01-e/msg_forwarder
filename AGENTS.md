@@ -59,3 +59,13 @@ uv run pytest -v
 
 - **提交规范**：严格遵循 Conventional Commits（如 `feat(domain): implement keyword filter engine [Task 6]`），每个 Task 对应 1 个独立 Commit。
 - **单步汇报格式**：每个 Task 完成后必须停下来等待确认，并简明汇报：1）修改的文件清单；2）`ruff` / `mypy` / `pytest` 运行结果；3）Commit Hash；4）若遇需决策的边界问题，清晰列出选项。
+
+## 6. 部署配置、日志与本地总台
+
+- 相关变更在独立开发分支提交，`main` 保持可部署。先对照 [部署配置与本地总台契约](docs/sdd/config_and_local_console_contract.md)，再修改实现。变更配置 Schema、迁移、日志或总台安全边界时，同步更新该契约和本指南。
+- `deployment.yaml` 仅承载纯数据并执行严格校验。`FWD_DEPLOYMENT` 兼容受信任的旧 Python 模块或文件。高级 Python 扩展留在 Python 部署入口。迁移检测到已启用的扩展时必须列出字段并拒绝导出。
+- 私有配置写入按校验、同目录 `.bak` 备份、写入并刷盘临时文件、`os.replace` 的顺序执行。凭据仅可在私有配置中保留，终端、日志及总台必须脱敏。
+- 守护进程日志默认写入 `runtime/logs/fwd.log`，使用 UTF-8、20 MiB 轮转、共留存 7 个文件，并同时保留终端结构化输出。
+- 本地总台只可绑定 `127.0.0.1`。所有资源随项目提供，零外部 CDN 与 Node.js 构建依赖。配置表单按校验、保存、优雅重启处理，已有规则热同步继续遵循 `BR-05` 与 `plan.md §4`。
+- 总台 V1 仅提供 GET，SQLite 使用只读连接并跳过初始化与迁移。独立查看禁止执行旧 Python 部署文件。伴随启动失败仅告警，守护进程退出时关闭总台。响应字段使用白名单并在服务端脱敏。
+- 总台 V2 写接口须同时验证当前回环同源和启动级 CSRF Token。密钥只写且空值保留原值，Python 部署禁止 Web 修改。磁盘绑定发生变化时先排空旧引擎再提交 SQLite 规则，同库独立 Web 应用须通过进程互斥保护。

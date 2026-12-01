@@ -58,6 +58,7 @@ def world(tmp_path, monkeypatch):
             ADMIN_EMAIL_TO="to@example.org",
             FEISHU_APP_ID="bot",
             FEISHU_APP_SECRET="offline-fixture-only",
+            FWD_LOG_PATH=str(root / "runtime" / "logs" / "fwd.log"),
         )
         app = SenderType.FEISHU_APP_BOT
         deploy = cli.Deployment(
@@ -709,3 +710,80 @@ async def test_source_to_dispatch_and_cancellation(world, monkeypatch):
     adapter.stop.assert_awaited_once()
     row = await task(world)
     assert (row.status, row.downstream_msg_id) == (DeliveryStatus.SUCCESS, "receipt")
+
+
+
+def test_runtime_file_logs_share_redacted_utf8_output(tmp_path):
+    stream = io.StringIO()
+    path = tmp_path / "runtime" / "logs" / "fwd.log"
+    before = logging.getLogger().handlers.copy()
+    restore = cli.configure_logging(
+        stream, log_path=path, secrets=["unnamed-synthetic-credential"],
+    )
+    try:
+        handler = logging.getLogger().handlers[1]
+        assert isinstance(handler, cli.RotatingFileHandler)
+        assert handler.maxBytes == 20 * 1024 * 1024
+        assert handler.backupCount == 6
+        assert handler.encoding == "utf-8"
+        structlog.get_logger("fwd.daemon").info(
+            "日志已写入 unnamed-synthetic-credential",
+            password="another-synthetic-credential",
+        )
+        logging.getLogger("fwd.daemon").warning(
+            "Cookie: sid=%s", "synthetic-cookie-value",
+        )
+    finally:
+        restore()
+
+    actual = path.read_text(encoding="utf-8")
+    assert "日志已写入" in actual
+    for secret in (
+        "unnamed-synthetic-credential",
+        "another-synthetic-credential",
+        "synthetic-cookie-value",
+    ):
+        assert secret not in actual
+    file_events = list(map(json.loads, actual.splitlines()))
+    terminal_events = list(map(json.loads, stream.getvalue().splitlines()))
+    for event in file_events + terminal_events:
+        assert event.pop("timestamp").endswith("Z")
+    assert file_events == terminal_events
+    assert logging.getLogger().handlers == before
+    assert handler.stream is None
+
+
+def test_runtime_file_rolls_by_bytes_and_limits_oversize_records(tmp_path, monkeypatch):
+    monkeypatch.setattr(cli, "_MAX_LOG_BYTES", 360)
+    path = tmp_path / "logs" / "fwd.log"
+    stream = io.StringIO()
+    restore = cli.configure_logging(stream, log_path=path)
+    try:
+        logger = structlog.get_logger("fwd.daemon")
+        for number in range(12):
+            logger.info(f"投递完成 {number} " + "测" * 52)
+        logger.info("超" * 400)
+    finally:
+        restore()
+
+    paths = {item.name: item for item in path.parent.iterdir()}
+    assert set(paths) == {"fwd.log"} | {f"fwd.log.{index}" for index in range(1, 7)}
+    assert all(0 < item.stat().st_size <= 360 for item in paths.values())
+    assert "投递完成 11" in path.read_text(encoding="utf-8")
+    assert "Runtime log record exceeds the file size limit" in path.read_text(encoding="utf-8")
+    assert "超" * 400 in stream.getvalue()
+
+
+def test_runtime_file_setup_failure_preserves_terminal_logging(tmp_path):
+    blocked = tmp_path / "not-a-directory"
+    blocked.write_bytes(b"unchanged")
+    stream = io.StringIO()
+    restore = cli.configure_logging(stream, log_path=blocked / "fwd.log")
+    try:
+        structlog.get_logger("fwd.daemon").info("daemon still available")
+    finally:
+        restore()
+
+    events = [json.loads(line)["event"] for line in stream.getvalue().splitlines()]
+    assert events == ["Cannot initialize the runtime log file", "daemon still available"]
+    assert blocked.read_bytes() == b"unchanged"

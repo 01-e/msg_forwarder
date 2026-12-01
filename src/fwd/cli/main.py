@@ -7,6 +7,8 @@ import logging
 import os
 import re
 import signal
+import subprocess
+import sys
 import time
 from collections.abc import (
     AsyncGenerator,
@@ -19,12 +21,18 @@ from collections.abc import (
 from contextlib import (
     AbstractAsyncContextManager,
     AsyncExitStack,
+    ExitStack,
     aclosing,
     asynccontextmanager,
+    redirect_stderr,
+    redirect_stdout,
 )
 from dataclasses import dataclass, field, replace
 from importlib import import_module
+from logging.handlers import RotatingFileHandler
 from pathlib import Path
+from runpy import run_path
+from threading import Thread
 from types import FrameType
 from typing import Annotated, Any, Literal, TextIO, TypeVar, cast
 from urllib.parse import unquote_plus
@@ -38,9 +46,12 @@ from structlog.typing import EventDict, Processor
 
 from fwd.adapters.alerts.admin_feishu import AdminFeishuAlertAdapter
 from fwd.adapters.alerts.admin_smtp import AdminSmtpAlertAdapter, AdminSmtpConfig
+from fwd.adapters.config_files import LockUnavailable, engine_lock, file_lock
+from fwd.adapters.console_snapshot import ConsoleInputs, ConsoleSnapshot
 from fwd.adapters.db.connection import open_database
 from fwd.adapters.db.sqlite_repos import SQLiteMaintenanceStore, SQLiteRepositoryStore
 from fwd.adapters.feishu_dom import feishu_origin, messenger_url, native_id
+from fwd.adapters.local_console import HOST, PORT, start_console, validate_address
 from fwd.adapters.maintenance_io import LocalMaintenanceIO
 from fwd.adapters.media.media_manager import MediaManager
 from fwd.adapters.senders.feishu_app_bot import (
@@ -78,6 +89,15 @@ from fwd.application.ingestion_service import IngestionService, route_identity
 from fwd.application.maintenance_service import MaintenanceService
 from fwd.application.mutation_service import MutationService
 from fwd.application.recovery_scanner import RecoveryScanner
+from fwd.cli.console_configuration import Candidate, ConsoleConfiguration, RestartPlan
+from fwd.cli.deployment_config import (
+    YAML_SUFFIXES,
+    DeploymentValues,
+    deployment_yaml,
+    load_deployment_yaml,
+    parse_config_yaml,
+    save_deployment_yaml,
+)
 from fwd.domain.masking import mask_secret, mask_text
 from fwd.domain.models import (
     DeliveryStatus,
@@ -109,39 +129,96 @@ _SECRET = re.compile(
 _QUERY = re.compile(r"([?&])([^=&\s]+)=([^&#\s\"'<>]*)")
 
 
-def _safe_text(value: str) -> str:
+def _safe_text(value: str, credentials: re.Pattern[str] | None = None) -> str:
     def query(match: re.Match[str]) -> str:
         if _SECRET.search(unquote_plus(match[2])):
             return match[1] + match[2] + "=" + mask_secret(match[3])
         return match[0]
 
-    return mask_text(_QUERY.sub(query, value))
+    masked = mask_text(_QUERY.sub(query, value))
+    if credentials is not None:
+        masked = credentials.sub(lambda match: mask_secret(match[0]), masked)
+    return masked
 
 
-def _safe(value: object) -> object:
+def _safe(value: object, credentials: re.Pattern[str] | None = None) -> object:
     if isinstance(value, Mapping):
         return {
-            _safe_text(str(key)): (
+            _safe_text(str(key), credentials): (
                 mask_secret(item) if isinstance(item, str) else "****"
             )
             if _SECRET.search(str(key))
-            else _safe(item)
+            else _safe(item, credentials)
             for key, item in value.items()
         }
     if isinstance(value, (tuple, list)):
-        return [_safe(item) for item in value]
+        return [_safe(item, credentials) for item in value]
     if isinstance(value, str):
-        return _safe_text(value)
+        return _safe_text(value, credentials)
     if value is None or isinstance(value, (bool, float, int)):
         return value
     return f"<{type(value).__name__}>"
 
 
-def _redact(logger: object, method: str, event: EventDict) -> EventDict:
-    return cast(EventDict, _safe(event))
+_MAX_LOG_BYTES = 20 * 1024 * 1024
+_LOG_BACKUPS = 6
+_DEFAULT_LOG_PATH = Path("runtime/logs/fwd.log")
+_RUNTIME_SECRET_NAMES = (
+    "FEISHU_APP_SECRET",
+    "FEISHU_RECEIPT_HMAC_KEY",
+    "FEISHU_DELIVERY_WEBHOOK_URL",
+    "ADMIN_FEISHU_WEBHOOK_URL",
+    "ADMIN_SMTP_PASSWORD",
+)
 
 
-def configure_logging(stream: TextIO | None = None) -> Callable[[], None]:
+class _RollingLogFile(RotatingFileHandler):
+    _reported_failure = False
+
+    def emit(self, record: logging.LogRecord) -> None:
+        try:
+            # Standard rollover counts characters. Count UTF-8 bytes, including
+            # the platform newline, and reuse the formatted record for writing.
+            line = self.format(record) + self.terminator
+            size = len(line.replace("\n", os.linesep).encode("utf-8", "backslashreplace"))
+            if size > self.maxBytes:
+                line = (
+                    '{"level":"warning","event":"Runtime log record exceeds the file size limit"}'
+                    + self.terminator
+                )
+                size = len(line.replace("\n", os.linesep))
+            if self.stream is None:
+                self.stream = self._open()
+            assert self.stream is not None
+            self.stream.seek(0, os.SEEK_END)
+            if self.stream.tell() + size > self.maxBytes:
+                self.doRollover()
+            assert self.stream is not None
+            self.stream.write(line)
+            self.flush()
+            self._reported_failure = False
+        except Exception:
+            # The standard error handler can dump the original unredacted record.
+            if not self._reported_failure:
+                self._reported_failure = True
+                try:
+                    sys.stderr.write("Cannot write the runtime log file.\n")
+                except (OSError, ValueError):
+                    pass
+
+
+def configure_logging(
+    stream: TextIO | None = None,
+    *,
+    log_path: Path | None = None,
+    secrets: Sequence[str] = (),
+) -> Callable[[], None]:
+    literals = sorted({secret for secret in secrets if secret}, key=len, reverse=True)
+    credentials = re.compile("|".join(map(re.escape, literals))) if literals else None
+
+    def redact(logger: object, method: str, event: EventDict) -> EventDict:
+        return cast(EventDict, _safe(event, credentials))
+
     root = logging.getLogger()
     old_handlers, old_level = root.handlers[:], root.level
     previous, configured = structlog.get_config().copy(), structlog.is_configured()
@@ -154,13 +231,29 @@ def configure_logging(stream: TextIO | None = None) -> Callable[[], None]:
         foreign_pre_chain=[*metadata, structlog.stdlib.ExtraAdder()],
         processors=[
             ProcessorFormatter.remove_processors_meta,
-            _redact,
-            structlog.processors.JSONRenderer(),
+            redact,
+            structlog.processors.JSONRenderer(ensure_ascii=False),
         ],
     )
-    handler = logging.StreamHandler(stream)
-    handler.setFormatter(formatter)
-    root.handlers[:] = [handler]
+    handlers: list[logging.Handler] = [logging.StreamHandler(stream)]
+    file_setup_failed = False
+    if log_path is not None:
+        try:
+            log_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            handlers.append(
+                _RollingLogFile(
+                    log_path,
+                    maxBytes=_MAX_LOG_BYTES,
+                    backupCount=_LOG_BACKUPS,
+                    encoding="utf-8",
+                    errors="backslashreplace",
+                )
+            )
+        except (OSError, ValueError):
+            file_setup_failed = True
+    for handler in handlers:
+        handler.setFormatter(formatter)
+    root.handlers[:] = handlers
     root.setLevel(logging.INFO)
     structlog.configure(
         processors=[
@@ -173,10 +266,14 @@ def configure_logging(stream: TextIO | None = None) -> Callable[[], None]:
         cache_logger_on_first_use=False,
     )
 
+    if file_setup_failed:
+        structlog.get_logger().warning("Cannot initialize the runtime log file")
+
     def restore() -> None:
         root.handlers[:] = old_handlers
         root.setLevel(old_level)
-        handler.close()
+        for handler in handlers:
+            handler.close()
         if configured:
             structlog.configure(**previous)
         else:
@@ -332,7 +429,7 @@ class SourceBindings:
 class Deployment:
     """Installed deployments supply site-specific adapters and credentials here.
 
-    FWD_DEPLOYMENT names a trusted Python module exporting a Deployment as deployment.
+    FWD_DEPLOYMENT selects YAML bindings or trusted Python extensions.
     The sender factory owns its resources through the supplied daemon exit stack.
     The optional history factory yields a ready adapter and releases its own resources.
     """
@@ -580,17 +677,86 @@ def _config(path: Path, settings: Settings | None = None) -> ConfigService:
     )
 
 
-def _settings(db: Path | None) -> Settings:
+def _python_deployment(reference: str) -> Deployment:
+    if Path(reference).suffix.lower() == ".py":
+        loaded = run_path(reference).get("deployment")
+    else:
+        loaded = getattr(import_module(reference), "deployment", None)
+    if not isinstance(loaded, Deployment):
+        raise ConfigError("Python configuration must export a Deployment as deployment")
+    return loaded
+
+
+def _runtime_env() -> dict[str, str]:
     dotenv = DotEnvSettingsSource(BaseSettings, env_file=".env", case_sensitive=True)
     env = {key: val for key, val in dotenv.env_vars.items() if val is not None}
     env.update(os.environ)
-    module = env.get("FWD_DEPLOYMENT")
-    deployment = import_module(module).deployment if module else Deployment()
-    if not isinstance(deployment, Deployment):
-        raise ConfigError("Invalid FWD_DEPLOYMENT")
+    return env
+
+
+def _settings(db: Path | None) -> Settings:
+    env = _runtime_env()
+    reference = env.get("FWD_DEPLOYMENT")
+    if not reference:
+        deployment = Deployment()
+    elif Path(reference).suffix.lower() in YAML_SUFFIXES:
+        deployment = Deployment(**load_deployment_yaml(Path(reference)))
+    else:
+        deployment = _python_deployment(reference)
+        structlog.get_logger().warning(
+            "Legacy Python deployment loaded. Use deployment.yaml for data-only bindings."
+        )
     if deployment.feishu_home_url is None and env.get("FEISHU_WEB_HOME_URL"):
         deployment = replace(deployment, feishu_home_url=env["FEISHU_WEB_HOME_URL"])
     return Settings(db or Path(env.get("FWD_DB_PATH", "forwarder.db")), env, deployment)
+
+
+def _log_path(env: Mapping[str, str]) -> Path:
+    configured = env.get("FWD_LOG_PATH")
+    return Path(configured) if configured else _DEFAULT_LOG_PATH
+
+
+def _console_snapshot(
+    db: Path, env: Mapping[str, str], settings: Settings | None = None,
+) -> ConsoleSnapshot:
+    reference = env.get("FWD_DEPLOYMENT") or None
+    suffix = Path(reference).suffix.lower() if reference else ""
+    kind: Literal["YAML", "PY", "ENV"] = "ENV"
+    state: Literal["ready", "unavailable", "legacy", "environment"] = "environment"
+    deployment = settings.deployment if settings is not None else None
+    if reference and suffix in YAML_SUFFIXES:
+        kind, state = "YAML", "ready"
+        if deployment is None:
+            try:
+                deployment = Deployment(**load_deployment_yaml(Path(reference)))
+            except (ConfigError, OSError, ValueError):
+                state = "unavailable"
+    elif reference:
+        kind, state = "PY", "ready" if deployment is not None else "legacy"
+
+    bindings: list[tuple[SenderType, str]] = []
+    credentials: list[str] = []
+    if deployment is not None:
+        bindings.extend((SenderType.FEISHU_WEBHOOK, alias) for alias, _ in deployment.webhooks)
+        bindings.extend((SenderType.FEISHU_APP_BOT, alias) for alias in deployment.app_bot_destinations)
+        bindings.extend((SenderType.FEISHU_REAL_ACCOUNT, account) for account in deployment.real_accounts)
+        for endpoint in deployment.webhooks.values():
+            credentials.extend((endpoint.webhook_url, endpoint.secret or ""))
+    fallback_target = env.get("FEISHU_DELIVERY_TARGET_ID")
+    if fallback_target and env.get("FEISHU_DELIVERY_WEBHOOK_URL"):
+        bindings.append((SenderType.FEISHU_WEBHOOK, fallback_target))
+    return ConsoleSnapshot(ConsoleInputs(
+        db=db,
+        log=_log_path(env),
+        workdir=Path.cwd(),
+        mode="companion" if settings is not None else "standalone",
+        config_path=reference,
+        config_format=kind,
+        config_state=state,
+        env=env,
+        bindings=tuple(bindings),
+        webhook_credentials=tuple(credentials),
+    ))
 
 
 def _alerts(
@@ -879,7 +1045,7 @@ class Runtime:
             await asyncio.sleep(2)
 
 
-async def _cancel(tasks: Sequence[asyncio.Task[None]]) -> None:
+async def _cancel(tasks: Sequence[asyncio.Task[Any]]) -> None:
     for task in tasks:
         if not task.done() and not task.cancelling():
             task.cancel()
@@ -977,6 +1143,10 @@ async def _serve(settings: Settings) -> None:
 
 
 async def _daemon(settings: Settings) -> None:
+    await _until_signal(_serve(settings))
+
+
+async def _until_signal(operation: Coroutine[Any, Any, None]) -> None:
     loop = asyncio.get_running_loop()
     stopping = asyncio.Event()
     previous = {}
@@ -987,7 +1157,7 @@ async def _daemon(settings: Settings) -> None:
     try:
         for sig in (signal.SIGINT, signal.SIGTERM):
             previous[sig] = signal.signal(sig, stop)
-        service = asyncio.create_task(_serve(settings))
+        service = asyncio.create_task(operation)
         wait = asyncio.create_task(stopping.wait())
         try:
             done, _ = await asyncio.wait(
@@ -1021,7 +1191,12 @@ def _execute(operation: Coroutine[Any, Any, _T]) -> _T:
 def main(
     ctx: typer.Context, db: Annotated[Path | None, typer.Option("--db")] = None
 ) -> None:
+    if ctx.invoked_subcommand == "convert-deployment":
+        return
     ctx.call_on_close(configure_logging())
+    if ctx.invoked_subcommand == "console":
+        ctx.obj = db
+        return
     try:
         ctx.obj = _settings(db)
     except ConfigError:
@@ -1032,10 +1207,275 @@ def main(
         raise typer.Exit(1) from None
 
 
+@app.command("convert-deployment")
+def convert_deployment(
+    source: Annotated[str, typer.Option(help="Trusted Python file or module name.")],
+    output: Annotated[Path, typer.Option(help="Private .yaml or .yml output file.")],
+    overwrite: bool = False,
+) -> None:
+    """Export data-only bindings from a legacy Python deployment."""
+    if Path(source).suffix.lower() in YAML_SUFFIXES:
+        typer.echo("Conversion requires a trusted Python deployment", err=True)
+        raise typer.Exit(2)
+    try:
+        with ExitStack() as private_load:
+            sink = private_load.enter_context(open(os.devnull, "w", encoding="utf-8"))
+            private_load.enter_context(redirect_stdout(sink))
+            private_load.enter_context(redirect_stderr(sink))
+            private_load.callback(configure_logging(sink))
+            deployment = _python_deployment(source)
+    except (Exception, SystemExit):
+        typer.echo("Cannot load trusted Python deployment for conversion", err=True)
+        raise typer.Exit(2) from None
+    try:
+        save_deployment_yaml(output, deployment_yaml(deployment), overwrite=overwrite)
+    except ConfigError as exc:
+        typer.echo(_safe_text(str(exc)), err=True)
+        raise typer.Exit(2) from None
+    except Exception:
+        typer.echo("Cannot convert deployment configuration", err=True)
+        raise typer.Exit(1) from None
+    typer.echo("Deployment YAML saved")
+
+
+async def _open_console_browser(url: str) -> None:
+    logger = structlog.get_logger()
+    if sys.platform.startswith("linux") and not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
+        logger.info("Local console browser unavailable without a graphical session")
+        return
+    try:
+        process = await asyncio.create_subprocess_exec(
+            sys.executable, "-c",
+            "import sys, webbrowser; sys.exit(0 if webbrowser.open(sys.argv[1]) else 1)",
+            url,
+            stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
+        )
+    except (OSError, NotImplementedError):
+        logger.info("Local console browser could not be opened")
+        return
+    try:
+        if await asyncio.wait_for(process.wait(), timeout=3) != 0:
+            logger.info("Local console browser could not be opened")
+    except TimeoutError:
+        logger.info("Local console browser startup timed out")
+    finally:
+        if process.returncode is None:
+            try:
+                process.kill()
+            except ProcessLookupError:
+                pass
+            await process.wait()
+
+
+async def _wait_for_console(worker: Thread) -> None:
+    while worker.is_alive():
+        await asyncio.sleep(0.2)
+    raise RuntimeError("Local console service stopped")
+
+
+def _console_candidate(
+    db: Path, values: DeploymentValues | None, env: Mapping[str, str],
+    previous: ConfigSnapshot, startup: Settings | None,
+) -> Candidate:
+    legacy = bool(env.get("FWD_DEPLOYMENT")) and values is None
+    if legacy:
+        if startup is None or dict(env) != dict(startup.env):
+            raise ConfigError("Apply legacy Python settings from the CLI after environment changes")
+        pending = startup
+    else:
+        deployment = Deployment(**values) if values is not None else Deployment()
+        if deployment.feishu_home_url is None and env.get("FEISHU_WEB_HOME_URL"):
+            deployment = replace(deployment, feishu_home_url=env["FEISHU_WEB_HOME_URL"])
+        pending = Settings(db, env, deployment)
+
+    restart = startup is not None and (pending.deployment != startup.deployment or dict(env) != dict(startup.env))
+    if startup is not None and restart:
+        original = startup.deployment
+        for rule in previous.rules:
+            for target in rule.targets:
+                before = original.conversation(target.sender_type, target.target_id)
+                after = pending.deployment.conversation(target.sender_type, target.target_id)
+                if before is not None and after != before:
+                    raise ConfigError("Use a new target alias when the physical conversation changes")
+        for source in previous.sources:
+            sid = source.source_id
+            if original.source_conversations.get(sid, source.target_endpoint) != pending.deployment.source_conversations.get(sid, source.target_endpoint):
+                raise ConfigError("Use a new source alias when the physical conversation changes")
+
+        async def validate_alerts() -> None:
+            async with httpx.AsyncClient() as client:
+                _alerts(pending, SQLiteRepositoryStore(db), client)
+
+        asyncio.run(validate_alerts())
+
+    return Candidate(ConfigService(
+        SQLiteRepositoryStore(db), parse_config_yaml,
+        identify_source=pending.deployment.identify_source, identify_target=pending.identify_target,
+    ), restart)
+
+
+async def _serve_companion(
+    settings: Settings, requested: asyncio.Queue[RestartPlan], editor: ConsoleConfiguration,
+    browser_url: str | None,
+) -> bool:
+    browser = None
+    try:
+        while True:
+            engine = asyncio.create_task(_daemon(settings))
+            if browser_url is not None and browser is None:
+                browser = asyncio.create_task(_open_console_browser(browser_url))
+            waiting = asyncio.create_task(requested.get())
+            plan = None
+            try:
+                done, _ = await asyncio.wait((engine, waiting), return_when=asyncio.FIRST_COMPLETED)
+                if waiting in done:
+                    plan = waiting.result()
+                if engine in done:
+                    await engine
+                    return False
+                assert plan is not None
+                engine.cancel()
+                try:
+                    await engine
+                except asyncio.CancelledError:
+                    pass
+                commit = asyncio.create_task(asyncio.to_thread(plan.apply))
+                try:
+                    try:
+                        await asyncio.shield(commit)
+                    finally:
+                        await commit
+                except Exception:
+                    editor.restart_failed()
+                    structlog.get_logger().warning("Console restart apply failed; restoring the preceding engine")
+                else:
+                    return True
+            finally:
+                await _cancel([engine, waiting])
+                if plan is None and waiting.done() and not waiting.cancelled():
+                    plan = waiting.result()
+                if plan is not None:
+                    plan.close()
+    finally:
+        if browser is not None:
+            await _cancel([browser])
+
+
+async def _serve_local_console(
+    host: str, port: int, open_browser: bool, *, db: Path | None = None,
+    settings: Settings | None = None,
+) -> bool:
+    with ExitStack() as shutdown:
+        try:
+            env = settings.env if settings is not None else _runtime_env()
+            path = settings.db if settings is not None else db or Path(env.get("FWD_DB_PATH", "forwarder.db"))
+            view = _console_snapshot(path, env, settings)
+            loop = asyncio.get_running_loop()
+            requested: asyncio.Queue[RestartPlan] = asyncio.Queue()
+            def schedule_restart(plan: RestartPlan) -> None:
+                loop.call_soon_threadsafe(requested.put_nowait, plan)
+
+            editor = ConsoleConfiguration(
+                origin=f"http://{host}:{port}", root=Path.cwd(), db=path,
+                reference=env.get("FWD_DEPLOYMENT"), overrides=os.environ,
+                build=lambda values, data, previous: _console_candidate(path, values, data, previous, settings),
+                restart=schedule_restart if settings is not None else None,
+            )
+            view.configuration = editor
+            worker = shutdown.enter_context(start_console(host, port, view))
+        except Exception:
+            if settings is None:
+                raise ConfigError("Cannot start local console. Check the port and bundled assets.") from None
+            structlog.get_logger().warning("Local console could not start; forwarding continues")
+            await _daemon(settings)
+            return False
+        url = f"http://{host}:{port}/"
+        typer.echo(f"Local console {url}", err=True)
+        browser = asyncio.create_task(_open_console_browser(url)) if open_browser and settings is None else None
+        try:
+            if settings is None:
+                await _until_signal(_wait_for_console(worker))
+                return False
+            return await _serve_companion(settings, requested, editor, url if open_browser else None)
+        finally:
+            if browser is not None:
+                await _cancel([browser])
+            shutdown.close()
+            await asyncio.sleep(0)
+            while not requested.empty():
+                requested.get_nowait().close()
+
+
+def _restart_console_process(db: Path, port: int) -> None:
+    if os.environ.get("FWD_CONSOLE_RESTART_MODE") == "systemd":
+        raise typer.Exit(75)
+    args = [
+        sys.executable, "-m", "fwd.cli.main", "--db", str(db), "run",
+        "--console", "--console-port", str(port),
+    ]
+    if os.name == "nt":
+        args = [subprocess.list2cmdline([item]) for item in args]
+    try:
+        os.execv(sys.executable, args)
+    except OSError:
+        typer.echo("Could not re-execute the console daemon. Start fwd-cli run --console.", err=True)
+        raise typer.Exit(1) from None
+
+
+ConsolePort = Annotated[int, typer.Option(min=1, max=65535)]
+
+
 @app.command()
-def run(ctx: typer.Context) -> None:
+def console(
+    ctx: typer.Context,
+    host: Annotated[str, typer.Option(help="Loopback address. Only 127.0.0.1 is allowed.")] = HOST,
+    port: ConsolePort = PORT,
+    open_browser: bool = False,
+) -> None:
+    """View the local forwarding snapshot without starting the engine."""
+    try:
+        validate_address(host, port)
+    except ValueError as exc:
+        raise typer.BadParameter(str(exc), param_hint="--host/--port") from None
+    _execute(_serve_local_console(host, port, open_browser, db=cast(Path | None, ctx.obj)))
+
+
+@app.command()
+def run(
+    ctx: typer.Context,
+    console: bool = False,
+    console_port: ConsolePort = PORT,
+    open_browser: bool = False,
+) -> None:
     """Run the forwarding daemon."""
-    _execute(_daemon(ctx.obj))
+    if open_browser and not console:
+        raise typer.BadParameter("--open-browser requires --console", param_hint="--open-browser")
+    settings = cast(Settings, ctx.obj)
+    secrets = [settings.env.get(name, "") for name in _RUNTIME_SECRET_NAMES]
+    for endpoint in settings.deployment.webhooks.values():
+        secrets.extend((endpoint.webhook_url, endpoint.secret or ""))
+    ctx.call_on_close(configure_logging(log_path=_log_path(settings.env), secrets=secrets))
+    restart = False
+    try:
+        with ExitStack() as lease:
+            try:
+                lease.enter_context(file_lock(engine_lock(settings.db)))
+            except OSError as error:
+                message = (
+                    "A forwarding daemon already holds this database"
+                    if isinstance(error, LockUnavailable) else "Cannot acquire forwarding database lock"
+                )
+                typer.echo(message, err=True)
+                raise typer.Exit(1) from None
+            if console:
+                restart = _execute(_serve_local_console(HOST, console_port, open_browser, settings=settings))
+            else:
+                _execute(_daemon(settings))
+    finally:
+        if restart:
+            ctx.close()
+    if restart:
+        _restart_console_process(settings.db, console_port)
 
 
 @app.command()
@@ -1326,4 +1766,7 @@ def list_dead_letters(
 
 
 if __name__ == "__main__":
-    app()
+    # Use the same Deployment class as legacy modules that import fwd.cli.main.
+    from fwd.cli.main import app as cli_app
+
+    cli_app()
