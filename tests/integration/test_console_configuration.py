@@ -797,6 +797,7 @@ def test_env_validation_enforces_types_ranges_and_clearable_numbers(
 
 
 def test_env_malformed_request_returns_400_and_empty_port_clears_assignment(folder):
+    (folder / ".env").write_text("FWD_DEPLOYMENT=deployment.yaml\nADMIN_SMTP_PORT=587\n", encoding="utf-8")
     configuration = editor(folder)
     snapshot = get(configuration)
     before = (folder / ".env").read_bytes()
@@ -816,3 +817,36 @@ def test_env_malformed_request_returns_400_and_empty_port_clears_assignment(fold
     status, _ = save(configuration, snapshot, "env", {"ADMIN_SMTP_PORT": ""})
     assert status == 200
     assert "ADMIN_SMTP_PORT" not in effective_env((folder / ".env").read_text(encoding="utf-8"), {})
+
+
+@pytest.mark.parametrize("initial,updates,hint", [
+    ("", {"ADMIN_SMTP_PORT": "587"}, "ADMIN_SMTP_HOST"),
+    ("ADMIN_SMTP_TLS_MODE=obsolete\n", {}, "ADMIN_SMTP_TLS_MODE"),
+    ("ADMIN_FEISHU_WEBHOOK_URL=https://ops.invalid/hook\n", {"ADMIN_EMAIL_TO": "ops@example.org"}, "ADMIN_EMAIL_FROM"),
+    ("ADMIN_SMTP_HOST=mail.invalid\nADMIN_SMTP_PORT=587\nADMIN_EMAIL_FROM=a@example.org\nADMIN_EMAIL_TO=b@example.org\n",
+     {"ADMIN_SMTP_PASSWORD": "synthetic-private-value"}, "ADMIN_SMTP_USERNAME"),
+])
+def test_env_save_validates_complete_candidate_before_writing_generated_key(folder, initial, updates, hint):
+    env = folder / ".env"
+    env.write_text(initial, encoding="utf-8")
+    configuration = editor(folder, reference=None)
+    _assert_rejected_chinese(
+        folder, configuration, get(configuration), "env", updates, ".env", hint, ("synthetic-private-value",)
+    )
+
+
+@pytest.mark.parametrize("webhook,smtp", [(False, False), (True, False), (False, True), (True, True)])
+def test_env_save_allows_each_complete_channel_independently(folder, webhook, smtp):
+    (folder / ".env").unlink()
+    updates = {"FEISHU_RECEIPT_HMAC_KEY": ""}
+    if webhook:
+        updates["ADMIN_FEISHU_WEBHOOK_URL"] = "https://ops.example.org/secret"
+    if smtp:
+        updates.update(ADMIN_SMTP_HOST="mail.example.org", ADMIN_SMTP_PORT="587",
+                       ADMIN_EMAIL_FROM="from@example.org", ADMIN_EMAIL_TO="to@example.org")
+    configuration = editor(folder, reference=None)
+    status, _ = save(configuration, get(configuration), "env", updates)
+    assert status == 200
+    values = effective_env((folder / ".env").read_text(encoding="utf-8"), {})
+    assert bool(values.get("ADMIN_FEISHU_WEBHOOK_URL")) == webhook
+    assert bool(values.get("ADMIN_SMTP_HOST")) == smtp
