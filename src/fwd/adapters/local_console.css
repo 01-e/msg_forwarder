@@ -231,18 +231,27 @@ code, time, .numeric { font-family: var(--mono); font-variant-numeric: tabular-n
   transition: all 0.22s ease;
 }
 .action-btn svg { width: 16px; height: 16px; flex-shrink: 0; }
-.action-btn:hover, .action-btn.active {
+.action-btn:not(:disabled):hover, .action-btn.active {
   background: var(--violet-soft);
   color: var(--violet-deep);
   box-shadow: 6px 6px 14px rgba(124, 58, 237, 0.14), -4px -4px 10px rgba(255, 255, 255, 0.95);
 }
-.action-btn:disabled { opacity: 0.55; cursor: wait; }
+/* Disabled is a resting grey state; only a live request shows the wait cursor. */
+.action-btn:disabled { opacity: 0.55; cursor: not-allowed; filter: grayscale(0.35); }
+.action-btn[aria-busy="true"], .action-btn[aria-busy="true"]:disabled,
+.action-btn.is-loading, .action-btn.is-loading:disabled { cursor: wait; filter: none; }
+.action-btn[aria-busy="true"]::after, .action-btn.is-loading::after {
+  content: ""; width: 12px; height: 12px; flex-shrink: 0; border-radius: 50%;
+  border: 2px solid currentColor; border-right-color: transparent;
+  animation: btn-spin 0.8s linear infinite;
+}
+@keyframes btn-spin { to { transform: rotate(360deg); } }
 .primary-btn {
   background: linear-gradient(135deg, #7C3AED 0%, #6D28D9 100%);
   color: #fff;
   box-shadow: 6px 8px 18px rgba(109, 40, 217, 0.28), inset 2px 2px 6px rgba(255, 255, 255, 0.25);
 }
-.primary-btn:hover {
+.primary-btn:not(:disabled):hover {
   background: linear-gradient(135deg, #6D28D9 0%, #5B21B6 100%);
   color: #fff;
   box-shadow: 6px 10px 22px rgba(91, 33, 182, 0.34);
@@ -671,23 +680,48 @@ main[data-view="config"] > :not(#config) { display: none; }
   font: inherit; font-weight: 700; padding: 4px 7px; border-radius: 8px;
 }
 .config-delete { color: var(--bad); }
-.config-add:hover, .config-delete:hover { background: var(--violet-soft); }
-.config-add:disabled, .config-delete:disabled { opacity: .55; cursor: wait; }
+.config-add:not(:disabled):hover, .config-delete:not(:disabled):hover { background: var(--violet-soft); }
+.config-add:disabled, .config-delete:disabled { opacity: .55; cursor: not-allowed; }
 .config-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 200px), 1fr)); gap: 10px 14px; }
 .config-field { display: grid; gap: 4px; min-width: 0; align-content: start; }
 .config-field > span { color: var(--text-muted); font-size: .82rem; font-weight: 650; overflow-wrap: anywhere; }
 .config-field .clay-input { width: 100%; min-width: 0; }
 .config-field textarea.clay-input { min-height: 70px; height: auto; padding-block: 8px; resize: vertical; }
-.config-field .clay-input:disabled { opacity: .62; }
+.config-field .clay-input:disabled { opacity: .62; cursor: not-allowed; }
+.config-field .clay-input[aria-invalid="true"] {
+  border-color: var(--bad); background: #FFF7F8;
+  box-shadow: var(--clay-inset), 0 0 0 3px rgba(190, 18, 60, 0.16);
+}
 .config-check { align-self: center; display: flex; align-items: center; gap: 8px; }
 .config-check input { accent-color: var(--violet); }
 .config-targets { margin-top: 12px; padding: 12px 0 0; border-top: 1px solid var(--inner-border); }
 .config-feedback { margin: 12px 26px 0; }
+.config-alert {
+  display: grid; gap: 4px; padding: 12px 16px 12px 18px;
+  border: 1px solid rgba(190, 18, 60, 0.28); border-left: 5px solid var(--bad);
+  background: linear-gradient(135deg, rgba(255, 228, 230, 0.96), rgba(255, 241, 242, 0.88));
+  box-shadow: 6px 6px 16px rgba(190, 18, 60, 0.12), -4px -4px 12px rgba(255, 255, 255, 0.72);
+  overflow-wrap: anywhere;
+}
+.config-alert[hidden] { display: none; }
+.config-alert strong { font-family: var(--display); font-size: .95rem; }
+.config-alert span { color: #9F1239; font-weight: 600; }
+.action-hint {
+  font-size: .78rem; font-weight: 650; color: var(--neutral);
+  padding: 4px 10px; border-radius: 999px; background: var(--neutral-bg);
+}
+.restart-slot { display: inline-flex; align-items: center; gap: 8px; }
+.restart-slot.is-disabled { cursor: not-allowed; }
 .config-actions {
   display: flex; align-items: center; justify-content: space-between; gap: 12px;
   flex-wrap: wrap; padding: 12px 26px 16px; border-top: 1px solid var(--inner-border);
 }
-.config-toast { position: fixed; right: 24px; bottom: 24px; z-index: 40; padding: 12px 18px; border-radius: 16px; }
+.config-toast { position: fixed; right: 24px; bottom: 24px; z-index: 40; padding: 12px 18px; border-radius: 16px; max-width: min(460px, calc(100vw - 48px)); }
+.config-toast.is-error {
+  color: var(--bad); font-weight: 650; overflow-wrap: anywhere;
+  background: rgba(255, 228, 230, 0.94); border: 1px solid rgba(190, 18, 60, 0.3);
+  border-left: 5px solid var(--bad);
+}
 @media (max-width: 640px) {
   .config-center-tabs, .config-feedback { margin-inline: 16px; }
   .config-actions { padding-inline: 16px; }

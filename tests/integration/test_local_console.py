@@ -652,3 +652,47 @@ async def test_incomplete_wal_is_reported_without_recreating_sidecars(tmp_path):
     assert data["overview"]["database"] == "unavailable"
     assert {item.name for item in tmp_path.iterdir()} == before
     assert wal.read_bytes() == b"fixture orphan mode"
+
+
+def test_console_assets_separate_disabled_and_busy_button_states_and_surface_errors(
+    tmp_path,
+):
+    view = console_view(tmp_path)
+    _, html_bytes = http(view, request(path="/"))
+    _, css_bytes = http(view, request(path="/console.css"))
+    _, js_bytes = http(view, request(path="/console.js"))
+    html = html_bytes.decode("utf-8")
+    css = css_bytes.decode("utf-8")
+    js = js_bytes.decode("utf-8")
+
+    for marker in (
+        'id="config-error"',
+        'role="alert"',
+        'id="config-toast"',
+        'id="config-restart"',
+        'id="config-restart-hint"',
+        'id="config-restart-wrap"',
+    ):
+        assert marker in html
+
+    disabled_block = css.split(".action-btn:disabled {", 1)[1].split("}", 1)[0]
+    assert "cursor: not-allowed" in disabled_block
+    assert "cursor: wait" not in disabled_block
+    list_disabled = css.split(".config-add:disabled, .config-delete:disabled {", 1)[1].split("}", 1)[0]
+    assert "cursor: not-allowed" in list_disabled
+    assert "cursor: wait" not in list_disabled
+
+    assert ".action-btn:not(:disabled):hover" in css
+    assert ".primary-btn:not(:disabled):hover" in css
+    assert '.action-btn[aria-busy="true"]' in css
+    assert ".action-btn.is-loading" in css
+    assert "cursor: wait" in css
+    assert ".config-alert" in css
+    assert ".config-toast.is-error" in css
+
+    assert "当前为独立查看模式，未托管转发引擎，无法触发重启" in js
+    assert "restart.title = tip" in js
+    assert 'setAttribute("aria-busy", "true")' in js
+    assert 'classList.toggle("is-loading", busy)' in js
+    assert "function failConfig(error)" in js
+    assert 'configToast(title + "：" + error.message, "error")' in js
