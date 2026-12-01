@@ -1,4 +1,5 @@
 import asyncio
+import copy
 import io
 import json
 import os
@@ -469,3 +470,293 @@ def test_systemd_restart_exit_status_is_explicit(folder, monkeypatch):
     )
     result = CliRunner().invoke(cli.app, ["run", "--console"])
     assert result.exit_code == 75
+
+
+def _assert_rejected_chinese(folder, configuration, snapshot, name, data, file, field_hint, forbidden=()):
+    before = (folder / file).read_bytes()
+    status, body = save(configuration, snapshot, name, data)
+    assert status == 422 and body["code"] == "invalid_config"
+    assert any("\u4e00" <= ch <= "\u9fff" for ch in body["error"]), body
+    assert field_hint in body["error"], body
+    for token in forbidden:
+        assert token not in json.dumps(body)
+    assert (folder / file).read_bytes() == before
+    assert not (folder / (file + ".bak")).exists()
+    assert not (folder / "fwd.db").exists()
+
+
+@pytest.mark.parametrize(
+    "mutate, field_hint, forbidden",
+    [
+        (
+            lambda d: d["webhooks"][0].update(webhook_url="not-a-url-canary"),
+            "webhook_url",
+            ("not-a-url-canary",),
+        ),
+        (
+            lambda d: d["webhooks"][0].update(webhook_url="ftp://example.invalid/hook"),
+            "webhook_url",
+            ("ftp://example.invalid/hook",),
+        ),
+        (
+            lambda d: d["webhooks"][0].update(webhook_url="https://example.invalid/bad path"),
+            "webhook_url",
+            ("https://example.invalid/bad path",),
+        ),
+        (
+            lambda d: d["webhooks"][0].update(
+                webhook_url="https://open.feishu.cn/open-apis/bot/hook/legacy-canary"
+            ),
+            "webhook_url",
+            ("legacy-canary",),
+        ),
+        (
+            lambda d: d["webhooks"][0].update(target_id="  "),
+            "target_id",
+            (),
+        ),
+        (
+            lambda d: d["webhooks"][0].update(sender_account_id="  "),
+            "sender_account_id",
+            (),
+        ),
+        (
+            lambda d: d.update(app_bot_destinations={"bot": {"receive_id": " "}}),
+            "receive_id",
+            (),
+        ),
+        (
+            lambda d: d.update(app_bot_destinations={"": {"receive_id": "oc_123"}}),
+            "应用机器人目标",
+            (),
+        ),
+        (
+            lambda d: d.update(
+                real_accounts={
+                    "acct": {"user_data_dir": ".", "expected_account_id": "1000000000000000009"}
+                }
+            ),
+            "user_data_dir",
+            (),
+        ),
+        (
+            lambda d: d.update(
+                real_accounts={
+                    "acct": {"user_data_dir": "profile", "expected_account_id": "not19digits"}
+                }
+            ),
+            "expected_account_id",
+            ("not19digits",),
+        ),
+        (
+            lambda d: d.update(
+                real_accounts={
+                    "acct": {"user_data_dir": "profile", "expected_account_id": "1000000000000000009"}
+                },
+                conversations=[
+                    {
+                        "target_id": "real",
+                        "sender_account_id": "missing_acct",
+                        "url": "https://fixture.feishu.cn/next/messenger/",
+                        "conversation_id": "1000000000000000010",
+                    }
+                ],
+            ),
+            "sender_account_id",
+            ("missing_acct",),
+        ),
+        (
+            lambda d: d.update(
+                real_accounts={
+                    "acct": {"user_data_dir": "profile", "expected_account_id": "1000000000000000009"}
+                },
+                conversations=[
+                    {
+                        "target_id": "real",
+                        "sender_account_id": "acct",
+                        "url": "https://example.invalid/other",
+                        "conversation_id": "1000000000000000010",
+                    }
+                ],
+            ),
+            "url",
+            ("example.invalid",),
+        ),
+        (
+            lambda d: d.update(
+                real_accounts={
+                    "acct": {"user_data_dir": "profile", "expected_account_id": "1000000000000000009"}
+                },
+                conversations=[
+                    {
+                        "target_id": "real",
+                        "sender_account_id": "acct",
+                        "url": "https://fixture.feishu.cn/next/messenger/",
+                        "conversation_id": "bad_cid",
+                    }
+                ],
+            ),
+            "conversation_id",
+            ("bad_cid",),
+        ),
+        (
+            lambda d: d.update(feishu_home_url="https://example.invalid/other"),
+            "feishu_home_url",
+            ("example.invalid",),
+        ),
+        (
+            lambda d: d.update(source_conversations={"s": ""}),
+            "conversation_id",
+            (),
+        ),
+        (
+            lambda d: d["target_conversations"][0].update(conversation_id=" "),
+            "conversation_id",
+            (),
+        ),
+    ],
+)
+def test_deployment_validation_rejects_illegal_inputs_with_chinese_reason(
+    folder, mutate, field_hint, forbidden
+):
+    configuration = editor(folder)
+    snapshot = get(configuration)
+    data = copy.deepcopy(snapshot["deployment"]["data"])
+    mutate(data)
+    _assert_rejected_chinese(
+        folder, configuration, snapshot, "deployment", data, "deployment.yaml", field_hint, forbidden
+    )
+
+
+@pytest.mark.parametrize(
+    "mutate, field_hint",
+    [
+        (lambda r: r["sources"][0].update(source_id=""), "source_id"),
+        (lambda r: r["sources"][0].update(source_id="bad source"), "source_id"),
+        (lambda r: r["rules"][0].update(customer_id=""), "customer_id"),
+        (lambda r: r["customers"][0].update(customer_name="   "), "customer_name"),
+        (lambda r: r["rules"][0].update(rule_id="bad rule"), "rule_id"),
+        (lambda r: r["rules"][0]["targets"][0].update(target_id=" "), "target_id"),
+        (lambda r: r["sources"][0].update(target_endpoint=" "), "target_endpoint"),
+        (lambda r: r["sources"][0].update(target_endpoint="bad endpoint"), "target_endpoint"),
+        (lambda r: r["rules"][0]["targets"][0].update(sender_account_id="  "), "sender_account_id"),
+        (lambda r: r["sources"][0].update(auth_profile_path="   "), "auth_profile_path"),
+        (lambda r: r["rules"][0]["targets"][0].update(sender_type="BAD"), "sender_type"),
+        (lambda r: r["sources"][0].update(source_type="BAD"), "source_type"),
+        (lambda r: r["rules"][0].update(dispatch_mode="BAD"), "dispatch_mode"),
+        (lambda r: r["rules"][0].update(status="ON"), "status"),
+        (lambda r: r["rules"][0].update(allow_image="true"), "allow_image"),
+        (lambda r: r["rules"][0].update(allow_image=1), "allow_image"),
+        (lambda r: r["rules"][0].update(allow_image=None), "allow_image"),
+        (lambda r: r["rules"][0].update(include_keywords="BTC"), "include_keywords"),
+        (lambda r: r["rules"][0].update(include_keywords=[123]), "包含关键词"),
+        (lambda r: r["rules"][0].update(include_keywords=["   "]), "包含关键词"),
+        (lambda r: r["rules"][0].update(speaker_whitelist=["\t"]), "发言人白名单"),
+        (lambda r: r["sources"][0].update(own_account_ids=["bad id"]), "自有账号 ID"),
+        (lambda r: r["sources"][0].update(own_account_ids=[" "]), "自有账号 ID"),
+        (lambda r: r["sources"][0].update(heartbeat_interval_sec=0), "heartbeat_interval_sec"),
+        (lambda r: r["sources"][0].update(heartbeat_interval_sec=-5), "heartbeat_interval_sec"),
+        (lambda r: r["sources"][0].update(heartbeat_interval_sec="30"), "heartbeat_interval_sec"),
+        (lambda r: r["sources"][0].update(heartbeat_interval_sec=True), "heartbeat_interval_sec"),
+        (lambda r: r["sources"][0].update(silent_alert_hours=0), "silent_alert_hours"),
+        (lambda r: r["rules"][0].update(serial_interval_ms=-1), "serial_interval_ms"),
+        (lambda r: r["rules"][0].update(serial_interval_ms="fast"), "serial_interval_ms"),
+        (lambda r: r["sources"][0].update(active_window="EVERYDAY"), "active_window"),
+        (lambda r: r["sources"][0].update(active_window="MON-FRI 23:00-08:00"), "active_window"),
+        (lambda r: r["rules"][0].update(targets=[]), "投递目标"),
+    ],
+)
+def test_rules_validation_rejects_illegal_inputs_and_preserves_literal_keywords(
+    folder, mutate, field_hint
+):
+    configuration = editor(folder)
+    snapshot = get(configuration)
+    data = copy.deepcopy(snapshot["rules"]["data"])
+    mutate(data)
+    _assert_rejected_chinese(
+        folder, configuration, snapshot, "rules", data, "rules.yaml", field_hint
+    )
+
+
+def test_rules_preserves_literal_keyword_padding_on_valid_save(folder):
+    configuration = editor(folder)
+    snapshot = get(configuration)
+    data = copy.deepcopy(snapshot["rules"]["data"])
+    data["rules"][0]["include_keywords"] = [" BTC "]
+    status, _ = save(configuration, snapshot, "rules", data)
+    assert status == 200
+    assert get(configuration)["rules"]["data"]["rules"][0]["include_keywords"] == [" BTC "]
+
+
+@pytest.mark.parametrize(
+    "updates, field_hint, forbidden",
+    [
+        ({"ADMIN_SMTP_PORT": "abc"}, "ADMIN_SMTP_PORT", ()),
+        ({"ADMIN_SMTP_PORT": "0"}, "ADMIN_SMTP_PORT", ()),
+        ({"ADMIN_SMTP_PORT": "65536"}, "ADMIN_SMTP_PORT", ()),
+        ({"ADMIN_SMTP_PORT": 587}, "ADMIN_SMTP_PORT", ()),
+        ({"FEISHU_MEMORY_LIMIT_BYTES": "lots"}, "FEISHU_MEMORY_LIMIT_BYTES", ()),
+        ({"FEISHU_MEMORY_LIMIT_BYTES": "1024"}, "FEISHU_MEMORY_LIMIT_BYTES", ()),
+        ({"FEISHU_MEMORY_LIMIT_BYTES": "99999999999999"}, "FEISHU_MEMORY_LIMIT_BYTES", ()),
+        ({"ADMIN_SMTP_TLS_MODE": "true"}, "ADMIN_SMTP_TLS_MODE", ()),
+        ({"ADMIN_SMTP_TLS_MODE": "1"}, "ADMIN_SMTP_TLS_MODE", ()),
+        ({"ADMIN_SMTP_TLS_MODE": "ssl"}, "ADMIN_SMTP_TLS_MODE", ()),
+        ({"ADMIN_SMTP_TLS_MODE": True}, "ADMIN_SMTP_TLS_MODE", ()),
+        ({"ADMIN_EMAIL_TO": "nobody"}, "ADMIN_EMAIL_TO", ()),
+        ({"ADMIN_EMAIL_TO": "user@localhost"}, "ADMIN_EMAIL_TO", ()),
+        ({"ADMIN_EMAIL_FROM": "a,b@example.com"}, "ADMIN_EMAIL_FROM", ()),
+        ({"ADMIN_SMTP_HOST": "::::"}, "ADMIN_SMTP_HOST", ()),
+        ({"ADMIN_SMTP_HOST": "bad host"}, "ADMIN_SMTP_HOST", ()),
+        ({"ADMIN_SMTP_HOST": "1.2.3.4.5"}, "ADMIN_SMTP_HOST", ()),
+        ({"ADMIN_FEISHU_WEBHOOK_URL": "not-a-url"}, "ADMIN_FEISHU_WEBHOOK_URL", ()),
+        (
+            {"ADMIN_FEISHU_WEBHOOK_URL": "http://insecure.example/hook"},
+            "ADMIN_FEISHU_WEBHOOK_URL",
+            ("http://insecure.example/hook",),
+        ),
+        (
+            {"FEISHU_DELIVERY_WEBHOOK_URL": "https://open.feishu.cn/open-apis/bot/hook/v1-canary"},
+            "FEISHU_DELIVERY_WEBHOOK_URL",
+            ("v1-canary",),
+        ),
+        (
+            {"FEISHU_WEB_HOME_URL": "https://feishu.cn/other"},
+            "FEISHU_WEB_HOME_URL",
+            ("https://feishu.cn/other",),
+        ),
+        ({"FWD_MEDIA_ROOT": "   "}, "FWD_MEDIA_ROOT", ()),
+        ({"FWD_LOG_PATH": " logs/fwd.log "}, "FWD_LOG_PATH", ()),
+        ({"ADMIN_SMTP_PASSWORD": "   "}, "ADMIN_SMTP_PASSWORD", ()),
+        ({"FEISHU_APP_ID": "cli bad!"}, "FEISHU_APP_ID", ()),
+    ],
+)
+def test_env_validation_enforces_types_ranges_and_clearable_numbers(
+    folder, updates, field_hint, forbidden
+):
+    configuration = editor(folder)
+    snapshot = get(configuration)
+    _assert_rejected_chinese(
+        folder, configuration, snapshot, "env", updates, ".env", field_hint, forbidden
+    )
+
+
+def test_env_malformed_request_returns_400_and_empty_port_clears_assignment(folder):
+    configuration = editor(folder)
+    snapshot = get(configuration)
+    before = (folder / ".env").read_bytes()
+    for bad_body in ({"revision": snapshot["env"]["revision"]}, {"revision": snapshot["env"]["revision"], "data": ["not-dict"]}):
+        status, body = send(
+            configuration,
+            "POST",
+            "/api/config/env",
+            bad_body,
+            token=snapshot["token"],
+            extra=(("Origin", ORIGIN), ("Referer", ORIGIN + "/")),
+        )
+        assert status == 400 and body["code"] == "bad_request"
+        assert (folder / ".env").read_bytes() == before
+        assert not (folder / ".env.bak").exists()
+
+    status, _ = save(configuration, snapshot, "env", {"ADMIN_SMTP_PORT": ""})
+    assert status == 200
+    assert "ADMIN_SMTP_PORT" not in effective_env((folder / ".env").read_text(encoding="utf-8"), {})

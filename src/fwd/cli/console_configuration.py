@@ -32,6 +32,12 @@ from fwd.cli.console_env import (
     edit_env,
     effective_env,
 )
+from fwd.cli.console_validation import (
+    FieldError,
+    check_deployment,
+    check_rules,
+    localize,
+)
 from fwd.cli.deployment_config import (
     YAML_SUFFIXES,
     DeploymentValues,
@@ -397,10 +403,12 @@ class ConsoleConfiguration:
         data = body["data"]
         if name == "deployment":
             _merge_webhooks(data, self._deployment_doc(files))
+            check_deployment(data)
             text = _yaml(data)
             parse_deployment(text, path)
         elif name == "rules":
             _merge_source_endpoints(data, self._rules_doc(files))
+            check_rules(data)
             text = _yaml(data)
             self._candidate(files, text)
         else:
@@ -502,7 +510,8 @@ class ConsoleConfiguration:
                 credentials = _literal_secrets(env, self._deployment_doc(files))
             except (ConfigError, ValueError):
                 pass
-            message = _redactor(env, credentials)(str(error))
+            text = str(error) if isinstance(error, FieldError) else localize(str(error))
+            message = _redactor(env, credentials)(text)
             raise ConsoleConfigError(
                 HTTPStatus.UNPROCESSABLE_ENTITY, "invalid_config", message
             ) from None

@@ -197,6 +197,11 @@ def _window_start(pattern: str, local: datetime) -> int | None:
     return int(datetime.combine(local.date(), start, local.tzinfo).timestamp() * 1000)
 
 
+def validate_active_window(pattern: str) -> None:
+    """Raise ValueError unless the silence monitor can evaluate ``pattern``."""
+    _window_start(pattern, datetime(2000, 1, 3))
+
+
 class MaintenanceService:
     def __init__(
         self,
