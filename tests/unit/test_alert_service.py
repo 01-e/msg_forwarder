@@ -119,6 +119,33 @@ def lab() -> Lab:
     return Lab()
 
 
+async def test_local_alert_is_logged_once_and_prior_outage_waits_for_a_channel(lab, caplog):
+    lab.primary.failure = lab.fallback.failure = OSError("offline")
+    await lab.service.emit(lab.event("before restart", Category.DAILY_REPORT))
+    pending = lab.store.data.rows.copy()
+    caplog.clear()
+    local = AlertService(lab.store, primary=None, fallback=None, clock_ms=lambda: lab.ms)
+    assert await local.emit(lab.event(f"token={TOKEN}", Category.DAILY_REPORT)) == Result.DELIVERED
+    for _ in range(3):
+        await local.flush_due()
+        await local.recover_pending()
+    assert len(caplog.messages) == 1 and "local only" in caplog.messages[0]
+    assert TOKEN not in caplog.text and mask_text(f"token={TOKEN}") in caplog.text
+    assert lab.store.data.rows == pending
+    lab.primary.failure = None
+    await lab.service.recover_pending()
+    assert not lab.store.data.rows and "before restart" in lab.primary.calls[-1]
+
+
+@pytest.mark.parametrize("use_primary", [True, False])
+async def test_single_channel_delivery(lab, use_primary):
+    channel = Channel()
+    service = AlertService(lab.store, primary=channel if use_primary else None,
+                           fallback=None if use_primary else channel)
+    assert await service.emit(lab.event("report", Category.DAILY_REPORT)) == Result.DELIVERED
+    assert channel.calls == ["report"] and not lab.store.data.rows
+
+
 async def test_ac13_first_then_29_at_five_minutes(lab: Lab) -> None:
     for n in range(30):
         lab.ms = 2000 * n
