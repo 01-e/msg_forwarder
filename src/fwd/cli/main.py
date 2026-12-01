@@ -90,6 +90,7 @@ from fwd.application.maintenance_service import MaintenanceService
 from fwd.application.mutation_service import MutationService
 from fwd.application.recovery_scanner import RecoveryScanner
 from fwd.cli.console_configuration import Candidate, ConsoleConfiguration, RestartPlan
+from fwd.cli.console_env import RECEIPT_KEY, initialize_receipt_key, merge_env
 from fwd.cli.deployment_config import (
     YAML_SUFFIXES,
     DeploymentValues,
@@ -566,6 +567,7 @@ class Settings:
     db: Path
     env: Mapping[str, str] = field(repr=False)
     deployment: Deployment = field(repr=False)
+    env_file: Path | None = None
     memory_limit_bytes: int = field(init=False)
 
     def __post_init__(self) -> None:
@@ -690,8 +692,7 @@ def _python_deployment(reference: str) -> Deployment:
 def _runtime_env() -> dict[str, str]:
     dotenv = DotEnvSettingsSource(BaseSettings, env_file=".env", case_sensitive=True)
     env = {key: val for key, val in dotenv.env_vars.items() if val is not None}
-    env.update(os.environ)
-    return env
+    return merge_env(env, os.environ)
 
 
 def _settings(db: Path | None) -> Settings:
@@ -708,7 +709,7 @@ def _settings(db: Path | None) -> Settings:
         )
     if deployment.feishu_home_url is None and env.get("FEISHU_WEB_HOME_URL"):
         deployment = replace(deployment, feishu_home_url=env["FEISHU_WEB_HOME_URL"])
-    return Settings(db or Path(env.get("FWD_DB_PATH", "forwarder.db")), env, deployment)
+    return Settings(db or Path(env.get("FWD_DB_PATH", "forwarder.db")), env, deployment, Path.cwd() / ".env")
 
 
 def _log_path(env: Mapping[str, str]) -> Path:
@@ -1451,6 +1452,14 @@ def run(
     if open_browser and not console:
         raise typer.BadParameter("--open-browser requires --console", param_hint="--open-browser")
     settings = cast(Settings, ctx.obj)
+    if settings.env_file is not None:
+        try:
+            file_key = initialize_receipt_key(settings.env_file)
+        except (OSError, ValueError):
+            typer.echo("Cannot initialize FEISHU_RECEIPT_HMAC_KEY in .env", err=True)
+            raise typer.Exit(2) from None
+        process_key = os.environ.get(RECEIPT_KEY, "")
+        settings.env = dict(settings.env) | {RECEIPT_KEY: process_key if process_key.strip() else file_key}
     secrets = [settings.env.get(name, "") for name in _RUNTIME_SECRET_NAMES]
     for endpoint in settings.deployment.webhooks.values():
         secrets.extend((endpoint.webhook_url, endpoint.secret or ""))

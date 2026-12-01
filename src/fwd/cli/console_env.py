@@ -3,17 +3,22 @@
 import ipaddress
 import os
 import re
+import secrets
 from collections.abc import Mapping
 from email.headerregistry import Address
 from io import StringIO
+from pathlib import Path
 from urllib.parse import urlsplit
 
 from dotenv import dotenv_values
 from dotenv.parser import Binding, parse_stream
 
+from fwd.adapters.config_files import file_lock, private_bytes, replace_config
 from fwd.adapters.feishu_dom import messenger_url
 from fwd.application.config_service import ConfigError
 from fwd.cli.console_validation import FieldError
+
+RECEIPT_KEY = "FEISHU_RECEIPT_HMAC_KEY"
 
 ENV_FIELDS = (
     "FWD_DEPLOYMENT",
@@ -27,7 +32,7 @@ ENV_FIELDS = (
     "FEISHU_SENDER_ACCOUNT_ID",
     "FEISHU_DELIVERY_TARGET_ID",
     "FEISHU_DELIVERY_WEBHOOK_URL",
-    "FEISHU_RECEIPT_HMAC_KEY",
+    RECEIPT_KEY,
     "ADMIN_FEISHU_WEBHOOK_URL",
     "ADMIN_SMTP_HOST",
     "ADMIN_SMTP_PORT",
@@ -41,7 +46,7 @@ SECRET_FIELDS = frozenset(
     {
         "FEISHU_APP_SECRET",
         "FEISHU_DELIVERY_WEBHOOK_URL",
-        "FEISHU_RECEIPT_HMAC_KEY",
+        RECEIPT_KEY,
         "ADMIN_FEISHU_WEBHOOK_URL",
         "ADMIN_SMTP_USERNAME",
         "ADMIN_SMTP_PASSWORD",
@@ -84,9 +89,16 @@ def _bindings(text: str) -> tuple[Binding, ...]:
 def effective_env(text: str, overrides: Mapping[str, str]) -> dict[str, str]:
     _bindings(text)
     file_values = dotenv_values(stream=StringIO(text))
-    return {
+    return merge_env({
         name: value for name, value in file_values.items() if value is not None
-    } | dict(overrides)
+    }, overrides)
+
+
+def merge_env(file_values: Mapping[str, str], overrides: Mapping[str, str]) -> dict[str, str]:
+    env = dict(file_values) | dict(overrides)
+    if not env.get(RECEIPT_KEY, "").strip() and RECEIPT_KEY in file_values:
+        env[RECEIPT_KEY] = file_values[RECEIPT_KEY]
+    return env
 
 
 def process_env() -> dict[str, str]:
@@ -161,7 +173,7 @@ def _invalid(name: str, value: str) -> str | None:
     elif name == "ADMIN_SMTP_TLS_MODE":
         if value not in {"implicit", "starttls"}:
             return "只能是 implicit、starttls 或留空"
-    elif name == "FEISHU_RECEIPT_HMAC_KEY":
+    elif name == RECEIPT_KEY:
         if len(value.encode("utf-8")) < 32:
             return "至少需要 32 字节"
     elif name == "FEISHU_WEB_HOME_URL":
@@ -223,6 +235,8 @@ def edit_env(
     for name, value in requested.items():
         if name not in ENV_FIELDS:
             raise FieldError("存在不在可编辑白名单内的环境变量")
+        if name == RECEIPT_KEY and (value is None or value == ""):
+            continue
         if name in FIXED_FIELDS or name in overrides:
             raise FieldError(f"{name}：由进程启动参数或环境变量控制，不能在网页中修改")
         if name in SECRET_FIELDS and (value is None or value == ""):
@@ -232,6 +246,11 @@ def edit_env(
             continue
         updates[name] = _value(name, value)
     current = {row.key: row.value for row in rows if row.key is not None}
+    current_key = current.get(RECEIPT_KEY) or ""
+    if "${" in current_key:
+        current_key = dotenv_values(stream=StringIO(text)).get(RECEIPT_KEY) or ""
+    if RECEIPT_KEY not in updates and not current_key.strip():
+        updates[RECEIPT_KEY] = secrets.token_hex(32)
     cleared &= current.keys()
     if not updates and not cleared:
         return text
@@ -259,3 +278,20 @@ def edit_env(
     ):
         raise FieldError("无法安全地写入更新后的 .env 内容")
     return output
+
+
+def initialize_receipt_key(path: Path) -> str:
+    original = private_bytes(path)
+    text = (original or b"").decode("utf-8")
+    key = effective_env(text, {}).get(RECEIPT_KEY, "")
+    if key.strip():
+        return key
+    with file_lock(path.parent / ".fwd-console.lock"):
+        original = private_bytes(path)
+        text = (original or b"").decode("utf-8")
+        updated = edit_env(text, {}, {})
+        key = effective_env(updated, {}).get(RECEIPT_KEY, "")
+        if not key.strip():
+            raise ConfigError("Cannot initialize receipt signing key")
+        replace_config(path, updated.encode("utf-8"), expected=(original,))
+        return key
