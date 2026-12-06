@@ -499,6 +499,7 @@ async def test_runtime_only_sends_on_configured_admin_channels(world, webhook, s
 
 @pytest.mark.parametrize("changes,field", [
     ({"ADMIN_FEISHU_WEBHOOK_URL": "http://unsafe.invalid"}, "ADMIN_FEISHU_WEBHOOK_URL"),
+    ({"ADMIN_FEISHU_WEBHOOK_URL": "https://ops.invalid/a\x00b"}, "ADMIN_FEISHU_WEBHOOK_URL"),
     ({"ADMIN_SMTP_HOST": ""}, "ADMIN_SMTP_HOST"),
     ({"ADMIN_SMTP_PORT": "1.5"}, "ADMIN_SMTP_PORT"),
     ({"ADMIN_SMTP_USERNAME": "only-user"}, "ADMIN_SMTP_PASSWORD"),
@@ -525,15 +526,26 @@ def test_settings_applies_explicit_browser_memory_limit(world):
     assert settings.memory_limit_bytes == 1_250_000_000
 
 
-@pytest.mark.parametrize("key", [None, "short"])
-def test_real_account_key_fails_before_start(world, key):
+@pytest.mark.parametrize("key", [None, "", "short"])
+def test_first_apply_validates_real_binding_without_requiring_a_generated_key(world, key):
     config = document()
     config["rules"] = config["rules"][:1]
     config["rules"][0]["targets"][0]["sender_type"] = "FEISHU_REAL_ACCOUNT"
-    if key:
+    world.deployment.real_accounts["bot"] = cli.AccountProfile(
+        user_data_dir=world.db.parent / "profile", expected_account_id="7000000000000000001",
+    )
+    world.deployment.conversations["ra", "bot"] = cli.ConversationTarget(
+        url="https://offline-test.feishu.cn/next/messenger/", conversation_id="1000000000000000001",
+    )
+    if key is not None:
         world.env["FEISHU_RECEIPT_HMAC_KEY"] = key
     result = apply_result(world, config)
-    assert result.exit_code == 2 and "32 UTF-8 bytes" in result.output
+    if key == "short":
+        assert result.exit_code == 2 and "32 UTF-8 bytes" in result.output
+    else:
+        assert result.exit_code == 0, result.output
+        world.deployment.real_accounts.clear()
+        assert "Missing real account target binding" in apply_result(world, config).output
 
 
 def test_missing_protocol_fails_before_config_commit(world):

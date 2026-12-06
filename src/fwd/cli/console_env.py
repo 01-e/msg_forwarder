@@ -10,6 +10,7 @@ from io import StringIO
 from pathlib import Path
 from urllib.parse import urlsplit
 
+import httpx
 from dotenv import dotenv_values
 from dotenv.parser import Binding, parse_stream
 
@@ -128,9 +129,10 @@ def _value(name: str, value: object) -> str:
 
 def _https_url(value: str) -> bool:
     try:
+        httpx.URL(value)
         url = urlsplit(value)
         port = url.port
-    except ValueError:
+    except (ValueError, httpx.InvalidURL):
         return False
     return (
         url.scheme == "https"

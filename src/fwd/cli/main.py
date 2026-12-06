@@ -624,10 +624,8 @@ class Settings:
             raise ConfigError("Invalid application bot target binding") from None
         return credentials, destination
 
-    def real_ui(self, key: bytes) -> FeishuWebUI | PlaywrightFeishuWebUI:
+    def _real_history(self) -> dict[str, str]:
         deployment = self.deployment
-        if deployment.web_ui is not None:
-            return replace(deployment.web_ui(key), receipt_key=key)
         history: dict[str, str] = {}
         try:
             for target in deployment.conversations.values():
@@ -638,14 +636,22 @@ class Settings:
                     raise ValueError("invalid or conflicting conversation binding")
             if any(not native_id(profile.expected_account_id) for profile in deployment.real_accounts.values()):
                 raise ValueError("invalid account binding")
-            return PlaywrightFeishuWebUI(
-                trusted_origins=frozenset(feishu_origin(url) for url in history.values()),
-                home_url=next(iter(history.values())),
-                history_url=history.__getitem__,
-                receipt_key=key,
-            )
-        except (ValueError, StopIteration):
+            if not history:
+                raise ValueError("missing conversation binding")
+        except ValueError:
             raise ConfigError("Invalid Feishu Web account or conversation binding") from None
+        return history
+
+    def real_ui(self, key: bytes) -> FeishuWebUI | PlaywrightFeishuWebUI:
+        if self.deployment.web_ui is not None:
+            return replace(self.deployment.web_ui(key), receipt_key=key)
+        history = self._real_history()
+        return PlaywrightFeishuWebUI(
+            trusted_origins=frozenset(feishu_origin(url) for url in history.values()),
+            home_url=next(iter(history.values())),
+            history_url=history.__getitem__,
+            receipt_key=key,
+        )
 
     def require_real_route(self, target: ForwardTarget) -> None:
         if (
@@ -656,12 +662,13 @@ class Settings:
 
     def identify_target(self, target: ForwardTarget) -> str:
         kind = target.sender_type
-        key = self.receipt_key() if kind == SenderType.FEISHU_REAL_ACCOUNT else b""
+        if kind == SenderType.FEISHU_REAL_ACCOUNT and self.env.get(RECEIPT_KEY, "").strip():
+            self.receipt_key()
         if kind not in self.deployment.senders:
             if kind == SenderType.FEISHU_REAL_ACCOUNT:
                 self.require_real_route(target)
                 if self.deployment.web_ui is None:
-                    self.real_ui(key)
+                    self._real_history()
             elif kind == SenderType.FEISHU_WEBHOOK:
                 self.webhook(target)
             elif kind == SenderType.FEISHU_APP_BOT:
