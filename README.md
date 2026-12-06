@@ -14,7 +14,7 @@ flowchart LR
 - **1 秒级并发调度**。机器人和 Webhook 的不同目标可并行投递，默认每 250 ms 检查调度队列。实际送达耗时受采集方式、网络和平台限流影响。真人小号同账号按序节流，默认安全间隔为 1.5 秒。
 - **图文与消息状态同步**。支持时优先发送单气泡图文。真人网页按正文在前、图片按序在后呈现，发送与原地编辑会去掉前导换行。编辑与撤回优先同步原消息，按通道能力执行撤回、补发或管理员告警。
 - **精准过滤与防重复**。支持发言人白名单、黑名单、区分大小写的字面关键词和图片开关。规则按真实会话身份校验全局环路，同一会话的多条命中路由只建一条初始投递。启动水位线截断旧消息，发送前先落盘，回执不明的任务进入死信待复核。
-- **双通道运维告警**。飞书管理员通道优先，失败时切换至 SMTP。掉线、降级、死信、资源异常和每日健康汇总只发给管理员。
+- **管理员告警**。默认将告警写入本地日志。飞书 Webhook 与 SMTP 可分别启用，两者均启用时优先飞书，失败后切换至 SMTP。
 
 ## 飞书投递通道
 
@@ -26,7 +26,7 @@ flowchart LR
 
 ## 5 分钟配置与启动
 
-以下步骤使用 Python 3.11+、`uv` 和带 `systemd` 的 Linux。请先准备有权限的飞书会话、要使用的投递凭据及独立的管理员飞书和 SMTP 配置。安装下载、开通权限和首次网页登录所需时间单独计算。
+以下步骤使用 Python 3.11+、`uv` 和带 `systemd` 的 Linux。开始转发前，请准备有权限的飞书会话和所选投递通道的凭据。安装下载、开通权限和首次网页登录所需时间单独计算。
 
 ### 1. 准备源码与运行目录
 
@@ -65,8 +65,9 @@ sudo install -m 0600 -o fwd -g fwd examples/deployment.example.yaml \
   /srv/fwd_runtime/config/deployment.yaml
 ```
 
-- 在 [.env.example](.env.example) 的本地副本填写 `FEISHU_WEB_HOME_URL`、所选发送通道的凭据和管理员告警配置。Webhook 示例使用单目标环境变量绑定。SMTP TLS 模式可显式填写 `implicit` 或 `starttls`，留空时 465 端口使用 `implicit`，其他端口使用 `starttls`。
-- 按 [规则模板](examples/rules.example.yaml) 替换源会话 ID、发言人和目标。首次只接一种通道时，从快照中移除其他演示规则。飞书网页源和真人发送各自使用独立、已登录且归 `fwd` 所有的 Chromium Profile。真人发送需要至少 32 个 UTF-8 字节且跨重启保持一致的 `FEISHU_RECEIPT_HMAC_KEY`。
+- 按需在 [.env.example](.env.example) 的本地副本填写 `FEISHU_WEB_HOME_URL` 和所选发送通道的凭据。Webhook 示例使用单目标环境变量绑定。
+- 接收外部告警时，可填写管理员 HTTPS Webhook，或填写 SMTP 主机、端口、发件人和收件人。需要 SMTP 认证时同时填写用户名与密码。TLS 模式可填 `implicit` 或 `starttls`，留空时 465 端口使用 `implicit`，其他端口使用 `starttls`。沿用旧模板且只使用本地日志时，也请清空预填的 `ADMIN_SMTP_PORT=587`。
+- 按 [规则模板](examples/rules.example.yaml) 替换源会话 ID、发言人和目标。首次只接一种通道时，从快照中移除其他演示规则。飞书网页源和真人发送各自使用独立、已登录且归 `fwd` 所有的 Chromium Profile。首次运行或总台保存环境配置时会自动补齐 `FEISHU_RECEIPT_HMAC_KEY`。备份私有 `.env` 并跨重启保留此密钥，供真人账号验证已有回执。
 - 在 [YAML 部署绑定模板](examples/deployment.example.yaml) 填入实际会话身份，并在私有 `.env` 中设定 `FWD_DEPLOYMENT=deployment.yaml`。App Bot 的 OpenAPI `oc_…` 收件 ID 和用于防环的实际会话 ID 分开配置。内置飞书网页源的 `source_conversations` 可省略，填写时须与规则中的真实源会话 ID 一致。相同会话的各通道或别名共用同一个实际会话 ID。
 - 旧部署可继续使用 `FWD_DEPLOYMENT=local_deployment.py` 或模块名 `local_deployment`。小众网站协议、DOM 适配器和其他高级扩展继续使用受信任的 [Python 部署模块](examples/local_deployment.example.py)。
 
