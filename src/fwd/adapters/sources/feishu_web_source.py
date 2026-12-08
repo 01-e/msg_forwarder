@@ -24,7 +24,7 @@ from playwright.async_api import Error as PlaywrightError
 from playwright.async_api import TimeoutError as PlaywrightTimeoutError
 
 from fwd.domain.formatter import format_card, format_quote
-from fwd.domain.masking import mask_text
+from fwd.domain.masking import mask_secret, mask_text
 from fwd.domain.models import (
     ImageAsset,
     MessageType,
@@ -63,6 +63,8 @@ def _diagnose(exc: Exception) -> tuple[str, dict[str, object]]:
     reason = "session_interrupted"
     if isinstance(exc, (PlaywrightTimeoutError, TimeoutError)):
         reason = "browser_timeout"
+    elif isinstance(exc, PlaywrightError) and "ERR_TOO_MANY_REDIRECTS" in message:
+        reason = "invalid_feishu_redirect"
     elif isinstance(exc, PlaywrightError) and any(marker in message.lower() for marker in (
         "processsingleton", "singletonlock", "profile appears to be in use",
         "user data directory is already in use",
@@ -76,7 +78,9 @@ def _diagnose(exc: Exception) -> tuple[str, dict[str, object]]:
     # Driver call logs can contain whole documents, navigation URLs and launch arguments.
     # Keep the exception's headline and frame locations without source lines or locals.
     headline = message.splitlines()[0] if message else ""
-    headline = re.sub(r"https?://\S+|<[^>]*>|(?:[A-Za-z]:[\\/]|/)[^\s]+", "[private]", headline)
+    headline = re.sub(r"https?://\S+|<[^>]+>.*|(?:[A-Za-z]:[\\/]|/)[^\s]+", "[private]", headline)
+    if reason == "session_interrupted" and re.fullmatch(r"[\w.+/-]+", headline):
+        headline = mask_secret(headline)
     diagnostic: dict[str, object] = {
         "error": type(exc).__name__ + "(" + repr(mask_text(headline)[:400]) + ")",
         "frames": [f"{Path(frame.filename).name}:{frame.lineno}:{frame.name}"

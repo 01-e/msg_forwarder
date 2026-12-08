@@ -5,11 +5,13 @@ from __future__ import annotations
 from collections.abc import AsyncIterator
 from dataclasses import replace
 from typing import TYPE_CHECKING, Literal, TypedDict, cast
+from urllib.parse import urlsplit
 
 import structlog
 
 from fwd.adapters.feishu_dom import (
     LOGIN,
+    MESSENGER,
     SCROLLER,
     RowEvidence,
     feishu_origin,
@@ -289,18 +291,27 @@ class PlaywrightFeishuPageProtocol:
             current = feishu_origin(page.url)
         except ValueError:
             raise SourceError("invalid_feishu_redirect") from None
-        if current != self._origin:
-            if await page.locator(LOGIN).is_visible():
-                return
+        if self._home_url:
+            # DOMContentLoaded frequently precedes the SPA's login panel or error page.
+            shell = page.locator(f"{LOGIN}, {SCROLLER}, [data-feed-id] .a11y_feed_card_item").filter(visible=True)
+            missing = page.get_by_text("This page isn't available", exact=True).filter(visible=True)
+            await shell.or_(missing).first.wait_for(state="visible")
             try:
-                landing = messenger_url(page.url)
+                current = feishu_origin(page.url)
             except ValueError:
                 raise SourceError("invalid_feishu_redirect") from None
+            if not await shell.count() and await missing.count():
+                raise SourceError("feishu_page_not_found")
+            if await page.locator(LOGIN).is_visible():
+                return
+        if current != self._origin:
+            if urlsplit(page.url).path.rstrip("/") != MESSENGER.rstrip("/"):
+                raise SourceError("invalid_feishu_redirect")
             structlog.get_logger().warning(
                 "Feishu messenger redirected to another tenant",
                 configured_origin=self._origin, landed_origin=current,
             )
-            self._home_url, self._origin = landing, current
+            self._home_url, self._origin = current + MESSENGER, current
         await select_chat(page, target_endpoint)
         status = await inspect_chat(page)
         if status["login"]:

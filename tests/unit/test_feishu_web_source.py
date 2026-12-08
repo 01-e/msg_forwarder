@@ -581,6 +581,7 @@ async def test_public_error_chain_and_no_disclosure(rig, caplog):
 @pytest.mark.parametrize(("failure", "reason"), [
     (async_api.TimeoutError("Locator timed out: token=private-token-123"), "browser_timeout"),
     (async_api.Error("Failed to create ProcessSingleton"), "profile_in_use"),
+    (async_api.Error("Page.goto: net::ERR_TOO_MANY_REDIRECTS"), "invalid_feishu_redirect"),
     (RuntimeError("database unavailable"), "session_interrupted"),
 ])
 async def test_listener_reports_cause_without_exposing_browser_data(rig, failure, reason):
@@ -616,12 +617,35 @@ async def test_first_poll_must_succeed_before_reconnect_publishes_online(rig):
     assert rig.hooks.states[-1].offline_since_ms is None
 
 
+async def test_reconnected_observer_updates_the_cli_database(rig, tmp_path):
+    from fwd.cli import main
+
+    db = tmp_path / "state.db"
+    store = SQLiteRepositoryStore(db)
+    async with store.transaction() as repo:
+        await repo.save_source_config(rig.channel)
+    bindings = main.SourceBindings(store, main.SQLiteMaintenanceStore(db), AsyncMock(), rig.media, AsyncMock())
+    rig.parser.open_chat.side_effect = [async_api.TimeoutError("navigation timeout"), None]
+    await rig.start(recovery=bindings)
+    status = await main._status(main.Settings(db, {}, main.Deployment()), None, 10)
+    assert status["sources"][0]["session_status"] == ONLINE
+    async with open_database(db) as conn:
+        events = await conn.execute_fetchall(
+            "SELECT to_status, reason FROM channel_session_events WHERE source_id=? ORDER BY rowid",
+            (rig.channel.source_id,),
+        )
+    assert [tuple(event) for event in events] == [(RECONNECT, "browser_timeout"), (ONLINE, "live_ready")]
+
+
 async def test_messenger_redirect_reuses_only_a_trusted_landing(monkeypatch):
     original = "https://old.feishu.cn/next/messenger/"
     actual = "https://new.feishu.cn/next/messenger/"
     parser = protocol.PlaywrightFeishuPageProtocol(original)
-    page = Mock(url=actual, goto=AsyncMock(return_value=Mock(status=200)))
+    page = Mock(url=actual + "?from=login", goto=AsyncMock(return_value=Mock(status=200)))
     page.locator.return_value.is_visible = AsyncMock(return_value=False)
+    shell = page.locator.return_value.filter.return_value
+    shell.count = AsyncMock(return_value=1)
+    shell.or_.return_value.first.wait_for = AsyncMock()
     monkeypatch.setattr(protocol, "select_chat", AsyncMock())
     monkeypatch.setattr(protocol, "inspect_chat", AsyncMock(return_value={
         "login": False, "account": "123", "scroll": False,
@@ -631,6 +655,11 @@ async def test_messenger_redirect_reuses_only_a_trusted_landing(monkeypatch):
         page.goto.assert_awaited_with(url, wait_until="domcontentloaded")
     page.url = "https://example.org/next/messenger/"
     with pytest.raises(web.SourceError, match="invalid_feishu_redirect"):
+        await parser.open_chat(page, "1" * 19)
+    page.url = actual
+    shell.count.return_value = 0
+    page.get_by_text.return_value.filter.return_value.count = AsyncMock(return_value=1)
+    with pytest.raises(web.SourceError, match="feishu_page_not_found"):
         await parser.open_chat(page, "1" * 19)
     page.goto.return_value = Mock(status=404)
     with pytest.raises(web.SourceError, match="feishu_page_not_found"):
