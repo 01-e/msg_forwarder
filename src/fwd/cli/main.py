@@ -46,7 +46,12 @@ from structlog.typing import EventDict, Processor
 
 from fwd.adapters.alerts.admin_feishu import AdminFeishuAlertAdapter
 from fwd.adapters.alerts.admin_smtp import AdminSmtpAlertAdapter
-from fwd.adapters.config_files import LockUnavailable, engine_lock, file_lock
+from fwd.adapters.config_files import (
+    LockUnavailable,
+    engine_lock,
+    file_lock,
+    private_bytes,
+)
 from fwd.adapters.console_snapshot import ConsoleInputs, ConsoleSnapshot
 from fwd.adapters.db.connection import open_database
 from fwd.adapters.db.sqlite_repos import SQLiteMaintenanceStore, SQLiteRepositoryStore
@@ -89,6 +94,7 @@ from fwd.application.ingestion_service import IngestionService, route_identity
 from fwd.application.maintenance_service import MaintenanceService
 from fwd.application.mutation_service import MutationService
 from fwd.application.recovery_scanner import RecoveryScanner
+from fwd.cli import feishu_login
 from fwd.cli.console_configuration import Candidate, ConsoleConfiguration, RestartPlan
 from fwd.cli.console_env import (
     RECEIPT_KEY,
@@ -127,6 +133,8 @@ from fwd.ports.source_adapter import (
 app = typer.Typer(pretty_exceptions_enable=False, add_completion=False)
 dlq = typer.Typer()
 app.add_typer(dlq, name="dlq")
+auth = typer.Typer(help="管理飞书网页采集源的扫码登录。")
+app.add_typer(auth, name="auth")
 _T = TypeVar("_T")
 _SECRET = re.compile(
     r"cookie|token|secret|password|passwd|authoriz|credential|signature|webhook|expires|api.?key|(?:^|[_-])(?:sig|sign|key|policy|auth|se|sp|sv)(?:$|[_-])",
@@ -1195,6 +1203,40 @@ def main(
     except Exception:
         typer.echo("Cannot load deployment configuration", err=True)
         raise typer.Exit(1) from None
+
+
+@auth.command("login")
+def auth_login(
+    ctx: typer.Context,
+    source: Annotated[str, typer.Option("--source", help="规则中的飞书采集源 ID")],
+    output: Annotated[Path | None, typer.Option(help="临时二维码 PNG 路径，须为新文件")] = None,
+    home_url: Annotated[str | None, typer.Option(help="飞书租户的 /next/messenger/ 入口")] = None,
+    timeout: Annotated[int, typer.Option(min=1, help="等待扫码登录的秒数")] = 300,
+    update_env: Annotated[bool | None, typer.Option("--update-env/--no-update-env")] = None,
+) -> None:
+    """使用绑定的采集 Profile 在无界面服务器上扫码登录。"""
+    settings: Settings = ctx.obj
+    env_file = settings.env_file or Path(".env")
+
+    async def authenticate() -> None:
+        original = private_bytes(env_file)
+        channel = None
+        if settings.db.is_file():
+            async with SQLiteRepositoryStore(settings.db).transaction() as repo:
+                channel = await repo.get_source(source)
+        if channel is None and Path("rules.yaml").is_file():
+            rules = _config(settings.db).parse(Path("rules.yaml").read_text(encoding="utf-8"))
+            channel = next((item for item in rules.sources if item.source_id == source), None)
+        if channel is None or channel.source_type != SourceType.FEISHU_CHAT or not channel.auth_profile_path.strip():
+            raise ConfigError("请指定已绑定 auth_profile_path 的 FEISHU_CHAT 采集源")
+        home = home_url or settings.deployment.feishu_home_url or ""
+        actual = await feishu_login.login(Path(channel.auth_profile_path), home, output, timeout, typer.echo)
+        typer.echo(f"登录成功，实际飞书入口为 {actual}")
+        if update_env or (update_env is None and typer.confirm("将此入口同步到 .env 的 FEISHU_WEB_HOME_URL？", default=False)):
+            feishu_login.save_home(env_file, actual, original)
+            typer.echo("已保存 .env。显式配置的部署入口或进程环境仍按原优先级生效。")
+
+    _execute(authenticate())
 
 
 @app.command("convert-deployment")
