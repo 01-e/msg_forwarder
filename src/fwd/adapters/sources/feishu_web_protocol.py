@@ -8,6 +8,8 @@ from typing import TYPE_CHECKING, Literal, TypedDict, cast
 from urllib.parse import urlsplit
 
 import structlog
+from playwright.async_api import Error as PlaywrightError
+from playwright.async_api import TimeoutError as PlaywrightTimeoutError
 
 from fwd.adapters.feishu_dom import (
     LOGIN,
@@ -261,6 +263,16 @@ class _Observation:
             await self._handle.dispose()
 
 
+def _trusted_page(url: str) -> bool:
+    if url == "about:blank":
+        return True
+    try:
+        feishu_origin(url)
+    except ValueError:
+        return False
+    return True
+
+
 class PlaywrightFeishuPageProtocol:
     """Resolve a configured numeric Web chat ID in a persistent Feishu profile."""
 
@@ -273,20 +285,50 @@ class PlaywrightFeishuPageProtocol:
         self._account: str | None = None
         self._origin: str | None = None
 
-    async def open_chat(self, page: Page, target_endpoint: str) -> None:
+    async def open_chat(self, page: Page, target_endpoint: str) -> Page:
         if not native_id(target_endpoint):
             raise SourceError("invalid_feishu_chat_id")
+        context = page.context
+        for attempt in range(3):
+            try:
+                return await self._open_chat(page, target_endpoint, navigate=attempt == 0)
+            except PlaywrightError as exc:
+                if attempt == 2 or not any(marker in str(exc).lower() for marker in (
+                    "targetclosederror", "has been closed", "execution context was destroyed",
+                    "cannot find context with specified id", "frame was detached",
+                    "interrupted by another navigation",
+                )):
+                    raise
+                available = [candidate for candidate in context.pages
+                             if not candidate.is_closed() and _trusted_page(candidate.url)]
+                if available:
+                    page = available[-1]
+                elif page.is_closed():
+                    try:
+                        page = await context.wait_for_event("page", timeout=1000)
+                    except PlaywrightTimeoutError:
+                        continue
+                    except PlaywrightError:
+                        raise exc from None
+        raise AssertionError("unreachable")
+
+    async def _open_chat(self, page: Page, target_endpoint: str, *, navigate: bool) -> Page:
         self._target, self._account = target_endpoint, None
         if self._home_url:
             self._origin = feishu_origin(self._home_url)
-            response = await page.goto(self._home_url, wait_until="domcontentloaded")
-            if response is not None and response.status >= 400:
-                raise SourceError("feishu_page_not_found" if response.status == 404 else "feishu_navigation_failed")
+            if navigate:
+                response = await page.goto(self._home_url, wait_until="domcontentloaded")
+                if response is not None and response.status >= 400:
+                    raise SourceError("feishu_page_not_found" if response.status == 404 else "feishu_navigation_failed")
         else:
             try:
                 self._origin = feishu_origin(messenger_url(page.url))
             except ValueError:
                 raise SourceError("feishu_web_home_url_required") from None
+        if not navigate:
+            if page.url == "about:blank":
+                await page.wait_for_url(lambda url: url != "about:blank", wait_until="domcontentloaded")
+            await page.wait_for_load_state("domcontentloaded")
         try:
             current = feishu_origin(page.url)
         except ValueError:
@@ -303,7 +345,7 @@ class PlaywrightFeishuPageProtocol:
             if not await shell.count() and await missing.count():
                 raise SourceError("feishu_page_not_found")
             if await page.locator(LOGIN).is_visible():
-                return
+                return page
         if current != self._origin:
             if urlsplit(page.url).path.rstrip("/") != MESSENGER.rstrip("/"):
                 raise SourceError("invalid_feishu_redirect")
@@ -315,7 +357,7 @@ class PlaywrightFeishuPageProtocol:
         await select_chat(page, target_endpoint)
         status = await inspect_chat(page)
         if status["login"]:
-            return
+            return page
         self._account = status["account"]
         if not self._account:
             raise SourceError("feishu_account_identity_unavailable")
@@ -325,6 +367,7 @@ class PlaywrightFeishuPageProtocol:
                 .filter(visible=True)
                 .evaluate("el => { el.scrollTop = el.scrollHeight; }")
             )
+        return page
 
     async def probe(self, page: Page) -> PageHealth:
         if page.is_closed():

@@ -21,6 +21,7 @@ from urllib.parse import urlsplit
 
 import structlog
 from playwright.async_api import Error as PlaywrightError
+from playwright.async_api import Page
 from playwright.async_api import TimeoutError as PlaywrightTimeoutError
 
 from fwd.domain.formatter import format_card, format_quote
@@ -35,7 +36,7 @@ from fwd.domain.models import (
 from fwd.ports.source_adapter import EditedMessage, IncomingMessage, SourceCallbacks
 
 if TYPE_CHECKING:
-    from playwright.async_api import BrowserContext, ElementHandle, Page, Playwright
+    from playwright.async_api import BrowserContext, ElementHandle, Playwright
 
 _psutil = import_module("psutil")
 _HOUR_MS = 3_600_000
@@ -216,8 +217,8 @@ class LiveObservation(_PrivatePort, Protocol):
 
 
 class FeishuPageProtocol(_PrivatePort, Protocol):
-    async def open_chat(self, page: Page, target_endpoint: str) -> None:
-        """Open the configured chat and verify its identity before returning."""
+    async def open_chat(self, page: Page, target_endpoint: str) -> Page | None:
+        """Verify the chat and return the active page if it replaced the original."""
         ...
 
     async def probe(self, page: Page) -> PageHealth: ...
@@ -559,6 +560,7 @@ class FeishuWebSource(_Private):
         self._images: dict[str, tuple[tuple[bytes, ...], tuple[ImageAsset, ...]]] = {}
         self._document_origin: tuple[str, str, int]
         self._isolated = False
+        self._state_sync_failed = False
 
     async def start(self, channel: SourceChannel, callbacks: SourceCallbacks) -> None:
         if self._owner is not None and not self._owner.done():
@@ -683,7 +685,9 @@ class FeishuWebSource(_Private):
                 code = "browser_exit_unconfirmed" if self._isolated else reason
                 await self._state(SessionStatus.OFFLINE_ALERTED, code)
                 raise _Fault(code)
-            if retries == 0:
+            # Each attempt drains and closes its observer before reporting an outage.
+            # A failed ONLINE write during healthy consumption is retried in place.
+            if retries == 0 and self._page is None:
                 await self._state(SessionStatus.RECONNECTING, reason)
             if reason != "memory_restart":
                 retries += 1
@@ -753,7 +757,9 @@ class FeishuWebSource(_Private):
             async with asyncio.timeout(self._timeout):
                 await session.start()
                 page = await session.page()
-                await self._parser.open_chat(page, self._channel.target_endpoint)
+                active = await self._parser.open_chat(page, self._channel.target_endpoint)
+                if isinstance(active, Page):
+                    page = active
             await self._healthy(page)
             async with self._lock:
                 async with asyncio.timeout(self._timeout):
@@ -779,10 +785,7 @@ class FeishuWebSource(_Private):
                         watch.result()
                 if watches[1].done():
                     return
-                await self._consume(page, observer)
-                await self._state(SessionStatus.ONLINE, "live_ready", recovered)
-                self._offline = None
-                self._online = True
+                await self._consume(page, observer, ready_at=recovered)
                 if not ready.done():
                     ready.set_result(None)
             await self._stream(page, observer, watches)
@@ -820,12 +823,44 @@ class FeishuWebSource(_Private):
             if watch.done():
                 watch.result()
 
-    async def _consume(self, page: Page, observer: LiveObservation) -> bool:
+    async def _consume(
+        self, page: Page, observer: LiveObservation, *, ready_at: int | None = None
+    ) -> bool:
         async with asyncio.timeout(self._timeout):
             events = await observer.poll()
+        aligned = False
         for event in events:
-            await self._handoff(page, event)
+            accepted = await self._handoff(page, event)
+            if accepted and not aligned:
+                await self._align_online(self._clock(), check_store=True)
+                aligned = True
+        if not events and not self._online:
+            await self._align_online(self._clock() if ready_at is None else ready_at)
         return bool(events)
+
+    async def _align_online(self, at: int, *, check_store: bool = False) -> None:
+        try:
+            if self._online:
+                if not check_store:
+                    return
+                # The store retains an outage timestamp until the live observer recovers.
+                saved = await self._hooks.read(self._channel.source_id)
+                if saved.offline_since_ms is None:
+                    self._state_sync_failed = False
+                    return
+                self._online = False
+            await self._state(SessionStatus.ONLINE, "live_ready", at)
+        except Exception as exc:
+            if not self._state_sync_failed:
+                structlog.get_logger().error(
+                    "Could not synchronize live Feishu source state",
+                    source_id=self._channel.source_id, **_diagnose(exc)[1],
+                )
+            self._state_sync_failed = True
+            return
+        self._state_sync_failed = False
+        self._offline = None
+        self._online = True
 
     async def backfill(self, *, last_watermark_ms: int, recovered_at_ms: int) -> None:
         if not _timestamp(last_watermark_ms) or not _timestamp(recovered_at_ms):
@@ -878,24 +913,22 @@ class FeishuWebSource(_Private):
                     await self._handoff(page, row)
         self._last_window = (watermark, recovered)
 
-    async def _handoff(self, page: Page, event: Event) -> None:
+    async def _handoff(self, page: Page, event: Event) -> bool:
         if asyncio.current_task() is not self._owner:
             # Explicit callers own retries. The public boundary sanitizes their error.
-            await self._event(page, event)
-            return
+            return await self._event(page, event)
         while True:
             try:
-                await self._event(page, event)
-                return
+                return await self._event(page, event)
             except Exception:
                 # Keep the drained event, its order, and the original recovery instant.
                 # A transient local transaction failure is not a new browser outage.
                 await self._sleep(self._poll)
 
-    async def _event(self, page: Page, event: Event) -> None:
+    async def _event(self, page: Page, event: Event) -> bool:
         try:
             if isinstance(event, MessageSnapshot):
-                await self._new(page, event)
+                return await self._new(page, event)
             elif isinstance(event, (Edit, Recall)):
                 mid = event.native_msg_id
                 if not mid.strip() and isinstance(event, Edit) and event.reference:
@@ -905,11 +938,12 @@ class FeishuWebSource(_Private):
                 if not mid.strip() or not _timestamp(event.updated_at_ms):
                     raise _Parse("invalid_change")
                 if mid in self._recalled:
-                    return
+                    return False
                 if mid in self._known or await self._hooks.has_message(
                     self._channel.source_id, mid
                 ):
                     await self._mutation(page, event)
+                    return True
                 else:
                     # A live change may arrive before the add in another queued batch.
                     self._pending.setdefault(mid, []).append(event)
@@ -917,6 +951,7 @@ class FeishuWebSource(_Private):
                 raise _Parse("invalid_event")
         except _Parse as fault:
             await _finish(self._hooks.parse_error(self._channel.source_id, str(fault)))
+        return False
 
     async def _snapshot(
         self, page: Page, ref: str, expected_id: str
@@ -939,12 +974,12 @@ class FeishuWebSource(_Private):
             for v in (row.native_msg_id, row.sender_id, row.sender_name)
         )
 
-    async def _new(self, page: Page, row: MessageSnapshot) -> None:
+    async def _new(self, page: Page, row: MessageSnapshot) -> bool:
         if not _timestamp(row.source_created_ms):
             raise _Parse("invalid_message_time")
         if any(lo <= row.source_created_ms <= hi for lo, hi in self._skipped):
             self._pending.pop(row.native_msg_id, None)
-            return
+            return False
         if not self._identity(row):
             original_time = row.source_created_ms
             row = await self._snapshot(
@@ -984,6 +1019,7 @@ class FeishuWebSource(_Private):
             await self._event(page, changes[0])
             changes.pop(0)
         self._pending.pop(mid, None)
+        return True
 
     @staticmethod
     def _kind(row: MessageSnapshot) -> MessageType | Literal["QUOTE", "CARD", "FILE"]:
