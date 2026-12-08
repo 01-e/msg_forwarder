@@ -147,12 +147,14 @@ class ConfigService:
         *, clock_ms: Callable[[], int] = _now_ms,
         identify_source: Callable[[SourceChannel], str] = lambda source: source.target_endpoint,
         identify_target: Callable[[ForwardTarget], str] = lambda target: target.target_id,
+        validate_snapshot: Callable[[ConfigSnapshot], None] | None = None,
     ) -> None:
         self._store = store
         self._parse_yaml = parse_yaml
         self._clock_ms = clock_ms
         self._identify_source = identify_source
         self._identify_target = identify_target
+        self._validate_snapshot = validate_snapshot
 
     def parse(self, yaml_text: str) -> ConfigSnapshot:
         """Parse and validate the shape of a complete input snapshot."""
@@ -174,6 +176,8 @@ class ConfigService:
     def _prepare(
         self, candidate: ConfigSnapshot, previous: ConfigSnapshot,
     ) -> tuple[dict[str, Customer], dict[str, SourceChannel], dict[str, ForwardRule]]:
+        if self._validate_snapshot is not None:
+            self._validate_snapshot(candidate)
         customers = {row.customer_id: row for row in candidate.customers}
         sources = {row.source_id: row for row in candidate.sources}
         rules = {row.rule_id: row for row in candidate.rules}

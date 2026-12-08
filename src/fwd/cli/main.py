@@ -122,7 +122,7 @@ from fwd.domain.models import (
     SourceType,
 )
 from fwd.ports.repositories import Repositories
-from fwd.ports.sender_adapter import SenderAdapter
+from fwd.ports.sender_adapter import SenderAdapter, SendRejected
 from fwd.ports.source_adapter import (
     EditedMessage,
     HistorySourceAdapter,
@@ -607,11 +607,26 @@ class Settings:
         if endpoint is None and self.env.get("FEISHU_DELIVERY_TARGET_ID") == target.target_id:
             try:
                 endpoint = WebhookEndpoint(webhook_url=self.env.get("FEISHU_DELIVERY_WEBHOOK_URL", ""))
-            except ValueError:
+            except (ValueError, SendRejected):
                 raise ConfigError("Invalid webhook target binding") from None
         if endpoint is None:
             raise ConfigError("Missing webhook target binding")
         return endpoint
+
+    def validate_webhook_binding(self, snapshot: ConfigSnapshot) -> None:
+        target_id = self.env.get("FEISHU_DELIVERY_TARGET_ID", "")
+        url = self.env.get("FEISHU_DELIVERY_WEBHOOK_URL", "")
+        if not target_id and not url:
+            return
+        if not target_id or not url:
+            raise ConfigError("FEISHU_DELIVERY_TARGET_ID 与 FEISHU_DELIVERY_WEBHOOK_URL 必须同时配置")
+        if not any(target.sender_type == SenderType.FEISHU_WEBHOOK and target.target_id == target_id
+                   for rule in snapshot.rules for target in rule.targets):
+            raise ConfigError("FEISHU_DELIVERY_TARGET_ID 未匹配 rules.yaml 中的 Webhook target_id")
+        try:
+            WebhookEndpoint(webhook_url=url)
+        except (ValueError, SendRejected):
+            raise ConfigError("FEISHU_DELIVERY_WEBHOOK_URL 需要有效的 Webhook 地址") from None
 
     def app_bot(self, target: ForwardTarget) -> tuple[AppCredentials, AppBotDestination]:
         try:
@@ -696,14 +711,23 @@ def _config(path: Path, settings: Settings | None = None) -> ConfigService:
         store, parse_yaml,
         identify_source=settings.deployment.identify_source,
         identify_target=settings.identify_target,
+        validate_snapshot=settings.validate_webhook_binding,
     )
 
 
 def _python_deployment(reference: str) -> Deployment:
-    if Path(reference).suffix.lower() == ".py":
-        loaded = run_path(reference).get("deployment")
-    else:
-        loaded = getattr(import_module(reference), "deployment", None)
+    # Installed console scripts do not put the working directory on sys.path.
+    # Allow sibling imports only while loading an explicitly trusted deployment.
+    file = Path(reference).suffix.lower() == ".py"
+    directory = str(Path(reference).resolve().parent if file else Path.cwd())
+    sys.path.insert(0, directory)
+    try:
+        if file:
+            loaded = run_path(reference).get("deployment")
+        else:
+            loaded = getattr(import_module(reference), "deployment", None)
+    finally:
+        sys.path.remove(directory)
     if not isinstance(loaded, Deployment):
         raise ConfigError("Python configuration must export a Deployment as deployment")
     return loaded
@@ -717,6 +741,8 @@ def _runtime_env() -> dict[str, str]:
 
 def _settings(db: Path | None) -> Settings:
     env = _runtime_env()
+    if sys.platform.startswith("linux") and not os.environ.get("PLAYWRIGHT_BROWSERS_PATH"):
+        os.environ["PLAYWRIGHT_BROWSERS_PATH"] = env.get("PLAYWRIGHT_BROWSERS_PATH") or "/srv/fwd_runtime/browsers"
     reference = env.get("FWD_DEPLOYMENT")
     if not reference:
         deployment = Deployment()
@@ -1339,6 +1365,7 @@ def _console_candidate(
     return Candidate(ConfigService(
         SQLiteRepositoryStore(db), parse_config_yaml,
         identify_source=pending.deployment.identify_source, identify_target=pending.identify_target,
+        validate_snapshot=pending.validate_webhook_binding,
     ), restart)
 
 
