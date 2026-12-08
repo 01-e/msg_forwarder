@@ -471,6 +471,47 @@ async def test_runtime_rejects_invalid_admin_smtp_tls_mode(world):
             pytest.fail("Invalid SMTP configuration allowed runtime startup")
 
 
+@pytest.mark.parametrize("webhook,smtp", [(False, False), (True, False), (False, True), (True, True)])
+async def test_runtime_only_sends_on_configured_admin_channels(world, webhook, smtp, monkeypatch):
+    http = AsyncMock()
+    mail = AsyncMock()
+    monkeypatch.setattr(cli.AdminFeishuAlertAdapter, "send_alert", http)
+    monkeypatch.setattr(cli.AdminSmtpAlertAdapter, "send_alert", mail)
+    if not webhook:
+        world.env["ADMIN_FEISHU_WEBHOOK_URL"] = ""
+    if not smtp:
+        for name in world.env:
+            if name.startswith(("ADMIN_SMTP_", "ADMIN_EMAIL_")):
+                world.env[name] = ""
+    async with cli.build_runtime(world) as (runtime, _):
+        service = runtime.bindings.alerts
+        await service.emit(cli.AlertEvent(category=cli.AlertCategory.DAILY_REPORT, text="status", occurred_at_ms=0))
+        for _ in range(3):
+            await service.flush_due()
+            await service.recover_pending()
+        assert http.await_count == int(webhook)
+        assert mail.await_count == int(smtp and not webhook)
+        if webhook and smtp:
+            http.side_effect = OSError("offline")
+            await service.emit(cli.AlertEvent(category=cli.AlertCategory.DAILY_REPORT, text="second", occurred_at_ms=1))
+            mail.assert_awaited_once_with(redacted_text="second")
+
+
+@pytest.mark.parametrize("changes,field", [
+    ({"ADMIN_FEISHU_WEBHOOK_URL": "http://unsafe.invalid"}, "ADMIN_FEISHU_WEBHOOK_URL"),
+    ({"ADMIN_FEISHU_WEBHOOK_URL": "https://ops.invalid/a\x00b"}, "ADMIN_FEISHU_WEBHOOK_URL"),
+    ({"ADMIN_SMTP_HOST": ""}, "ADMIN_SMTP_HOST"),
+    ({"ADMIN_SMTP_PORT": "1.5"}, "ADMIN_SMTP_PORT"),
+    ({"ADMIN_SMTP_USERNAME": "only-user"}, "ADMIN_SMTP_PASSWORD"),
+    ({"ADMIN_SMTP_TLS_MODE": "off"}, "ADMIN_SMTP_TLS_MODE"),
+])
+async def test_runtime_rejects_invalid_admin_channel_even_when_other_is_valid(world, changes, field):
+    world.env.update(changes)
+    with pytest.raises(cli.ConfigError, match=field):
+        async with cli.build_runtime(world):
+            pytest.fail("Invalid administrator channel permitted")
+
+
 @pytest.mark.parametrize("value", ["", "0", "-1", "not-a-number"])
 def test_settings_rejects_invalid_browser_memory_limit(world, value):
     env = world.env | {"FEISHU_MEMORY_LIMIT_BYTES": value}
@@ -485,15 +526,26 @@ def test_settings_applies_explicit_browser_memory_limit(world):
     assert settings.memory_limit_bytes == 1_250_000_000
 
 
-@pytest.mark.parametrize("key", [None, "short"])
-def test_real_account_key_fails_before_start(world, key):
+@pytest.mark.parametrize("key", [None, "", "short"])
+def test_first_apply_validates_real_binding_without_requiring_a_generated_key(world, key):
     config = document()
     config["rules"] = config["rules"][:1]
     config["rules"][0]["targets"][0]["sender_type"] = "FEISHU_REAL_ACCOUNT"
-    if key:
+    world.deployment.real_accounts["bot"] = cli.AccountProfile(
+        user_data_dir=world.db.parent / "profile", expected_account_id="7000000000000000001",
+    )
+    world.deployment.conversations["ra", "bot"] = cli.ConversationTarget(
+        url="https://offline-test.feishu.cn/next/messenger/", conversation_id="1000000000000000001",
+    )
+    if key is not None:
         world.env["FEISHU_RECEIPT_HMAC_KEY"] = key
     result = apply_result(world, config)
-    assert result.exit_code == 2 and "32 UTF-8 bytes" in result.output
+    if key == "short":
+        assert result.exit_code == 2 and "32 UTF-8 bytes" in result.output
+    else:
+        assert result.exit_code == 0, result.output
+        world.deployment.real_accounts.clear()
+        assert "Missing real account target binding" in apply_result(world, config).output
 
 
 def test_missing_protocol_fails_before_config_commit(world):

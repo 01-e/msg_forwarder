@@ -95,8 +95,7 @@ _PATH = re.compile(
 _STATIC = {
     "Invalid .env syntax": ".env 语法错误",
     "Cannot safely edit the selected .env assignment": "无法安全地修改 .env 中的这一行",
-    "Invalid administrator alert configuration": "管理员告警配置不完整或无效（需配置飞书告警地址及完整 SMTP 发信参数）",
-    "Invalid ADMIN_SMTP_TLS_MODE. Expected implicit or starttls.": "ADMIN_SMTP_TLS_MODE 只能是 implicit、starttls 或留空",
+    "Invalid ADMIN_SMTP_TLS_MODE. Expected implicit or starttls.": "ADMIN_SMTP_TLS_MODE 仅支持 implicit 或 starttls。启用 SMTP 时可留空，按端口选择 TLS 模式",
     "Invalid YAML syntax": "YAML 语法错误",
     "Expected a mapping with customers, sources and rules": "规则配置必须且只能包含 customers、sources、rules 三部分",
     "Each rule requires a nonempty list of distinct target IDs": "每条转发线路至少需要一个投递目标，且目标别名不能重复",

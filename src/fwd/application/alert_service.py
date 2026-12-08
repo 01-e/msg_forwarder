@@ -121,15 +121,15 @@ class AlertService:
         self,
         store: RepositoryStore,
         *,
-        primary: AlertAdapter,
-        fallback: AlertAdapter,
+        primary: AlertAdapter | None,
+        fallback: AlertAdapter | None,
         clock_ms: Callable[[], int] = lambda: time.time_ns() // 1_000_000,
         poll_interval: float = 1.0,
     ) -> None:
         if not math.isfinite(poll_interval) or poll_interval <= 0:
             raise ValueError("poll_interval must be finite and positive")
         self._store = store
-        self._channels = (primary, fallback)
+        self._channels = tuple(channel for channel in (primary, fallback) if channel is not None)
         self._now = clock_ms
         self._interval = poll_interval
         self._lock = asyncio.Lock()
@@ -204,7 +204,10 @@ class AlertService:
 
     async def _send(self, body: str) -> bool:
         safe = mask_text(body)
-        for name, channel in zip(("primary", "fallback"), self._channels, strict=True):
+        if not self._channels:
+            _LOG.warning("Administrator alert (local only): %s", safe)
+            return True
+        for name, channel in zip(("primary", "fallback"), self._channels):
             try:
                 await channel.send_alert(redacted_text=safe)
             except Exception as exc:
@@ -266,7 +269,7 @@ class AlertService:
                 followers.append(remaining.popleft())
             includes_wanted = any(r.entry.key == wanted for r in followers)
             expired = now >= window.at or bool(remaining)
-            if followers and window.entry.key in failed_keys:
+            if followers and window.entry.key in failed_keys and self._channels:
                 # Events accumulated during a known outage belong to its single report.
                 await self._change(
                     [window.id] if expired else [],
@@ -394,6 +397,10 @@ class AlertService:
             )
 
     async def recover_pending(self) -> None:
+        # An intentionally local installation must preserve past network outages
+        # for a future external delivery, without attempting them on each poll.
+        if not self._channels:
+            return
         async with self._lock:
             rows = await self._rows()
             markers = [r for r in rows if r.entry.kind == "outage"]

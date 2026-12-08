@@ -29,6 +29,7 @@ from fwd.cli.console_env import (
     ENV_FIELDS,
     FIXED_FIELDS,
     SECRET_FIELDS,
+    admin_alert_config,
     edit_env,
     effective_env,
 )
@@ -413,7 +414,7 @@ class ConsoleConfiguration:
             self._candidate(files, text)
         else:
             text = edit_env(_text(files["env"]), data, self._overrides)
-            effective_env(text, self._overrides)
+            admin_alert_config(effective_env(text, self._overrides))
         content = text.encode("utf-8")
         if len(content) > _LIMIT:
             raise ConsoleConfigError(

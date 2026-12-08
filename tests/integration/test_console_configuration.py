@@ -49,6 +49,7 @@ ENV = f"""# Keep comments and private extension keys
 FWD_DEPLOYMENT=deployment.yaml
 FEISHU_WEB_HOME_URL=https://fixture.feishu.cn/next/messenger/
 FEISHU_APP_SECRET={APP_SECRET}
+FEISHU_RECEIPT_HMAC_KEY=existing-test-receipt-key-0000000000
 ADMIN_FEISHU_WEBHOOK_URL=https://admin.example.invalid/private
 ADMIN_SMTP_HOST=mail.example.invalid
 ADMIN_SMTP_PORT=587
@@ -249,6 +250,61 @@ def test_save_env_preserves_password_comments_and_other_keys(folder):
     )
     assert (folder / ".env.bak").read_bytes() == original
     assert SMTP_PASSWORD not in json.dumps(get(configuration))
+
+
+@pytest.mark.parametrize("initial", [None, b"# private\r\nOTHER=yes\r\n", b"FEISHU_RECEIPT_HMAC_KEY='' # keep\r\n"])
+def test_empty_receipt_key_save_generates_once(folder, initial):
+    env = folder / ".env"
+    env.unlink()
+    if initial is not None:
+        env.write_bytes(initial)
+    configuration = editor(folder, reference=None)
+    snapshot = get(configuration)
+    assert env.exists() == (initial is not None)
+    name = "FEISHU_RECEIPT_HMAC_KEY"
+    status, response = save(configuration, snapshot, "env", {name: ""})
+    assert status == 200
+    saved = env.read_bytes()
+    key = effective_env(saved.decode(), {})[name]
+    assert len(key) == 64 and all(c in "0123456789abcdef" for c in key)
+    assert effective_env(saved.decode(), {name: ""})[name] == key
+    if initial:
+        assert (folder / ".env.bak").read_bytes() == initial
+        assert initial.split(b"#", 1)[1] in saved
+    if os.name == "posix":
+        assert env.stat().st_mode & 0o777 == 0o600
+    latest = get(configuration)
+    assert key not in json.dumps([response, latest])
+    assert save(configuration, latest, "env", {name: ""})[0] == 200
+    assert env.read_bytes() == saved
+
+
+@pytest.mark.parametrize("process_key", [None, "", "process-owned-stable-test-receipt-key"])
+def test_daemon_persists_key_in_working_directory_before_start(tmp_path, monkeypatch, process_key):
+    name = "FEISHU_RECEIPT_HMAC_KEY"
+    monkeypatch.chdir(tmp_path)
+    for key in list(os.environ):
+        if key.startswith(("FWD_", "FEISHU_", "ADMIN_")):
+            monkeypatch.delenv(key)
+    if process_key is not None:
+        monkeypatch.setenv(name, process_key)
+    observed = []
+
+    async def engine(settings):
+        observed.append(settings.receipt_key().decode())
+
+    monkeypatch.setattr(cli, "_daemon", engine)
+    runner = CliRunner()
+    env = tmp_path / ".env"
+    for _ in range(2):
+        result = runner.invoke(cli.app, ["run"])
+        assert result.exit_code == 0, result.output
+        generated = effective_env(env.read_text(encoding="utf-8"), {})[name]
+        assert len(generated) == 64 and bytes.fromhex(generated)
+        assert generated not in result.output and observed[-1] not in result.output
+        assert observed[-1] == (process_key or generated)
+    assert observed[0] == observed[1]
+    assert not (tmp_path / ".env.bak").exists()
 
 
 @pytest.mark.parametrize(
@@ -741,6 +797,7 @@ def test_env_validation_enforces_types_ranges_and_clearable_numbers(
 
 
 def test_env_malformed_request_returns_400_and_empty_port_clears_assignment(folder):
+    (folder / ".env").write_text("FWD_DEPLOYMENT=deployment.yaml\nADMIN_SMTP_PORT=587\n", encoding="utf-8")
     configuration = editor(folder)
     snapshot = get(configuration)
     before = (folder / ".env").read_bytes()
@@ -760,3 +817,36 @@ def test_env_malformed_request_returns_400_and_empty_port_clears_assignment(fold
     status, _ = save(configuration, snapshot, "env", {"ADMIN_SMTP_PORT": ""})
     assert status == 200
     assert "ADMIN_SMTP_PORT" not in effective_env((folder / ".env").read_text(encoding="utf-8"), {})
+
+
+@pytest.mark.parametrize("initial,updates,hint", [
+    ("", {"ADMIN_SMTP_PORT": "587"}, "ADMIN_SMTP_HOST"),
+    ("ADMIN_SMTP_TLS_MODE=obsolete\n", {}, "ADMIN_SMTP_TLS_MODE"),
+    ("ADMIN_FEISHU_WEBHOOK_URL=https://ops.invalid/hook\n", {"ADMIN_EMAIL_TO": "ops@example.org"}, "ADMIN_EMAIL_FROM"),
+    ("ADMIN_SMTP_HOST=mail.invalid\nADMIN_SMTP_PORT=587\nADMIN_EMAIL_FROM=a@example.org\nADMIN_EMAIL_TO=b@example.org\n",
+     {"ADMIN_SMTP_PASSWORD": "synthetic-private-value"}, "ADMIN_SMTP_USERNAME"),
+])
+def test_env_save_validates_complete_candidate_before_writing_generated_key(folder, initial, updates, hint):
+    env = folder / ".env"
+    env.write_text(initial, encoding="utf-8")
+    configuration = editor(folder, reference=None)
+    _assert_rejected_chinese(
+        folder, configuration, get(configuration), "env", updates, ".env", hint, ("synthetic-private-value",)
+    )
+
+
+@pytest.mark.parametrize("webhook,smtp", [(False, False), (True, False), (False, True), (True, True)])
+def test_env_save_allows_each_complete_channel_independently(folder, webhook, smtp):
+    (folder / ".env").unlink()
+    updates = {"FEISHU_RECEIPT_HMAC_KEY": ""}
+    if webhook:
+        updates["ADMIN_FEISHU_WEBHOOK_URL"] = "https://ops.example.org/secret"
+    if smtp:
+        updates.update(ADMIN_SMTP_HOST="mail.example.org", ADMIN_SMTP_PORT="587",
+                       ADMIN_EMAIL_FROM="from@example.org", ADMIN_EMAIL_TO="to@example.org")
+    configuration = editor(folder, reference=None)
+    status, _ = save(configuration, get(configuration), "env", updates)
+    assert status == 200
+    values = effective_env((folder / ".env").read_text(encoding="utf-8"), {})
+    assert bool(values.get("ADMIN_FEISHU_WEBHOOK_URL")) == webhook
+    assert bool(values.get("ADMIN_SMTP_HOST")) == smtp

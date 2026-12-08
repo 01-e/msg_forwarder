@@ -45,7 +45,7 @@ from structlog.stdlib import ProcessorFormatter
 from structlog.typing import EventDict, Processor
 
 from fwd.adapters.alerts.admin_feishu import AdminFeishuAlertAdapter
-from fwd.adapters.alerts.admin_smtp import AdminSmtpAlertAdapter, AdminSmtpConfig
+from fwd.adapters.alerts.admin_smtp import AdminSmtpAlertAdapter
 from fwd.adapters.config_files import LockUnavailable, engine_lock, file_lock
 from fwd.adapters.console_snapshot import ConsoleInputs, ConsoleSnapshot
 from fwd.adapters.db.connection import open_database
@@ -90,6 +90,12 @@ from fwd.application.maintenance_service import MaintenanceService
 from fwd.application.mutation_service import MutationService
 from fwd.application.recovery_scanner import RecoveryScanner
 from fwd.cli.console_configuration import Candidate, ConsoleConfiguration, RestartPlan
+from fwd.cli.console_env import (
+    RECEIPT_KEY,
+    admin_alert_config,
+    initialize_receipt_key,
+    merge_env,
+)
 from fwd.cli.deployment_config import (
     YAML_SUFFIXES,
     DeploymentValues,
@@ -566,6 +572,7 @@ class Settings:
     db: Path
     env: Mapping[str, str] = field(repr=False)
     deployment: Deployment = field(repr=False)
+    env_file: Path | None = None
     memory_limit_bytes: int = field(init=False)
 
     def __post_init__(self) -> None:
@@ -617,10 +624,8 @@ class Settings:
             raise ConfigError("Invalid application bot target binding") from None
         return credentials, destination
 
-    def real_ui(self, key: bytes) -> FeishuWebUI | PlaywrightFeishuWebUI:
+    def _real_history(self) -> dict[str, str]:
         deployment = self.deployment
-        if deployment.web_ui is not None:
-            return replace(deployment.web_ui(key), receipt_key=key)
         history: dict[str, str] = {}
         try:
             for target in deployment.conversations.values():
@@ -631,14 +636,22 @@ class Settings:
                     raise ValueError("invalid or conflicting conversation binding")
             if any(not native_id(profile.expected_account_id) for profile in deployment.real_accounts.values()):
                 raise ValueError("invalid account binding")
-            return PlaywrightFeishuWebUI(
-                trusted_origins=frozenset(feishu_origin(url) for url in history.values()),
-                home_url=next(iter(history.values())),
-                history_url=history.__getitem__,
-                receipt_key=key,
-            )
-        except (ValueError, StopIteration):
+            if not history:
+                raise ValueError("missing conversation binding")
+        except ValueError:
             raise ConfigError("Invalid Feishu Web account or conversation binding") from None
+        return history
+
+    def real_ui(self, key: bytes) -> FeishuWebUI | PlaywrightFeishuWebUI:
+        if self.deployment.web_ui is not None:
+            return replace(self.deployment.web_ui(key), receipt_key=key)
+        history = self._real_history()
+        return PlaywrightFeishuWebUI(
+            trusted_origins=frozenset(feishu_origin(url) for url in history.values()),
+            home_url=next(iter(history.values())),
+            history_url=history.__getitem__,
+            receipt_key=key,
+        )
 
     def require_real_route(self, target: ForwardTarget) -> None:
         if (
@@ -649,12 +662,13 @@ class Settings:
 
     def identify_target(self, target: ForwardTarget) -> str:
         kind = target.sender_type
-        key = self.receipt_key() if kind == SenderType.FEISHU_REAL_ACCOUNT else b""
+        if kind == SenderType.FEISHU_REAL_ACCOUNT and self.env.get(RECEIPT_KEY, "").strip():
+            self.receipt_key()
         if kind not in self.deployment.senders:
             if kind == SenderType.FEISHU_REAL_ACCOUNT:
                 self.require_real_route(target)
                 if self.deployment.web_ui is None:
-                    self.real_ui(key)
+                    self._real_history()
             elif kind == SenderType.FEISHU_WEBHOOK:
                 self.webhook(target)
             elif kind == SenderType.FEISHU_APP_BOT:
@@ -690,8 +704,7 @@ def _python_deployment(reference: str) -> Deployment:
 def _runtime_env() -> dict[str, str]:
     dotenv = DotEnvSettingsSource(BaseSettings, env_file=".env", case_sensitive=True)
     env = {key: val for key, val in dotenv.env_vars.items() if val is not None}
-    env.update(os.environ)
-    return env
+    return merge_env(env, os.environ)
 
 
 def _settings(db: Path | None) -> Settings:
@@ -708,7 +721,7 @@ def _settings(db: Path | None) -> Settings:
         )
     if deployment.feishu_home_url is None and env.get("FEISHU_WEB_HOME_URL"):
         deployment = replace(deployment, feishu_home_url=env["FEISHU_WEB_HOME_URL"])
-    return Settings(db or Path(env.get("FWD_DB_PATH", "forwarder.db")), env, deployment)
+    return Settings(db or Path(env.get("FWD_DB_PATH", "forwarder.db")), env, deployment, Path.cwd() / ".env")
 
 
 def _log_path(env: Mapping[str, str]) -> Path:
@@ -762,32 +775,9 @@ def _console_snapshot(
 def _alerts(
     settings: Settings, store: SQLiteRepositoryStore, client: httpx.AsyncClient
 ) -> AlertService:
-    env = settings.env
-    smtp_mode = env.get("ADMIN_SMTP_TLS_MODE", "").strip().lower()
-    if smtp_mode not in ("", "implicit", "starttls"):
-        raise ConfigError("Invalid ADMIN_SMTP_TLS_MODE. Expected implicit or starttls.")
-    try:
-        smtp_port = int(env["ADMIN_SMTP_PORT"])
-        primary = AdminFeishuAlertAdapter(
-            webhook_url=env["ADMIN_FEISHU_WEBHOOK_URL"], client=client
-        )
-        fallback = AdminSmtpAlertAdapter(
-            config=AdminSmtpConfig(
-                host=env["ADMIN_SMTP_HOST"],
-                port=smtp_port,
-                from_addr=env["ADMIN_EMAIL_FROM"],
-                to_addr=env["ADMIN_EMAIL_TO"],
-                username=env.get("ADMIN_SMTP_USERNAME") or None,
-                password=env.get("ADMIN_SMTP_PASSWORD") or None,
-                tls_mode=(
-                    "implicit"
-                    if smtp_mode == "implicit" or (not smtp_mode and smtp_port == 465)
-                    else "starttls"
-                ),
-            )
-        )
-    except (KeyError, ValueError):
-        raise ConfigError("Invalid administrator alert configuration") from None
+    webhook, smtp = admin_alert_config(settings.env)
+    primary = AdminFeishuAlertAdapter(webhook_url=webhook, client=client) if webhook else None
+    fallback = AdminSmtpAlertAdapter(config=smtp) if smtp else None
     return AlertService(store, primary=primary, fallback=fallback)
 
 
@@ -1302,11 +1292,7 @@ def _console_candidate(
             if original.source_conversations.get(sid, source.target_endpoint) != pending.deployment.source_conversations.get(sid, source.target_endpoint):
                 raise ConfigError("Use a new source alias when the physical conversation changes")
 
-        async def validate_alerts() -> None:
-            async with httpx.AsyncClient() as client:
-                _alerts(pending, SQLiteRepositoryStore(db), client)
-
-        asyncio.run(validate_alerts())
+    admin_alert_config(pending.env)
 
     return Candidate(ConfigService(
         SQLiteRepositoryStore(db), parse_config_yaml,
@@ -1451,6 +1437,19 @@ def run(
     if open_browser and not console:
         raise typer.BadParameter("--open-browser requires --console", param_hint="--open-browser")
     settings = cast(Settings, ctx.obj)
+    if settings.env_file is not None:
+        try:
+            admin_alert_config(settings.env)
+        except ConfigError as exc:
+            typer.echo(_safe_text(str(exc)), err=True)
+            raise typer.Exit(2) from None
+        try:
+            file_key = initialize_receipt_key(settings.env_file)
+        except (OSError, ValueError):
+            typer.echo("Cannot initialize FEISHU_RECEIPT_HMAC_KEY in .env", err=True)
+            raise typer.Exit(2) from None
+        process_key = os.environ.get(RECEIPT_KEY, "")
+        settings.env = dict(settings.env) | {RECEIPT_KEY: process_key if process_key.strip() else file_key}
     secrets = [settings.env.get(name, "") for name in _RUNTIME_SECRET_NAMES]
     for endpoint in settings.deployment.webhooks.values():
         secrets.extend((endpoint.webhook_url, endpoint.secret or ""))
