@@ -6,6 +6,8 @@ from collections.abc import AsyncIterator
 from dataclasses import replace
 from typing import TYPE_CHECKING, Literal, TypedDict, cast
 
+import structlog
+
 from fwd.adapters.feishu_dom import (
     LOGIN,
     SCROLLER,
@@ -275,7 +277,9 @@ class PlaywrightFeishuPageProtocol:
         self._target, self._account = target_endpoint, None
         if self._home_url:
             self._origin = feishu_origin(self._home_url)
-            await page.goto(self._home_url, wait_until="domcontentloaded")
+            response = await page.goto(self._home_url, wait_until="domcontentloaded")
+            if response is not None and response.status >= 400:
+                raise SourceError("feishu_page_not_found" if response.status == 404 else "feishu_navigation_failed")
         else:
             try:
                 self._origin = feishu_origin(messenger_url(page.url))
@@ -288,7 +292,15 @@ class PlaywrightFeishuPageProtocol:
         if current != self._origin:
             if await page.locator(LOGIN).is_visible():
                 return
-            raise SourceError("invalid_feishu_redirect")
+            try:
+                landing = messenger_url(page.url)
+            except ValueError:
+                raise SourceError("invalid_feishu_redirect") from None
+            structlog.get_logger().warning(
+                "Feishu messenger redirected to another tenant",
+                configured_origin=self._origin, landed_origin=current,
+            )
+            self._home_url, self._origin = landing, current
         await select_chat(page, target_endpoint)
         status = await inspect_chat(page)
         if status["login"]:

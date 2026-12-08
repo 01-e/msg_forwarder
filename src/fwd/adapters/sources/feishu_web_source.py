@@ -6,9 +6,11 @@ import asyncio
 import base64
 import hashlib
 import math
+import re
 import secrets
 import threading
 import time
+import traceback
 from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine
 from dataclasses import dataclass
 from functools import wraps
@@ -17,7 +19,12 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Literal, ParamSpec, Protocol, TypeVar
 from urllib.parse import urlsplit
 
+import structlog
+from playwright.async_api import Error as PlaywrightError
+from playwright.async_api import TimeoutError as PlaywrightTimeoutError
+
 from fwd.domain.formatter import format_card, format_quote
+from fwd.domain.masking import mask_text
 from fwd.domain.models import (
     ImageAsset,
     MessageType,
@@ -44,7 +51,38 @@ class SourceError(Exception):
 
 
 class _Disconnected(Exception):
-    pass
+    def __init__(self, reason: str, diagnostic: dict[str, object]) -> None:
+        super().__init__(reason)
+        self.diagnostic = diagnostic
+
+
+def _diagnose(exc: Exception) -> tuple[str, dict[str, object]]:
+    if isinstance(exc, _Disconnected):
+        return str(exc), exc.diagnostic
+    message = str(exc)
+    reason = "session_interrupted"
+    if isinstance(exc, (PlaywrightTimeoutError, TimeoutError)):
+        reason = "browser_timeout"
+    elif isinstance(exc, PlaywrightError) and any(marker in message.lower() for marker in (
+        "processsingleton", "singletonlock", "profile appears to be in use",
+        "user data directory is already in use",
+    )):
+        reason = "profile_in_use"
+    elif isinstance(exc, SourceError) and message in {
+        "invalid_feishu_redirect", "feishu_page_not_found", "feishu_navigation_failed",
+        "feishu_web_home_url_required", "feishu_account_identity_unavailable",
+    }:
+        reason = message
+    # Driver call logs can contain whole documents, navigation URLs and launch arguments.
+    # Keep the exception's headline and frame locations without source lines or locals.
+    headline = message.splitlines()[0] if message else ""
+    headline = re.sub(r"https?://\S+|<[^>]*>|(?:[A-Za-z]:[\\/]|/)[^\s]+", "[private]", headline)
+    diagnostic: dict[str, object] = {
+        "error": type(exc).__name__ + "(" + repr(mask_text(headline)[:400]) + ")",
+        "frames": [f"{Path(frame.filename).name}:{frame.lineno}:{frame.name}"
+                  for frame in traceback.extract_tb(exc.__traceback__)],
+    }
+    return reason, diagnostic
 
 
 def _private_io(
@@ -56,9 +94,9 @@ def _private_io(
     async def safe(*args: _P.args, **kwargs: _P.kwargs) -> _T:
         try:
             return await fn(*args, **kwargs)
-        except Exception:
-            pass
-        raise _Disconnected("browser_io_failed")
+        except Exception as exc:
+            reason, diagnostic = _diagnose(exc)
+        raise _Disconnected("browser_io_failed" if reason == "session_interrupted" else reason, diagnostic)
 
     return safe
 
@@ -600,8 +638,9 @@ class FeishuWebSource(_Private):
             raise
         except _Fault as fault:
             reason = str(fault)
-        except Exception:
+        except Exception as exc:
             reason = "source_service_failed"
+            structlog.get_logger().error("Feishu source failed", reason=reason, **_diagnose(exc)[1])
         finally:
             if not self._isolated:
                 with _profile_lock:
@@ -619,8 +658,17 @@ class FeishuWebSource(_Private):
                 reason = "memory_restart"
             except _Fault as fault:
                 reason = str(fault)
-            except Exception:
-                reason = "session_interrupted"
+                if reason == "login_required" and retries == 0:
+                    structlog.get_logger().warning(
+                        "飞书会话需要登录。请执行 fwd auth login --source <source_id>",
+                        source_id=self._channel.source_id, reason=reason,
+                    )
+            except Exception as exc:
+                reason, diagnostic = _diagnose(exc)
+                structlog.get_logger().error(
+                    "Feishu listener interrupted", source_id=self._channel.source_id,
+                    reason=reason, **diagnostic,
+                )
             if self._online:
                 retries = 0
             if self._offline is None:
@@ -727,6 +775,7 @@ class FeishuWebSource(_Private):
                         watch.result()
                 if watches[1].done():
                     return
+                await self._consume(page, observer)
                 await self._state(SessionStatus.ONLINE, "live_ready", recovered)
                 self._offline = None
                 self._online = True
@@ -749,10 +798,7 @@ class FeishuWebSource(_Private):
     ) -> None:
         while not any(watch.done() for watch in watches):
             async with self._lock:
-                async with asyncio.timeout(self._timeout):
-                    events = await observer.poll()
-                for event in events:
-                    await self._handoff(page, event)
+                events = await self._consume(page, observer)
             if events:
                 await asyncio.sleep(0)
             else:
@@ -769,6 +815,13 @@ class FeishuWebSource(_Private):
         for watch in watches:
             if watch.done():
                 watch.result()
+
+    async def _consume(self, page: Page, observer: LiveObservation) -> bool:
+        async with asyncio.timeout(self._timeout):
+            events = await observer.poll()
+        for event in events:
+            await self._handoff(page, event)
+        return bool(events)
 
     async def backfill(self, *, last_watermark_ms: int, recovered_at_ms: int) -> None:
         if not _timestamp(last_watermark_ms) or not _timestamp(recovered_at_ms):

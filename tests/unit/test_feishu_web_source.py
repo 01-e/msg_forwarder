@@ -16,10 +16,12 @@ import httpx
 import pytest
 from PIL import Image
 from playwright import async_api
+from structlog.testing import capture_logs
 
 from fwd.adapters.db.connection import open_database
 from fwd.adapters.db.sqlite_repos import SQLiteRepositoryStore
 from fwd.adapters.media.media_manager import MediaManager
+from fwd.adapters.sources import feishu_web_protocol as protocol
 from fwd.adapters.sources import feishu_web_source as web
 from fwd.application.alert_service import AlertService
 from fwd.application.dispatcher import Dispatcher
@@ -574,6 +576,65 @@ async def test_public_error_chain_and_no_disclosure(rig, caplog):
             + repr(rig.hooks.states)
             + caplog.text
         )
+
+
+@pytest.mark.parametrize(("failure", "reason"), [
+    (async_api.TimeoutError("Locator timed out: token=private-token-123"), "browser_timeout"),
+    (async_api.Error("Failed to create ProcessSingleton"), "profile_in_use"),
+    (RuntimeError("database unavailable"), "session_interrupted"),
+])
+async def test_listener_reports_cause_without_exposing_browser_data(rig, failure, reason):
+    rig.parser.open_chat.side_effect = failure
+    with capture_logs() as logs, pytest.raises(web.SourceError, match=reason):
+        await rig.start()
+    first = next(entry for entry in logs if entry["event"] == "Feishu listener interrupted")
+    assert first["reason"] == reason
+    assert type(failure).__name__ in first["error"]
+    assert any("_attempt" in frame for frame in first["frames"])
+    assert "private-token-123" not in repr(logs)
+
+
+async def test_login_required_has_one_actionable_hint(rig):
+    rig.parser.probe.return_value = "qr_login"
+    with capture_logs() as logs, pytest.raises(web.SourceError, match="login_required"):
+        await rig.start()
+    hints = [entry for entry in logs if "auth login --source" in entry["event"]]
+    assert len(hints) == 1
+    assert hints[0]["source_id"] == rig.channel.source_id
+
+
+async def test_first_poll_must_succeed_before_reconnect_publishes_online(rig):
+    first = Observer()
+    first.poll = AsyncMock(side_effect=async_api.TimeoutError("poll timed out"))
+    second = Observer()
+    rig.parser.observe = AsyncMock(side_effect=[first, second])
+    await rig.start()
+    assert second.polls >= 1
+    assert [(s.to_status, s.reason) for s in rig.hooks.states] == [
+        (RECONNECT, "browser_timeout"), (ONLINE, "live_ready"),
+    ]
+    assert rig.hooks.states[-1].offline_since_ms is None
+
+
+async def test_messenger_redirect_reuses_only_a_trusted_landing(monkeypatch):
+    original = "https://old.feishu.cn/next/messenger/"
+    actual = "https://new.feishu.cn/next/messenger/"
+    parser = protocol.PlaywrightFeishuPageProtocol(original)
+    page = Mock(url=actual, goto=AsyncMock(return_value=Mock(status=200)))
+    page.locator.return_value.is_visible = AsyncMock(return_value=False)
+    monkeypatch.setattr(protocol, "select_chat", AsyncMock())
+    monkeypatch.setattr(protocol, "inspect_chat", AsyncMock(return_value={
+        "login": False, "account": "123", "scroll": False,
+    }))
+    for url in (original, actual):
+        await parser.open_chat(page, "1" * 19)
+        page.goto.assert_awaited_with(url, wait_until="domcontentloaded")
+    page.url = "https://example.org/next/messenger/"
+    with pytest.raises(web.SourceError, match="invalid_feishu_redirect"):
+        await parser.open_chat(page, "1" * 19)
+    page.goto.return_value = Mock(status=404)
+    with pytest.raises(web.SourceError, match="feishu_page_not_found"):
+        await parser.open_chat(page, "1" * 19)
 
 
 class Gone(Exception):
