@@ -273,6 +273,9 @@ const configState = {
   tab: "rules", model: null, drafts: {}, dirty: new Set(), busy: false, toast: null,
   pending: null, invalid: null, filter: "", openRows: new WeakSet(), entitiesOpen: false,
 };
+const chatPicker = {profile: "", selected: new Set(), chats: [], accounts: [], bindings: [], loading: false};
+const inColdMode = () => configState.model?.mode === "cold";
+const webhookOnly = rule => rule.targets?.length && rule.targets.every(target => target.sender_type === "FEISHU_WEBHOOK");
 const channels = Object.keys(channelNames);
 const enabledStates = ["ENABLED", "DISABLED"];
 const deploymentGroups = [
@@ -322,6 +325,7 @@ const targetFields = [
   ["sender_account_id", "发送账号别名"],
 ];
 const errorTitles = {
+  engine_running: "运行中（只读锁定）",
   invalid_config: "配置校验未通过，未写入文件",
   stale_config: "配置已在别处修改，请重新读取后再编辑",
   configuration_in_use: "配置或数据库正被占用，请稍后重试",
@@ -440,9 +444,11 @@ function configButtons() {
   const rules = configState.tab === "rules";
   const otherDirty = [...configState.dirty].some(name => name !== "rules");
   const save = byId("config-save");
-  save.textContent = rules ? "保存规则" : configState.tab === "env" ? "保存环境配置" : "保存部署配置";
-  save.disabled = configState.busy || !section?.editable || (!rules && !configState.dirty.has(configState.tab));
-  byId("config-apply").hidden = !rules;
+  const cold = inColdMode();
+  save.textContent = cold ? "保存并生效" : rules ? "保存规则" : configState.tab === "env" ? "保存环境配置" : "保存部署配置";
+  save.disabled = configState.busy || !section?.editable || (cold && chatPicker.loading) ||
+    (!rules && !configState.dirty.has(configState.tab));
+  byId("config-apply").hidden = !rules || cold;
   const combined = byId("save-restart");
   combined.hidden = !rules || !model?.restart_available;
   combined.disabled = configState.busy || otherDirty || !section?.editable;
@@ -476,6 +482,164 @@ function configButtons() {
   const restarting = configState.pending === "restart" || configState.pending === "save-restart";
   banner.hidden = !model?.restart_error && !restarting;
   banner.textContent = restarting ? "正在提交重启请求并等待服务恢复…" : model?.restart_error ? "重启应用失败，已恢复先前的引擎。" : "";
+  if (cold) updateChatControls();
+}
+
+function updateChatControls() {
+  const model = configState.model;
+  const blocked = configState.busy || !model.rules.editable || chatPicker.loading;
+  const selected = chatPicker.selected.size > 0;
+  byId("cold-ops").classList.toggle("cold-locked", model.cold_locked);
+  byId("cold-state").textContent = model.cold_locked ? "运行中（只读锁定）" : "后台已停止 · 冷更改";
+  byId("chat-add-source").disabled = blocked || !selected;
+  byId("chat-add-target").disabled = blocked || !selected || !byId("chat-rule").value ||
+    !byId("chat-account").value || !chatPicker.chats.some(chat => chat.home_url);
+  byId("chat-rule").disabled = blocked;
+  byId("chat-account").disabled = blocked;
+  byId("chat-refresh").disabled = configState.busy || chatPicker.loading || !byId("chat-profile").value.trim();
+  for (const box of byId("chat-rows").querySelectorAll("input")) box.disabled = blocked;
+}
+
+function renderColdPicker() {
+  document.body.classList.toggle("cold-console", inColdMode());
+  byId("cold-ops").hidden = byId("cold-chats").hidden = !inColdMode();
+  if (!inColdMode()) return;
+  byId("activity").hidden = byId("advanced-tabs").hidden = true;
+  byId("editor").hidden = false;
+  byId("editor-title").textContent = "客户、采集源与转发规则";
+  const rules = configState.drafts.rules;
+  const accounts = Object.values(configState.model.deployment.data?.real_accounts || {});
+  const paths = new Set([...(rules.sources || []).map(row => row.auth_profile_path), ...accounts.map(row => row.user_data_dir)].filter(Boolean));
+  byId("chat-profiles").replaceChildren(...[...paths].map(path => new Option(path, path)));
+  const select = byId("chat-rule");
+  const previous = select.value;
+  select.replaceChildren(new Option("请选择规则", ""), ...(rules.rules || [])
+    .map((rule, index) => new Option(rule.rule_id || "新规则", String(index))));
+  if ([...select.options].some(option => option.value === previous)) select.value = previous;
+  updateChatControls();
+}
+
+function renderChatRows() {
+  byId("chat-table").hidden = !chatPicker.chats.length;
+  byId("chat-rows").replaceChildren(...chatPicker.chats.map(chat => {
+    const line = element("tr");
+    const pick = element("td");
+    const box = element("input");
+    box.type = "checkbox";
+    box.setAttribute("aria-label", "选择 " + chat.name + " " + chat.chat_id);
+    box.checked = chatPicker.selected.has(chat.chat_id);
+    box.addEventListener("change", () => {
+      if (box.checked) chatPicker.selected.add(chat.chat_id);
+      else chatPicker.selected.delete(chat.chat_id);
+      updateChatControls();
+    });
+    pick.append(box);
+    line.append(pick, element("td", chat.name), element("td", chat.chat_id));
+    return line;
+  }));
+  byId("chat-account").replaceChildren(new Option("请选择账号", ""),
+    ...chatPicker.accounts.map(account => new Option(account, account)));
+  if (chatPicker.accounts.length === 1) byId("chat-account").value = chatPicker.accounts[0];
+  updateChatControls();
+}
+
+async function fetchChats() {
+  if (!inColdMode() || chatPicker.loading) return;
+  const profile = byId("chat-profile").value.trim();
+  if (!profile) return;
+  chatPicker.loading = true;
+  byId("chat-profile").disabled = true;
+  configButtons();
+  byId("chat-status").textContent = "正在读取会话…";
+  try {
+    const result = await configRequest("/api/config/chats", {profile}, configState.model.token, 95000);
+    chatPicker.profile = profile;
+    chatPicker.chats = result.chats;
+    chatPicker.accounts = result.accounts;
+    chatPicker.selected.clear();
+    byId("chat-status").textContent = result.scope === "configured"
+      ? "后台运行中 · 仅显示已配置的会话与别名，共 " + result.chats.length + " 条。"
+      : "已验证的可见会话 " + result.chats.length + " 条，类型未确认。";
+  } catch (error) {
+    chatPicker.chats = [];
+    chatPicker.accounts = [];
+    chatPicker.selected.clear();
+    byId("chat-status").textContent = error.message;
+  } finally {
+    chatPicker.loading = false;
+    byId("chat-profile").disabled = false;
+    renderChatRows();
+    configButtons();
+  }
+}
+
+function distinctAlias(base, used) {
+  let alias = base;
+  for (let suffix = 2; used.has(alias); suffix++) alias = base + "-" + suffix;
+  used.add(alias);
+  return alias;
+}
+
+function addPickedChats(targets) {
+  if (!inColdMode() || !configState.model.rules.editable || configState.busy) return;
+  const draft = configState.drafts.rules;
+  const picked = chatPicker.chats.filter(chat => chatPicker.selected.has(chat.chat_id));
+  if (targets) {
+    const rule = draft.rules[byId("chat-rule").value];
+    const account = byId("chat-account").value;
+    if (!rule || !chatPicker.accounts.includes(account)) return;
+    const bindings = [...(configState.model.deployment.data?.conversations || []), ...chatPicker.bindings];
+    const used = new Set([...bindings, ...draft.rules.flatMap(item => item.targets)].map(item => item.target_id));
+    for (const chat of picked) {
+      if (!chat.home_url) continue;
+      let binding = bindings.find(item => item.conversation_id === chat.chat_id && item.sender_account_id === account);
+      if (!binding) {
+        binding = {target_id: distinctAlias("feishu-" + chat.chat_id, used), sender_account_id: account,
+          conversation_id: chat.chat_id, url: chat.home_url};
+        bindings.push(binding);
+        chatPicker.bindings.push(binding);
+      }
+      if (!rule.targets.some(item => item.target_id === binding.target_id)) {
+        const target = {target_id: binding.target_id, sender_type: "FEISHU_REAL_ACCOUNT", sender_account_id: account};
+        const empty = rule.targets.findIndex(item => !item.target_id && !item.sender_account_id);
+        if (empty === -1) rule.targets.push(target);
+        else rule.targets[empty] = target;
+      }
+    }
+    configState.openRows.add(rule);
+    configState.filter = "";
+  } else {
+    const sourceFields = ruleGroups.find(([name]) => name === "sources")[3];
+    const used = new Set(draft.sources.map(row => row.source_id));
+    for (const chat of picked) {
+      if (draft.sources.some(row => row.target_endpoint === chat.chat_id && row.auth_profile_path === chatPicker.profile)) continue;
+      draft.sources.push({...newConfigRecord(sourceFields), source_id: distinctAlias("feishu-" + chat.chat_id, used),
+        target_endpoint: chat.chat_id, auth_profile_path: chatPicker.profile});
+    }
+    configState.entitiesOpen = true;
+  }
+  chatPicker.selected.clear();
+  draftChanged();
+  renderChatRows();
+  renderConfig();
+  configToast("会话已加入草稿。请核对后保存并生效。");
+}
+
+async function refreshColdGate() {
+  if (!inColdMode() || configState.busy || chatPicker.loading) return;
+  const model = configState.model;
+  let current;
+  try {
+    current = await configRequest("/api/config", undefined, undefined, 5000);
+  } catch {
+    current = {cold_locked: true, rules: {editable: false}, token: model.token};
+  }
+  if (model !== configState.model || configState.busy || current.token !== model.token) return;
+  if (model.cold_locked !== current.cold_locked || model.rules.editable !== current.rules.editable) {
+    model.cold_locked = current.cold_locked;
+    model.rules.editable = current.rules.editable;
+    renderConfig();
+  }
 }
 
 function markBusy(button, busy) {
@@ -654,6 +818,24 @@ function ruleList(draft, section) {
       const layout = names => configLayout(fields.filter(([name]) => names.includes(name)), row, {}, true, base);
       const extra = disclosure("发言人、图片与投递节奏", "filter-fields");
       extra.append(configLayout(fields.filter(([name]) => !basic.includes(name) && !keywords.includes(name)), row, {}, true, base));
+      if (inColdMode()) {
+        const checkbox = extra.querySelector("[data-path='" + base + ".allow_image']");
+        const hint = element("p", "Webhook 仅支持纯文本", "field-help");
+        hint.id = "image-hint-" + index;
+        checkbox.setAttribute("aria-describedby", hint.id);
+        extra.append(hint);
+        const syncImage = () => {
+          const only = Boolean(webhookOnly(row));
+          hint.hidden = !only;
+          checkbox.disabled = configState.busy || only;
+          if (only) {
+            checkbox.checked = false;
+            if (configState.model.rules.editable) row.allow_image = false;
+          }
+        };
+        item.addEventListener("input", syncImage);
+        syncImage();
+      }
       const targets = configRows("投递目标", row.targets ||= [], targetFields, () => ({}), base + ".targets");
       targets.className = "config-targets";
       targets.querySelector(".config-add").dataset.path = base + ".targets";
@@ -727,6 +909,8 @@ function ruleList(draft, section) {
 }
 
 function renderConfig() {
+  if (inColdMode()) configState.tab = "rules";
+  renderColdPicker();
   configButtons();
   const parent = byId("config-fields");
   const tab = configState.tab;
@@ -741,13 +925,21 @@ function renderConfig() {
     parent.append(element("p", configState.busy ? "读取配置中…" : "可重新读取配置。", "empty"));
     return;
   }
-  if (!section.editable) {
+  if (!section.editable && !(inColdMode() && section.data)) {
     parent.append(element("p", section.error || "该配置由命令行管理。", "empty"));
     return;
   }
   const draft = configState.drafts[tab];
   if (tab === "rules") {
-    parent.append(ruleList(draft, section));
+    const content = ruleList(draft, section);
+    if (inColdMode()) {
+      const fields = element("fieldset", undefined, "cold-fields");
+      fields.disabled = !section.editable;
+      fields.append(content);
+      parent.append(fields);
+    } else {
+      parent.append(content);
+    }
     return;
   }
   if (tab === "env") {
@@ -957,6 +1149,11 @@ function highlightInvalid(path) {
 
 function configData(name) {
   const draft = structuredClone(configState.drafts[name]);
+  if (name === "rules" && inColdMode()) {
+    for (const rule of draft.rules) {
+      if (webhookOnly(rule)) rule.allow_image = false;
+    }
+  }
   if (name !== "deployment") return draft;
   if (draft.feishu_home_url === "") draft.feishu_home_url = null;
   for (const [key, , keyed] of deploymentGroups) {
@@ -983,6 +1180,7 @@ async function readConfig(reset = false) {
     if (reset) {
       configState.dirty.clear();
       configState.invalid = null;
+      chatPicker.bindings = [];
     }
     keepConfig(snapshot, reset);
     if (reset) configToast("已重新读取磁盘配置。");
@@ -1010,6 +1208,8 @@ async function waitForRestart(token) {
 async function changeConfig(action) {
   if (configState.busy || !configState.model) return;
   const {model, tab} = configState;
+  const cold = inColdMode();
+  if (cold && (action !== "save" || !model.rules.editable)) return;
   const restarting = action === "restart" || action === "save-restart";
   const saving = action === "save" || action === "save-restart";
   if (restarting && !window.confirm(action === "save-restart"
@@ -1039,6 +1239,19 @@ async function changeConfig(action) {
   const revisions = Object.fromEntries(["deployment", "rules", "env"].map(name => [name, model[name].revision]));
   let saved = false;
   try {
+    if (cold) {
+      const targets = payload.rules.flatMap(rule => rule.targets);
+      const bindings = chatPicker.bindings.filter(binding => targets.some(target =>
+        target.sender_type === "FEISHU_REAL_ACCOUNT" && target.target_id === binding.target_id &&
+        target.sender_account_id === binding.sender_account_id));
+      const result = await configRequest("/api/config/save-apply", {data: payload, revisions, bindings}, model.token);
+      saved = true;
+      configState.dirty.clear();
+      chatPicker.bindings = [];
+      keepConfig(await configRequest("/api/config"), true);
+      configToast("已保存并生效 · 规则库版本 " + result.version);
+      return;
+    }
     if (saving) {
       const result = await configRequest("/api/config/" + tab, {revision: revisions[tab], data: payload}, model.token);
       saved = true;
@@ -1066,6 +1279,10 @@ async function changeConfig(action) {
       configError(error.message, restarting ? "规则已保存，重启未完成" : "文件已保存，请重新读取配置");
     } else {
       failConfig(error);
+      if (cold && error.code === "engine_running") {
+        model.cold_locked = true;
+        model.rules.editable = false;
+      }
     }
   } finally {
     configState.busy = false;
@@ -1089,6 +1306,18 @@ byId("config-apply").addEventListener("click", () => changeConfig("apply"));
 byId("config-restart").addEventListener("click", () => changeConfig("restart"));
 
 byId("save-restart").addEventListener("click", () => changeConfig("save-restart"));
+byId("chat-refresh").addEventListener("click", fetchChats);
+byId("chat-profile").addEventListener("input", () => {
+  chatPicker.chats = [];
+  chatPicker.accounts = [];
+  chatPicker.selected.clear();
+  byId("chat-status").textContent = "请刷新群列表。";
+  if (inColdMode()) renderChatRows();
+});
+byId("chat-rule").addEventListener("change", updateChatControls);
+byId("chat-account").addEventListener("change", updateChatControls);
+byId("chat-add-source").addEventListener("click", () => addPickedChats(false));
+byId("chat-add-target").addEventListener("click", () => addPickedChats(true));
 
 let advancedTab = "deployment";
 function currentSection() {
@@ -1118,6 +1347,8 @@ currentSection();
 readConfig();
 
 setInterval(() => {
-  if (byId("auto").checked && document.visibilityState === "visible") refresh();
+  if (document.visibilityState !== "visible") return;
+  if (inColdMode()) refreshColdGate();
+  else if (byId("auto").checked) refresh();
 }, 5000);
 refresh();

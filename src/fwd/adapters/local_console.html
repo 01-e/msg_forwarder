@@ -37,6 +37,34 @@
       </p>
       <div id="config-toast" class="config-toast" role="status" hidden>
       </div>
+      <section id="cold-ops" class="notice" aria-label="冷更改状态" hidden>
+        <strong id="cold-state"></strong>
+        <p>使用有权限的终端停止或启动服务。</p>
+        <div class="actions"><code>sudo systemctl stop fwd</code><code>sudo systemctl start fwd</code></div>
+      </section>
+      <section id="cold-chats" aria-labelledby="cold-chats-title" hidden>
+        <header class="section-head"><h2 id="cold-chats-title">飞书会话选择</h2></header>
+        <div class="panel chat-picker">
+          <label>Chromium Profile
+            <input id="chat-profile" type="text" list="chat-profiles" autocomplete="off">
+            <datalist id="chat-profiles"></datalist>
+          </label>
+          <button class="action-btn" id="chat-refresh" type="button">刷新群列表</button>
+          <p class="field-help" id="chat-status" role="status">会读取侧栏当前可验证的会话，类型未确认。</p>
+          <div class="table-wrap">
+            <table id="chat-table" hidden>
+              <thead><tr><th>选择</th><th>会话名称</th><th>会话 ID</th></tr></thead>
+              <tbody id="chat-rows"></tbody>
+            </table>
+          </div>
+          <div class="actions">
+            <button class="action-btn" id="chat-add-source" type="button" disabled>将选中会话添加为源群</button>
+            <label>规则<select id="chat-rule" disabled></select></label>
+            <label>真人发送账号<select id="chat-account" disabled></select></label>
+            <button class="action-btn" id="chat-add-target" type="button" disabled>添加为真人号目标群</button>
+          </div>
+        </div>
+      </section>
       <section id="overview" aria-labelledby="overview-title">
         <header class="section-head">
           <h2 id="overview-title">运行概览</h2>

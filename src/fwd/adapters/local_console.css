@@ -123,6 +123,17 @@ summary:hover { background: #f5f7fa; }
 table { border-collapse: collapse; width: 100%; text-align: left; }
 th, td { padding: 8px; border-bottom: 1px solid var(--line); }
 th { background: #f1f3f6; white-space: nowrap; font-size: 13px; }
+.cold-console nav, .cold-console #config-restart-wrap, .cold-console #overview { display: none; }
+#cold-ops p { margin: 5px 0 8px; }
+#cold-ops code { padding: 3px 6px; background: #fff; border: 1px solid var(--line); }
+#cold-ops.cold-locked { border-color: #be6b29; background: #fff4e8; color: #632e07; }
+.chat-picker { padding: 14px; }
+.chat-picker input[type="text"] { width: min(360px, 100%); }
+.chat-picker .actions { margin-top: 10px; flex-wrap: wrap; }
+.chat-picker label { display: inline-flex; align-items: center; flex-wrap: wrap; gap: 6px; }
+.chat-picker .field-help { margin: 8px 0; }
+.chat-picker td:nth-child(3) { white-space: nowrap; font-variant-numeric: tabular-nums; }
+.cold-fields { min-width: 0; margin: 0; padding: 0; border: 0; }
 @media (max-width: 720px) {
   .mast-row { gap: 8px 12px; }
   h1 { font-size: 18px; }
