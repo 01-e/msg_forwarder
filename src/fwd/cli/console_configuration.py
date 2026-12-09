@@ -59,6 +59,7 @@ _URL = re.compile(r"(?:https?|wss?)://", re.I)
 _SECTIONS = ("deployment", "rules", "env")
 _WEBHOOK_FIELDS = ("webhook_url", "secret")
 _COLD_LOCK_MESSAGE = "运行中（只读锁定）。请先在终端执行 sudo systemctl stop fwd。"
+_DEFAULT_LOGIN_HOME = "https://www.feishu.cn/next/messenger/"
 _PROCESS_SECRET = re.compile(
     r"secret|token|password|passwd|cookie|webhook|(?:^|_)key", re.I
 )
@@ -526,7 +527,7 @@ class ConsoleConfiguration:
             if not configured:
                 feishu_login.save_home(env_path, actual, files["env"])
 
-        job = self._profile_logins.start(name, configured or entry or "", save_initial_home)
+        job = self._profile_logins.start(name, configured or entry or _DEFAULT_LOGIN_HOME, save_initial_home)
         return ConfigReply(HTTPStatus.ACCEPTED, {"job": job})
 
     def _merge_cold_conversations(self, deployment: dict[str, Any], bindings: list[object]) -> None:

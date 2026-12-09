@@ -600,7 +600,7 @@ async function startProfileLogin() {
     showProfileLogin("请输入账号标识，可使用字母、数字、下划线和连字符。", "");
     return;
   }
-  if (!login.homeConfigured && !messengerUrl(home)) {
+  if (!login.homeConfigured && home && !messengerUrl(home)) {
     showProfileLogin("请输入有效的飞书消息页入口。", "");
     return;
   }

@@ -14,11 +14,15 @@ from urllib.request import urlopen
 
 import pytest
 import yaml
+from playwright.async_api import BrowserType
 from playwright.sync_api import expect, sync_playwright
 from test_console_configuration import DEPLOYMENT, RULES
 
 from fwd.adapters.config_files import engine_lock, file_lock
 from fwd.adapters.console_snapshot import applied_rules
+from fwd.adapters.local_console import start_console
+from fwd.cli import console_configuration, console_profiles, main
+from fwd.cli.console_env import effective_env
 
 
 @pytest.fixture(scope="module")
@@ -140,6 +144,113 @@ def save_cold(page, version):
     page.get_by_role("button", name="保存并生效").click()
     expect(page.locator("#config-toast")).to_contain_text("已保存并生效")
     expect(page.locator("#cold-version")).to_have_text(f"配置版本 {version}")
+
+
+@pytest.mark.parametrize(("configured_home", "auth_host"), [
+    ("https://tenant.feishu.cn/next/messenger/", "accounts.feishu.cn"),
+    ("", "passport.feishu.cn"),
+    ("https://tenant.larksuite.com/next/messenger/", "accounts.larksuite.com"),
+])
+def test_cold_console_displays_qr_after_auth_redirect(
+    tmp_path, port, page, monkeypatch, configured_home, auth_host,
+):
+    root = tmp_path / "config"
+    root.mkdir()
+    (root / "deployment.yaml").write_text(yaml.safe_dump({"feishu_home_url": configured_home}), encoding="utf-8")
+    env_path = root / ".env"
+    env_path.write_text("FWD_DEPLOYMENT=deployment.yaml\n", encoding="utf-8")
+    home = configured_home or "https://www.feishu.cn/next/messenger/"
+    auth = f"https://{auth_host}/accounts/page/login"
+    signed_in = f"https://verified.{auth_host.split('.', 1)[1]}/next/messenger/"
+    sample = Path(__file__).resolve().parents[2] / "docs/samples/feishu/login_qr.html"
+    login_html = sample.read_text(encoding="utf-8") + f"""
+        <script>
+          const canvas = document.querySelector("canvas");
+          canvas.hidden = true;
+          setTimeout(() => {{
+            canvas.getContext("2d").fillRect(0, 0, 80, 80);
+            canvas.hidden = false;
+          }}, 250);
+          const check = setInterval(async () => {{
+            const response = await fetch("/fixture/scan", {{cache: "no-store"}});
+            if (await response.text() === "scanned") {{
+              clearInterval(check);
+              location.replace({json.dumps(signed_in)});
+            }}
+          }}, 100);
+        </script>
+    """
+    visited = []
+    scanned = False
+
+    async def site(route):
+        url = route.request.url
+        if route.request.is_navigation_request():
+            visited.append(url)
+        if url == home:
+            await route.fulfill(
+                content_type="text/html",
+                body=f"<script>location.replace({json.dumps(auth)})</script>",
+            )
+        elif url == auth:
+            await route.fulfill(content_type="text/html", body=login_html)
+        elif url == f"https://{auth_host}/fixture/scan":
+            await route.fulfill(body="scanned" if scanned else "waiting")
+        elif url == signed_in:
+            await route.fulfill(
+                content_type="text/html",
+                body='<div data-feed-id="fixture"><button class="a11y_feed_card_item">群</button></div>',
+            )
+        else:
+            await route.abort()
+
+    launch = BrowserType.launch_persistent_context
+
+    async def launch_fixture(engine, directory, **kwargs):
+        context = await launch(
+            engine, directory, **kwargs, service_workers="block",
+            channel=None if Path(engine.executable_path).is_file() else "chrome",
+            args=["--disable-background-networking", "--no-proxy-server", "--host-resolver-rules=MAP * ~NOTFOUND"],
+        )
+        await context.route("**/*", site)
+        return context
+
+    monkeypatch.setattr(BrowserType, "launch_persistent_context", launch_fixture)
+    monkeypatch.setattr(console_configuration, "_service_active", lambda: False)
+    monkeypatch.chdir(root)
+    url = f"http://127.0.0.1:{port}"
+    db = root / "forwarder.db"
+    snapshot = main._console_snapshot(db, {"FWD_DEPLOYMENT": "deployment.yaml"})
+    config = console_configuration.ConsoleConfiguration(
+        origin=url, root=root, db=db, reference="deployment.yaml", overrides={}, cold=True,
+        build=lambda *_: pytest.fail("QR login must not apply forwarding rules"),
+    )
+    snapshot.configuration = config
+    try:
+        with start_console("127.0.0.1", port, snapshot):
+            page.goto(url)
+            page.get_by_text("客户、采集源与账号高级管理", exact=True).click(timeout=10_000)
+            page.locator("#cold-login").click(timeout=10_000)
+            page.locator("#profile-login-name").fill("new-account")
+            page.get_by_role("button", name="生成二维码").click()
+            image = page.locator("#profile-login-qr")
+            expect(image).to_be_visible(timeout=10_000)
+            assert image.evaluate("image => image.decode().then(() => image.naturalWidth)") > 0
+            assert visited == [home, auth]
+            assert "FEISHU_WEB_HOME_URL" not in env_path.read_text(encoding="utf-8")
+
+            scanned = True
+            expect(page.locator("#config-toast")).to_contain_text("飞书登录成功", timeout=10_000)
+            expect(image).to_be_hidden()
+            assert image.get_attribute("src") is None
+    finally:
+        config.close()
+
+    assert visited == [home, auth, signed_in]
+    profile = console_profiles.verified_profile(tmp_path / "profiles" / "new-account")
+    assert profile and profile.home == signed_in
+    saved_home = effective_env(env_path.read_text(encoding="utf-8"), {}).get("FEISHU_WEB_HOME_URL")
+    assert saved_home == (None if configured_home else signed_in)
 
 
 def test_cold_console_can_save_an_empty_configuration(tmp_path, port, page):
