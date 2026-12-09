@@ -123,17 +123,90 @@ summary:hover { background: #f5f7fa; }
 table { border-collapse: collapse; width: 100%; text-align: left; }
 th, td { padding: 8px; border-bottom: 1px solid var(--line); }
 th { background: #f1f3f6; white-space: nowrap; font-size: 13px; }
-.cold-console nav, .cold-console #config-restart-wrap, .cold-console #overview { display: none; }
-#cold-ops p { margin: 5px 0 8px; }
-#cold-ops code { padding: 3px 6px; background: #fff; border: 1px solid var(--line); }
-#cold-ops.cold-locked { border-color: #be6b29; background: #fff4e8; color: #632e07; }
-.chat-picker { padding: 14px; }
-.chat-picker input[type="text"] { width: min(360px, 100%); }
-.chat-picker .actions { margin-top: 10px; flex-wrap: wrap; }
-.chat-picker label { display: inline-flex; align-items: center; flex-wrap: wrap; gap: 6px; }
-.chat-picker .field-help { margin: 8px 0; }
-.chat-picker td:nth-child(3) { white-space: nowrap; font-variant-numeric: tabular-nums; }
-.cold-fields { min-width: 0; margin: 0; padding: 0; border: 0; }
+.cold-console {
+  --page: #f5f6f7;
+  --paper: #ffffff;
+  --line: #dee0e3;
+  --ink: #1f2329;
+  --muted: #646a73;
+  --accent: #336df4;
+  --accent-bg: #edf3ff;
+  color: var(--ink);
+  background: var(--page);
+  min-height: 100vh;
+}
+.cold-console nav, .cold-console #config-restart-wrap, .cold-console .states,
+.cold-console #overview, .cold-console #editor, .cold-console #activity { display: none; }
+.cold-toolbar, .cold-status, .cold-line-actions, .wizard-head, .wizard-foot, .chat-choice, .cold-entity {
+  display: flex; align-items: center; gap: 10px;
+}
+.cold-toolbar { flex: 1; justify-content: space-between; flex-wrap: wrap; }
+.cold-status { flex-wrap: wrap; }
+.cold-console .pill { border-radius: 20px; padding: 4px 10px; }
+.cold-console .action-btn { min-height: 36px; border-color: var(--line); border-radius: 7px; }
+.cold-console .primary-btn:not(:disabled) { border-color: var(--accent); }
+.cold-console .primary-btn:not(:disabled):hover { background: #245bdb; border-color: #245bdb; }
+#cold-new:not(:disabled) { color: #245bdb; border-color: #a9c1fc; }
+.cold-heading { margin: 28px 0 14px; }
+.cold-heading h2 { font-size: 24px; }
+#cold-lock-hint { background: #fff7e8; margin-bottom: 12px; }
+.cold-lines { display: grid; gap: 10px; }
+.cold-line {
+  display: grid; grid-template-columns: minmax(0, 1fr) minmax(130px, .8fr) minmax(0, 1.2fr) auto;
+  align-items: center; gap: 16px; padding: 16px 18px;
+}
+.cold-console .panel { border-radius: 12px; }
+.cold-line.is-paused { background: #fafafa; }
+.cold-endpoint { min-width: 0; display: grid; gap: 3px; overflow-wrap: anywhere; }
+.cold-endpoint strong { font-size: 17px; }
+.cold-endpoint .pill { justify-self: start; background: var(--accent-bg); color: #234da2; }
+.cold-id { color: #6c727c; font-size: 11px; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
+.cold-destinations { display: grid; gap: 10px; }
+.cold-flow { display: grid; gap: 4px; color: var(--muted); font-size: 12px; text-align: center; overflow-wrap: anywhere; }
+.cold-arrow { display: flex; align-items: center; gap: 2px; color: var(--accent); line-height: 1; }
+.cold-arrow::before { content: ""; flex: 1; height: 1px; background: #a9c1fc; }
+.cold-line-actions { justify-content: flex-end; flex-wrap: wrap; padding-left: 12px; border-left: 1px solid var(--line); }
+.cold-switch { display: inline-flex; align-items: center; gap: 5px; white-space: nowrap; cursor: pointer; }
+.cold-switch input { margin: 0; }
+.cold-line-empty { padding: 28px; text-align: center; }
+#cold-advanced { margin-top: 24px; }
+#cold-advanced > summary { font-size: 15px; padding: 13px 16px; border-radius: inherit; }
+.cold-entity { justify-content: space-between; flex-wrap: wrap; border-bottom: 1px solid var(--line); padding: 8px 0; overflow-wrap: anywhere; }
+.cold-entity .cold-id { display: block; }
+.cold-reload-row { margin-top: 12px; }
+#cold-wizard {
+  color: var(--ink); width: min(680px, calc(100% - 24px)); max-height: calc(100% - 24px);
+  padding: 20px; background: var(--paper); border: 1px solid var(--line); border-radius: 14px;
+}
+#cold-wizard::backdrop { background: #1f232966; }
+.wizard-head, .wizard-foot { justify-content: space-between; }
+.wizard-foot { margin-top: 16px; padding-top: 12px; border-top: 1px solid var(--line); }
+#wizard-next { margin-left: auto; }
+#wizard-close { font-size: 18px; line-height: 1; }
+#wizard-steps { display: grid; grid-template-columns: 1fr 1fr 1.5fr; gap: 6px; padding: 0; margin: 14px 0; list-style: none; }
+#wizard-steps li { border-bottom: 2px solid var(--line); color: var(--muted); padding: 5px 0 7px; font-size: 13px; }
+#wizard-steps [aria-current] { border-color: var(--accent); color: #245bdb; font-weight: 650; }
+#wizard-fields { display: grid; gap: 12px; }
+#wizard-form-fields { min-width: 0; padding: 0; margin: 0; border: 0; }
+#wizard-fields .field-help { margin: 0; }
+#wizard-fields :is(input:not([type="checkbox"], [type="radio"]), select, textarea) { width: 100%; }
+.chat-browser { display: grid; gap: 8px; }
+.chat-browser > button { justify-self: start; }
+.chat-options { display: grid; gap: 5px; max-height: 215px; overflow: auto; }
+.chat-choice { border: 1px solid var(--line); border-radius: 7px; padding: 6px 9px; cursor: pointer; overflow-wrap: anywhere; }
+.chat-choice .cold-id { display: block; }
+.chat-choice:has(input:checked), .target-mode[aria-pressed="true"] { background: var(--accent-bg); border-color: var(--accent); color: #234da2; }
+.target-editor { display: grid; gap: 9px; padding: 11px; border: 1px solid var(--line); border-radius: 9px; }
+.target-modes { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+.target-mode { padding: 9px; text-align: left; }
+.target-mode small { display: block; font-weight: 400; }
+.target-editor > .danger { justify-self: end; }
+@media (max-width: 760px) {
+  .cold-line { grid-template-columns: minmax(0, 1fr) minmax(72px, .8fr) minmax(0, 1fr); gap: 8px; padding: 12px; }
+  .cold-line-actions { grid-column: 1 / -1; padding: 8px 0 0; border-left: 0; border-top: 1px solid var(--line); }
+  .cold-toolbar { flex-basis: 100%; }
+  .cold-endpoint strong { font-size: 15px; }
+}
 @media (max-width: 720px) {
   .mast-row { gap: 8px 12px; }
   h1 { font-size: 18px; }

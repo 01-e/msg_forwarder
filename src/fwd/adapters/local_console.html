@@ -17,6 +17,16 @@
           <span id="database" class="pill neutral">读取数据库中</span>
           <span id="paused" class="pill caution" hidden>投递已暂停</span>
         </div>
+        <div id="cold-toolbar" class="cold-toolbar" hidden>
+          <div class="cold-status">
+            <span id="cold-state" class="pill neutral" role="status">读取服务状态中</span>
+            <span id="cold-version" class="muted">配置版本 —</span>
+          </div>
+          <div class="actions">
+            <button id="cold-new" class="action-btn" type="button" disabled>+ 新建转发线路</button>
+            <button id="cold-save" class="action-btn" type="button" disabled>保存并生效</button>
+          </div>
+        </div>
         <div id="config-restart-wrap" class="restart-slot">
           <span id="config-restart-hint" class="muted" hidden></span>
           <button id="config-restart" class="action-btn danger" type="button" aria-describedby="config-restart-hint" disabled>重启服务</button>
@@ -37,33 +47,37 @@
       </p>
       <div id="config-toast" class="config-toast" role="status" hidden>
       </div>
-      <section id="cold-ops" class="notice" aria-label="冷更改状态" hidden>
-        <strong id="cold-state"></strong>
-        <p>使用有权限的终端停止或启动服务。</p>
-        <div class="actions"><code>sudo systemctl stop fwd</code><code>sudo systemctl start fwd</code></div>
-      </section>
-      <section id="cold-chats" aria-labelledby="cold-chats-title" hidden>
-        <header class="section-head"><h2 id="cold-chats-title">飞书会话选择</h2></header>
-        <div class="panel chat-picker">
-          <label>Chromium Profile
-            <input id="chat-profile" type="text" list="chat-profiles" autocomplete="off">
-            <datalist id="chat-profiles"></datalist>
-          </label>
-          <button class="action-btn" id="chat-refresh" type="button">刷新群列表</button>
-          <p class="field-help" id="chat-status" role="status">会读取侧栏当前可验证的会话，类型未确认。</p>
-          <div class="table-wrap">
-            <table id="chat-table" hidden>
-              <thead><tr><th>选择</th><th>会话名称</th><th>会话 ID</th></tr></thead>
-              <tbody id="chat-rows"></tbody>
-            </table>
+      <section id="cold-ops" aria-labelledby="cold-title" hidden>
+        <header class="section-head cold-heading">
+          <div class="title-line"><h2 id="cold-title">转发线路</h2><span id="cold-count" class="muted"></span></div>
+          <span id="cold-dirty" class="pill caution" role="status" hidden>有未保存的修改</span>
+        </header>
+        <p id="cold-lock-hint" class="notice" hidden>停服后可编辑。请在终端执行 <code>sudo systemctl stop fwd</code>。</p>
+        <div id="cold-lines" class="cold-lines"></div>
+        <details id="cold-advanced" class="panel">
+          <summary>客户、采集源与账号高级管理</summary>
+          <div class="detail-body">
+            <div id="cold-entities" class="columns"></div>
+            <div class="actions cold-reload-row">
+              <button id="cold-reload" class="action-btn" type="button">重新读取配置</button>
+            </div>
           </div>
-          <div class="actions">
-            <button class="action-btn" id="chat-add-source" type="button" disabled>将选中会话添加为源群</button>
-            <label>规则<select id="chat-rule" disabled></select></label>
-            <label>真人发送账号<select id="chat-account" disabled></select></label>
-            <button class="action-btn" id="chat-add-target" type="button" disabled>添加为真人号目标群</button>
-          </div>
-        </div>
+        </details>
+        <dialog id="cold-wizard" aria-labelledby="wizard-title">
+          <header class="wizard-head">
+            <h2 id="wizard-title">新建转发线路</h2>
+            <button id="wizard-close" class="action-btn" type="button" aria-label="关闭向导">×</button>
+          </header>
+          <ol id="wizard-steps" aria-label="步骤">
+            <li>从哪收</li><li>发到哪</li><li>过滤与客户归属</li>
+          </ol>
+          <div id="wizard-fields"></div>
+          <p id="wizard-error" class="notice config-alert" role="alert" hidden></p>
+          <footer class="wizard-foot">
+            <button id="wizard-back" class="action-btn" type="button">上一步</button>
+            <button id="wizard-next" class="action-btn primary-btn" type="button">下一步</button>
+          </footer>
+        </dialog>
       </section>
       <section id="overview" aria-labelledby="overview-title">
         <header class="section-head">
