@@ -174,11 +174,14 @@ th { background: #f1f3f6; white-space: nowrap; font-size: 13px; }
 .cold-entity { justify-content: space-between; flex-wrap: wrap; border-bottom: 1px solid var(--line); padding: 8px 0; overflow-wrap: anywhere; }
 .cold-entity .cold-id { display: block; }
 .cold-reload-row { margin-top: 12px; }
-#cold-wizard {
+#cold-wizard, #profile-login {
   color: var(--ink); width: min(680px, calc(100% - 24px)); max-height: calc(100% - 24px);
   padding: 20px; background: var(--paper); border: 1px solid var(--line); border-radius: 14px;
 }
-#cold-wizard::backdrop { background: #1f232966; }
+#cold-wizard::backdrop, #profile-login::backdrop { background: #1f232966; }
+#profile-login { width: min(430px, calc(100% - 24px)); }
+.profile-login-fields { display: grid; gap: 12px; margin-top: 12px; }
+#profile-login-qr { width: min(220px, 100%); justify-self: center; image-rendering: pixelated; }
 .wizard-head, .wizard-foot { justify-content: space-between; }
 .wizard-foot { margin-top: 16px; padding-top: 12px; border-top: 1px solid var(--line); }
 #wizard-next { margin-left: auto; }

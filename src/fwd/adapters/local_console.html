@@ -59,6 +59,7 @@
           <div class="detail-body">
             <div id="cold-entities" class="columns"></div>
             <div class="actions cold-reload-row">
+              <button id="cold-login" class="action-btn" type="button" disabled>+ 扫码登录新账号</button>
               <button id="cold-reload" class="action-btn" type="button">重新读取配置</button>
             </div>
           </div>
@@ -76,6 +77,23 @@
           <footer class="wizard-foot">
             <button id="wizard-back" class="action-btn" type="button">上一步</button>
             <button id="wizard-next" class="action-btn primary-btn" type="button">下一步</button>
+          </footer>
+        </dialog>
+        <dialog id="profile-login" aria-labelledby="profile-login-title">
+          <header class="wizard-head"><h2 id="profile-login-title">飞书扫码登录</h2></header>
+          <div class="profile-login-fields">
+            <label class="config-field"><span>账号标识</span>
+              <input id="profile-login-name" type="text" maxlength="64" placeholder="例如 feishu_source" autocomplete="off">
+            </label>
+            <label id="profile-login-home-row" class="config-field" hidden><span>飞书消息页入口</span>
+              <input id="profile-login-home" type="url" placeholder="https://租户.feishu.cn/next/messenger/" autocomplete="off">
+            </label>
+            <p id="profile-login-status" role="status" class="field-help"></p>
+            <img id="profile-login-qr" alt="飞书登录二维码" hidden>
+          </div>
+          <footer class="wizard-foot">
+            <button id="profile-login-close" class="action-btn" type="button">取消</button>
+            <button id="profile-login-start" class="action-btn primary-btn" type="button">生成二维码</button>
           </footer>
         </dialog>
       </section>
