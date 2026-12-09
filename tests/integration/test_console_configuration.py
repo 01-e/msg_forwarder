@@ -3,6 +3,7 @@ import copy
 import io
 import json
 import os
+import sqlite3
 from threading import Event
 from types import SimpleNamespace
 
@@ -15,6 +16,7 @@ from fwd.adapters.console_snapshot import applied_rules
 from fwd.cli import main as cli
 from fwd.cli.console_configuration import ConsoleConfiguration, RestartPlan
 from fwd.cli.console_env import effective_env
+from fwd.ports.console_config import ConsoleConfigError
 
 APP_SECRET = "synthetic-app-canary-private"
 SMTP_PASSWORD = "synthetic-smtp-canary-private"
@@ -115,7 +117,7 @@ def folder(tmp_path):
 
 
 def editor(
-    folder, *, startup=None, restart=None, reference="deployment.yaml", overrides=None
+    folder, *, startup=None, restart=None, reference="deployment.yaml", overrides=None, cold=False
 ):
     db = folder / "fwd.db"
     return ConsoleConfiguration(
@@ -125,6 +127,7 @@ def editor(
         reference=reference,
         overrides=overrides or {},
         restart=restart,
+        cold=cold,
         build=lambda values, env, previous: cli._console_candidate(
             db, values, env, previous, startup
         ),
@@ -156,6 +159,102 @@ def action(configuration, snapshot, route):
     return send(
         configuration, "POST", route, {"revisions": revisions}, token=snapshot["token"]
     )
+
+
+def cold_body(snapshot, rules):
+    return {"revisions": {key: snapshot[key]["revision"] for key in ("deployment", "rules", "env")},
+            "data": rules}
+
+
+def test_cold_configuration_blocks_saves_and_profile_access_while_running(folder, monkeypatch):
+    monkeypatch.setattr(cli.feishu_chats, "read_visible", lambda *_: pytest.fail("Running service profile opened"))
+    configuration = editor(folder, cold=True)
+    baseline = configuration.get_config()
+    before = (folder / "rules.yaml").read_bytes()
+    with file_lock(engine_lock(folder / "fwd.db")):
+        current = configuration.get_config()
+        assert current["cold_locked"] and not current["rules"]["editable"]
+        with pytest.raises(ConsoleConfigError, match="只读锁定") as error:
+            configuration.post("/api/config/save-apply", cold_body(baseline, current["rules"]["data"]))
+        assert error.value.code == "engine_running"
+        choices = configuration.post("/api/config/chats", {"profile": "profile"}).data
+        assert choices["scope"] == "configured"
+        assert choices["chats"][0]["chat_id"] == "1000000000000000001"
+    assert (folder / "rules.yaml").read_bytes() == before
+    assert not (folder / "rules.yaml.bak").exists()
+
+
+def test_cold_rule_save_validates_before_write_and_restores_if_apply_fails(folder, monkeypatch):
+    configuration = editor(folder, cold=True)
+    snapshot = configuration.get_config()
+    original = (folder / "rules.yaml").read_bytes()
+    rules = snapshot["rules"]["data"]
+    rules["rules"][0]["allow_image"] = True
+    with pytest.raises(ConsoleConfigError, match="FEISHU_WEBHOOK"):
+        configuration.post("/api/config/save-apply", cold_body(snapshot, rules))
+    assert not (folder / "rules.yaml.bak").exists()
+    rules["rules"][0].update(allow_image=False, include_keywords=["ETH"])
+    with monkeypatch.context() as patch:
+        async def fail(*_):
+            raise sqlite3.OperationalError("fixture interrupted apply")
+
+        patch.setattr(cli.ConfigService, "apply", fail)
+        with pytest.raises(ConsoleConfigError) as error:
+            configuration.post("/api/config/save-apply", cold_body(snapshot, rules))
+        assert error.value.status == 503
+    assert (folder / "rules.yaml").read_bytes() == original
+    reply = configuration.post("/api/config/save-apply", cold_body(snapshot, rules))
+    assert reply.data == {"saved": True, "applied": True, "version": 1}
+    assert (folder / "rules.yaml.bak").read_bytes() == original
+    assert applied_rules(folder / "fwd.db").rules[0].include_keywords == ("ETH",)
+
+
+def test_config_ui_command_binds_only_to_loopback(folder, monkeypatch):
+    monkeypatch.chdir(folder)
+    served = []
+
+    async def fake_serve(host, port, open_browser, *, db, cold):
+        served.append((host, port, open_browser, db, cold))
+
+    monkeypatch.setattr(cli, "_serve_local_console", fake_serve)
+    runner = CliRunner()
+    result = runner.invoke(cli.app, ["config-ui", "--port", "8876"])
+    assert result.exit_code == 0 and served == [("127.0.0.1", 8876, False, None, True)]
+    assert runner.invoke(cli.app, ["config-ui", "--host", "0.0.0.0"]).exit_code == 2
+    assert len(served) == 1
+
+
+def test_cold_http_guards_save_and_applies_a_new_real_account_alias(folder):
+    deployment = folder / "deployment.yaml"
+    deployment.write_text(DEPLOYMENT + """
+real_accounts:
+  account:
+    user_data_dir: profile
+    expected_account_id: "1000000000000000003"
+""", encoding="utf-8")
+    original_deployment = deployment.read_bytes()
+    configuration = editor(folder, cold=True)
+    snapshot = get(configuration)
+    rules = snapshot["rules"]["data"]
+    target = {"target_id": "picked", "sender_type": "FEISHU_REAL_ACCOUNT", "sender_account_id": "account"}
+    rules["rules"][0]["targets"].append(target)
+    binding = {
+        "target_id": "picked", "sender_account_id": "account", "conversation_id": "1000000000000000004",
+        "url": "https://fixture.feishu.cn/next/messenger/",
+    }
+    payload = {**cold_body(snapshot, rules), "bindings": [binding]}
+    route = "/api/config/save-apply"
+    assert send(configuration, "POST", route, payload, token="wrong")[0] == 403
+    with file_lock(engine_lock(folder / "fwd.db")):
+        assert get(configuration)["cold_locked"]
+        status, data = send(configuration, "POST", route, payload, token=snapshot["token"])
+        assert status == 409 and data["code"] == "engine_running"
+    status, data = send(configuration, "POST", route, payload, token=snapshot["token"])
+    assert status == 200 and data["applied"]
+    targets = applied_rules(folder / "fwd.db").rules[0].targets
+    assert [(item.target_id, item.sender_account_id) for item in targets] == [("hook", ""), ("picked", "account")]
+    assert (folder / "deployment.yaml.bak").read_bytes() == original_deployment
+    assert "1000000000000000004" in deployment.read_text(encoding="utf-8")
 
 
 @pytest.mark.parametrize(

@@ -17,6 +17,7 @@ import yaml
 from playwright.sync_api import expect, sync_playwright
 from test_console_configuration import DEPLOYMENT, RULES
 
+from fwd.adapters.config_files import engine_lock, file_lock
 from fwd.adapters.console_snapshot import applied_rules
 
 
@@ -66,7 +67,7 @@ def port():
 
 
 @contextmanager
-def serve(folder, port, *, companion):
+def serve(folder, port, *, companion=False, cold=False):
     env = {
         key: value for key, value in os.environ.items()
         if not key.startswith(("FWD_", "FEISHU_", "ADMIN_"))
@@ -75,7 +76,7 @@ def serve(folder, port, *, companion):
         PYTHONPATH=str(Path(__file__).resolve().parents[2] / "src"),
         FWD_CONSOLE_RESTART_MODE="systemd",
     )
-    args = ["run", "--console", "--console-port"] if companion else ["console", "--port"]
+    args = ["run", "--console", "--console-port"] if companion else ["config-ui" if cold else "console", "--port"]
     process = subprocess.Popen(
         [sys.executable, "-m", "fwd.cli.main", *args, str(port)],
         cwd=folder, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
@@ -114,6 +115,54 @@ def seed_rules(folder):
 
 def field(page, path):
     return page.locator(f'[data-path="{path}"]')
+
+
+def test_cold_console_picker_applies_rules_and_respects_running_lock(tmp_path, port, page):
+    seed_rules(tmp_path)
+    deployment = tmp_path / "deployment.yaml"
+    deployment.write_text(DEPLOYMENT + """
+real_accounts:
+  sender:
+    user_data_dir: profile
+    expected_account_id: "1000000000000000003"
+""", encoding="utf-8")
+    db = tmp_path / "forwarder.db"
+    with serve(tmp_path, port, cold=True) as (url, _):
+        with file_lock(engine_lock(db)):
+            page.goto(url)
+            expect(page.get_by_text("运行中（只读锁定）", exact=True)).to_be_visible()
+            expect(page.get_by_role("button", name="保存并生效")).to_be_disabled()
+            page.locator("#chat-profile").fill("profile")
+            page.get_by_role("button", name="刷新群列表").click()
+            expect(page.locator("#chat-status")).to_contain_text("仅显示已配置")
+            expect(page.get_by_text("1000000000000000001", exact=True)).to_be_visible()
+        page.get_by_role("button", name="重新读取配置").click()
+        expect(page.get_by_role("button", name="保存并生效")).to_be_enabled()
+        page.locator(".rule-item > summary").click()
+        page.get_by_text("发言人、图片与投递节奏", exact=True).click()
+        expect(page.get_by_text("Webhook 仅支持纯文本", exact=True)).to_be_visible()
+        expect(field(page, "rules.0.allow_image")).to_be_disabled()
+        expect(field(page, "rules.0.allow_image")).not_to_be_checked()
+        chat_id = "1000000000000000004"
+        page.route("**/api/config/chats", lambda route: route.fulfill(json={
+            "scope": "visible", "accounts": ["sender"], "chats": [
+                {"chat_id": chat_id, "name": "试验群", "chat_type": "unknown",
+                 "home_url": "https://fixture.feishu.cn/next/messenger/"},
+            ],
+        }))
+        page.get_by_role("button", name="刷新群列表").click()
+        pick = page.get_by_role("checkbox", name="选择 试验群 " + chat_id)
+        pick.check()
+        page.get_by_role("button", name="将选中会话添加为源群").click()
+        pick.check()
+        page.locator("#chat-rule").select_option(label="forward")
+        page.get_by_role("button", name="添加为真人号目标群").click()
+        page.get_by_role("button", name="保存并生效").click()
+        expect(page.locator("#config-toast")).to_contain_text("已保存并生效")
+    config = applied_rules(db)
+    assert any(source.target_endpoint == chat_id and source.auth_profile_path == "profile" for source in config.sources)
+    assert any(target.sender_account_id == "sender" for target in config.rules[0].targets)
+    assert chat_id in deployment.read_text(encoding="utf-8")
 
 
 def test_empty_console_layout_optional_environment_and_rule_application(tmp_path, port, page):

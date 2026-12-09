@@ -94,7 +94,7 @@ from fwd.application.ingestion_service import IngestionService, route_identity
 from fwd.application.maintenance_service import MaintenanceService
 from fwd.application.mutation_service import MutationService
 from fwd.application.recovery_scanner import RecoveryScanner
-from fwd.cli import feishu_login
+from fwd.cli import feishu_chats, feishu_login
 from fwd.cli.console_configuration import Candidate, ConsoleConfiguration, RestartPlan
 from fwd.cli.console_env import (
     RECEIPT_KEY,
@@ -741,8 +741,7 @@ def _runtime_env() -> dict[str, str]:
 
 def _settings(db: Path | None) -> Settings:
     env = _runtime_env()
-    if sys.platform.startswith("linux") and not os.environ.get("PLAYWRIGHT_BROWSERS_PATH"):
-        os.environ["PLAYWRIGHT_BROWSERS_PATH"] = env.get("PLAYWRIGHT_BROWSERS_PATH") or "/srv/fwd_runtime/browsers"
+    _set_browser_path(env)
     reference = env.get("FWD_DEPLOYMENT")
     if not reference:
         deployment = Deployment()
@@ -756,6 +755,11 @@ def _settings(db: Path | None) -> Settings:
     if deployment.feishu_home_url is None and env.get("FEISHU_WEB_HOME_URL"):
         deployment = replace(deployment, feishu_home_url=env["FEISHU_WEB_HOME_URL"])
     return Settings(db or Path(env.get("FWD_DB_PATH", "forwarder.db")), env, deployment, Path.cwd() / ".env")
+
+
+def _set_browser_path(env: Mapping[str, str]) -> None:
+    if sys.platform.startswith("linux") and not os.environ.get("PLAYWRIGHT_BROWSERS_PATH"):
+        os.environ["PLAYWRIGHT_BROWSERS_PATH"] = env.get("PLAYWRIGHT_BROWSERS_PATH") or "/srv/fwd_runtime/browsers"
 
 
 def _log_path(env: Mapping[str, str]) -> Path:
@@ -1218,7 +1222,7 @@ def main(
     if ctx.invoked_subcommand == "convert-deployment":
         return
     ctx.call_on_close(configure_logging())
-    if ctx.invoked_subcommand == "console":
+    if ctx.invoked_subcommand in {"console", "config-ui"}:
         ctx.obj = db
         return
     try:
@@ -1263,6 +1267,24 @@ def auth_login(
             typer.echo("已保存 .env。显式配置的部署入口或进程环境仍按原优先级生效。")
 
     _execute(authenticate())
+
+
+@app.command("feishu-chats")
+def list_feishu_chats(
+    ctx: typer.Context,
+    profile: Annotated[Path, typer.Option(help="已登录的 Chromium Profile 目录")],
+    as_json: Annotated[bool, typer.Option("--json", help="输出 JSON 数组")] = False,
+) -> None:
+    """列出侧栏中可验证的飞书会话名称和 19 位 ID。"""
+    settings: Settings = ctx.obj
+    chats = _execute(feishu_chats.read_visible(profile, settings.deployment.feishu_home_url))
+    if as_json:
+        typer.echo(json.dumps(chats, ensure_ascii=False))
+        return
+    typer.echo("会话 ID\t名称\t会话类型（可见会话）")
+    for chat in chats:
+        name = "".join(character for character in chat["name"] if character.isprintable())
+        typer.echo(f"{chat['chat_id']}\t{name}\t未确认")
 
 
 @app.command("convert-deployment")
@@ -1419,10 +1441,13 @@ async def _serve_companion(
 async def _serve_local_console(
     host: str, port: int, open_browser: bool, *, db: Path | None = None,
     settings: Settings | None = None,
+    cold: bool = False,
 ) -> bool:
     with ExitStack() as shutdown:
         try:
             env = settings.env if settings is not None else _runtime_env()
+            if cold:
+                _set_browser_path(env)
             path = settings.db if settings is not None else db or Path(env.get("FWD_DB_PATH", "forwarder.db"))
             view = _console_snapshot(path, env, settings)
             loop = asyncio.get_running_loop()
@@ -1435,6 +1460,7 @@ async def _serve_local_console(
                 reference=env.get("FWD_DEPLOYMENT"), overrides=os.environ,
                 build=lambda values, data, previous: _console_candidate(path, values, data, previous, settings),
                 restart=schedule_restart if settings is not None else None,
+                cold=cold,
             )
             view.configuration = editor
             worker = shutdown.enter_context(start_console(host, port, view))
@@ -1493,6 +1519,12 @@ def console(
     except ValueError as exc:
         raise typer.BadParameter(str(exc), param_hint="--host/--port") from None
     _execute(_serve_local_console(host, port, open_browser, db=cast(Path | None, ctx.obj)))
+
+
+@app.command("config-ui")
+def config_ui(ctx: typer.Context, port: ConsolePort = PORT, open_browser: bool = False) -> None:
+    """启动只绑定本机的冷更改配置台。"""
+    _execute(_serve_local_console(HOST, port, open_browser, db=cast(Path | None, ctx.obj), cold=True))
 
 
 @app.command()

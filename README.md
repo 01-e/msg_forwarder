@@ -114,6 +114,28 @@ ssh -N -L 127.0.0.1:8765:127.0.0.1:8765 ops@your-server
 用 systemd 托管且需要 Web 配置中心时，在服务的 `ExecStart` 尾部加上 `--console`。模板将重启模式设为 `systemd`，清理完成后由退出码 `75` 请求 systemd 拉起服务。普通前台运行在清理后重新执行同一个 Python 入口。
 
 
+## 冷更改配置台与飞书会话 ID
+
+使用与守护进程相同的配置目录和服务账号。沿用前面的 `fwd_cli` 函数，或在配置目录直接调用已安装的 `fwd`。
+
+```bash
+fwd_cli config-ui --port 8876
+```
+
+从操作端建立 SSH 隧道，在浏览器打开 `http://127.0.0.1:8876/`。默认端口为 `8765`，若伴随总台已占用该端口，可使用示例中的备用端口。隧道两端端口须一致。
+
+```bash
+ssh -N -L 127.0.0.1:8876:127.0.0.1:8876 ops@your-server
+```
+
+服务运行中页面只读，「刷新群列表」仅返回该 Profile 已配置的会话 ID 和别名。使用有权限的终端执行 `sudo systemctl stop fwd` 后，可刷新读取飞书侧栏当前能核验的会话，再勾选会话加入源通道或已配置真人账号的目标群。列表的会话类型标为未确认。点击「保存并生效」会先校验，再备份并更新规则文件，应用到 SQLite。完成后在终端执行 `sudo systemctl start fwd`。
+
+只需要核对会话名称和 ID 时，可在 Profile 空闲时运行以下命令。省略 `--json` 输出对照表。
+
+```bash
+fwd_cli feishu-chats --profile ../profiles/feishu_source --json
+```
+
 ## 许可证
 
 本项目采用 [MIT License](LICENSE)。

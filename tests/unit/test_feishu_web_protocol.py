@@ -452,6 +452,18 @@ def mid(position):
     return f"30000000000000000{position:02d}"
 
 
+async def test_lists_verified_visible_chats_and_restores_active_chat(site):
+    page, _ = site
+    await page.evaluate("fixture.seed()")
+    protocol = PlaywrightFeishuPageProtocol()
+    await protocol.open_chat(page, GROUP)
+    assert await protocol.list_visible_chats(page) == [
+        {"chat_id": GROUP, "name": "Test group", "chat_type": "unknown", "home_url": HOME},
+        {"chat_id": OTHER_GROUP, "name": "Other test group", "chat_type": "unknown", "home_url": HOME},
+    ]
+    await page.get_by_text("Test group", exact=True).wait_for()
+
+
 def ui():
     return PlaywrightFeishuWebUI(
         home_url=HOME,
