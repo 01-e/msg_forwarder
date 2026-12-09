@@ -47,6 +47,8 @@ _POST_ROUTES = {
     "/api/config/rules",
     "/api/config/env",
     "/api/config/apply",
+    "/api/config/chats",
+    "/api/config/save-apply",
     "/api/control/restart",
 }
 _BODY_LIMIT = 1024 * 1024
