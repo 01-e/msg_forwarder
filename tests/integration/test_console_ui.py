@@ -184,18 +184,21 @@ def test_cold_console_deletes_only_unreferenced_customers_and_shows_one_error(tm
         line.get_by_role("button", name="编辑").click()
         wizard = page.get_by_role("dialog", name="编辑线路")
         wizard_next(wizard)
-        wizard.get_by_label("目标别名").fill("unbound")
+        wizard.get_by_role("button", name="填写新 Webhook 地址").click()
+        wizard.get_by_label("目标别名").fill("loop")
+        wizard.get_by_label("Webhook 地址").fill("https://open.feishu.cn/open-apis/bot/v2/hook/synthetic-loop")
+        wizard.get_by_label("目标群会话 ID").fill("1000000000000000001")
         wizard_next(wizard)
         wizard.get_by_role("button", name="完成编辑").click()
         page.get_by_role("button", name="保存并生效").click()
-        expect(page.locator("#config-error")).to_contain_text("Missing webhook target binding")
+        expect(page.locator("#config-error")).to_contain_text("检测到转发环路")
         expect(page.get_by_role("alert")).to_have_count(1)
         expect(page.locator("#config-toast")).to_be_hidden()
         assert path.read_bytes() == original
 
         line.get_by_role("button", name="编辑").click()
         wizard_next(wizard)
-        wizard.get_by_label("目标别名").fill("hook")
+        wizard.get_by_label("目标别名").select_option("hook")
         wizard_next(wizard)
         wizard.get_by_role("button", name="完成编辑").click()
         save_cold(page, 1)
@@ -203,10 +206,12 @@ def test_cold_console_deletes_only_unreferenced_customers_and_shows_one_error(tm
     assert [customer["customer_id"] for customer in yaml.safe_load(path.read_bytes())["customers"]] == ["demo"]
 
 
-def test_cold_console_bulk_create_reuses_source_and_cleans_up_only_idle_sources(tmp_path, port, page):
+def test_cold_console_single_route_and_copy_reuse_source_and_save_webhook(tmp_path, port, page):
     seed_rules(tmp_path)
     path = tmp_path / "rules.yaml"
     baseline = path.read_bytes()
+    deployment = tmp_path / "deployment.yaml"
+    original_deployment = deployment.read_bytes()
     db = tmp_path / "forwarder.db"
     first = "1000000000000000004"
     second = "1000000000000000005"
@@ -219,10 +224,14 @@ def test_cold_console_bulk_create_reuses_source_and_cleans_up_only_idle_sources(
         page.get_by_role("button", name="新建转发线路").click()
         wizard = page.get_by_role("dialog", name="新建转发线路")
         wizard.get_by_role("button", name="拉取侧边栏群列表").click()
-        wizard.get_by_role("checkbox", name="源测试群呀 " + first).check()
-        wizard.get_by_role("checkbox", name="备选测试群 " + second).check()
+        first_choice = wizard.get_by_role("radio", name="源测试群呀 " + first)
+        second_choice = wizard.get_by_role("radio", name="备选测试群 " + second)
+        second_choice.check()
+        first_choice.check()
+        expect(second_choice).not_to_be_checked()
         wizard_next(wizard)
-        wizard.get_by_label("目标别名").fill("hook")
+        wizard.get_by_label("目标别名").select_option("hook")
+        expect(wizard.get_by_role("button", name="增加另一个目标")).to_have_count(0)
         expect(wizard.get_by_text("Webhook 仅支持纯文本")).to_be_visible()
         images = wizard.get_by_role("checkbox", name="转发图片")
         expect(images).to_be_disabled()
@@ -233,7 +242,7 @@ def test_cold_console_bulk_create_reuses_source_and_cleans_up_only_idle_sources(
         wizard.get_by_role("button", name="添加线路").click()
 
         lines = page.locator(".cold-line")
-        expect(lines).to_have_count(3)
+        expect(lines).to_have_count(2)
         first_line = lines.filter(has_text="源测试群呀")
         expect(first_line.locator("strong").first).to_have_text("源测试群呀")
         expect(first_line.locator(".cold-id").first).to_contain_text(first)
@@ -248,19 +257,39 @@ def test_cold_console_bulk_create_reuses_source_and_cleans_up_only_idle_sources(
         assert any(rule.source_id == source.source_id and rule.include_keywords == ("交付", "验收")
                    and not rule.allow_image for rule in applied.rules)
         assert path.with_suffix(".yaml.bak").read_bytes() == baseline
-        page.reload()
-        expect(first_line).to_have_count(1)
-
-        page.get_by_role("button", name="新建转发线路").click()
-        wizard.get_by_role("checkbox", name="源测试群呀 " + first).check()
+        first_line.get_by_role("button", name="复制").click()
+        expect(first_choice).to_be_checked()
         wizard_next(wizard)
-        wizard.get_by_label("目标别名").fill("hook")
+        wizard.get_by_role("button", name="填写新 Webhook 地址").click()
+        webhook_url = "https://open.feishu.cn/open-apis/bot/v2/hook/synthetic-destination"
+        wizard.get_by_label("目标别名").fill("copy_hook")
+        address = wizard.get_by_label("Webhook 地址")
+        expect(address).to_have_attribute("type", "password")
+        address.fill(webhook_url)
         wizard_next(wizard)
+        expect(wizard.locator("#wizard-error")).to_contain_text("需要填写目标群会话 ID")
+        wizard.get_by_label("从已拉取的群选择").select_option(second)
+        expect(wizard.get_by_label("目标群会话 ID")).to_have_value(second)
+        wizard_next(wizard)
+        expect(wizard.get_by_label("归属客户")).to_have_value("demo")
+        expect(wizard.get_by_label("包含关键词")).to_have_value("交付\n验收")
         wizard.get_by_role("button", name="添加线路").click()
+        assert deployment.read_bytes() == original_deployment
         save_cold(page, 2)
         data = yaml.safe_load(path.read_bytes())
-        assert sum(rule["source_id"] == source.source_id for rule in data["rules"]) == 2
+        copies = [rule for rule in data["rules"] if rule["source_id"] == source.source_id]
+        assert [len(rule["targets"]) for rule in copies] == [1, 1]
+        assert [rule["targets"][0]["target_id"] for rule in copies] == ["hook", "copy_hook"]
+        assert all(rule["allow_image"] is False and rule["include_keywords"] == ["交付", "验收"] for rule in copies)
         assert sum(row["target_endpoint"] == first for row in data["sources"]) == 1
+        deployed = yaml.safe_load(deployment.read_bytes())
+        assert any(hook["target_id"] == "copy_hook" and hook["webhook_url"] == webhook_url
+                   for hook in deployed["webhooks"])
+        assert {"sender_type": "FEISHU_WEBHOOK", "target_id": "copy_hook", "conversation_id": second} in (
+            deployed["target_conversations"]
+        )
+        assert deployment.with_suffix(".yaml.bak").read_bytes() == original_deployment
+        assert webhook_url not in page.request.get(url + "/api/config").text()
 
         dialogs = []
         page.on("dialog", lambda dialog: dialogs.append(dialog.message))
@@ -270,7 +299,7 @@ def test_cold_console_bulk_create_reuses_source_and_cleans_up_only_idle_sources(
         assert len(dialogs) == 3
         assert "移除闲置采集源" in dialogs[-1]
         save_cold(page, 3)
-        expect(lines).to_have_count(2)
+        expect(lines).to_have_count(1)
 
         data = yaml.safe_load(path.read_bytes())
         assert all(row["target_endpoint"] != first for row in data["sources"])
@@ -278,7 +307,7 @@ def test_cold_console_bulk_create_reuses_source_and_cleans_up_only_idle_sources(
         assert next(row for row in applied_rules(db).sources if row.source_id == source.source_id).status == "DISABLED"
 
 
-def test_cold_console_edits_mixed_destinations_and_locks_an_open_wizard(tmp_path, port, page):
+def test_cold_console_edits_to_one_real_destination_and_locks_an_open_wizard(tmp_path, port, page):
     seed_rules(tmp_path)
     deployment = tmp_path / "deployment.yaml"
     deployment.write_text(DEPLOYMENT + """
@@ -311,12 +340,27 @@ real_accounts:
             expect(wizard.get_by_label("采集账号 Profile 路径")).to_be_disabled()
         expect(wizard.get_by_role("button", name="下一步")).to_be_enabled(timeout=8000)
         wizard_next(wizard)
-        wizard.get_by_role("button", name="增加另一个目标").click()
-        wizard.get_by_role("button", name="真人小号代发").last.click()
+        wizard.get_by_role("button", name="真人小号代发").click()
         wizard.get_by_label("真人发送账号 Profile").select_option("sender")
         wizard.get_by_role("button", name="拉取目标群列表").click()
-        wizard.get_by_role("checkbox", name="真人接收群 " + picked).check()
-        wizard.get_by_label("手动输入目标群 ID").fill(manual)
+        chat = wizard.get_by_role("radio", name="真人接收群 " + picked)
+        manual_id = wizard.get_by_label("手动输入目标群 ID")
+        chat.check()
+        manual_id.fill(manual)
+        expect(chat).not_to_be_checked()
+        chat.check()
+        expect(manual_id).to_have_value("")
+        wizard.get_by_role("button", name="Webhook 机器人").click()
+        wizard.get_by_role("button", name="填写新 Webhook 地址").click()
+        wizard.get_by_label("从已拉取的群选择").select_option(picked)
+        webhook_id = wizard.get_by_label("目标群会话 ID")
+        expect(webhook_id).to_have_value(picked)
+        webhook_id.fill(manual)
+        expect(webhook_id).to_have_value(manual)
+        wizard.get_by_role("button", name="真人小号代发").click()
+        wizard.get_by_label("真人发送账号 Profile").select_option("sender")
+        wizard.get_by_role("button", name="拉取目标群列表").click()
+        chat.check()
         wizard.get_by_role("checkbox", name="转发图片").check()
         wizard_next(wizard)
         wizard.get_by_role("button", name="新建客户").click()
@@ -335,9 +379,9 @@ real_accounts:
     rule = applied.rules[0]
     assert len(applied.sources) == 1 and rule.rule_id == "forward" and rule.source_id == "s"
     assert rule.allow_image and rule.speaker_whitelist == ("speaker",)
-    assert [target.sender_account_id for target in rule.targets] == ["", "sender", "sender"]
+    assert [target.sender_account_id for target in rule.targets] == ["sender"]
     bindings = yaml.safe_load(deployment.read_bytes())["conversations"]
-    assert {binding["conversation_id"] for binding in bindings} == {picked, manual}
+    assert {binding["conversation_id"] for binding in bindings} == {picked}
 
 
 

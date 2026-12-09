@@ -274,7 +274,7 @@ const configState = {
   tab: "rules", model: null, drafts: {}, dirty: new Set(), busy: false, toast: null,
   pending: null, invalid: null, filter: "", openRows: new WeakSet(), entitiesOpen: false,
 };
-const chatPicker = {wizard: null, bindings: [], loading: false, checking: false};
+const chatPicker = {wizard: null, bindings: [], webhooks: new Map(), discovered: new Map(), loading: false, checking: false};
 const inColdMode = () => configState.model?.mode === "cold";
 const webhookOnly = rule => rule.targets?.length && rule.targets.every(target => target.sender_type === "FEISHU_WEBHOOK");
 const channels = Object.keys(channelNames);
@@ -555,6 +555,7 @@ function targetChatId(target) {
     return realBindings().find(binding => binding.target_id === target.target_id &&
       binding.sender_account_id === target.sender_account_id)?.conversation_id;
   }
+  if (target.sender_type === WEBHOOK) return webhookConversation(target.target_id);
   return deployment().target_conversations?.find(binding => binding.target_id === target.target_id &&
     binding.sender_type === target.sender_type)?.conversation_id;
 }
@@ -653,7 +654,7 @@ function coldLine(rule, source, customer) {
     coldChanged();
   }, canEnable || isEnabled(rule));
   if (!canEnable) toggle.title = "请先启用归属客户和采集源";
-  actions.append(toggle, coldButton("编辑", () => openWizard(rule)),
+  actions.append(toggle, coldButton("编辑", () => openWizard(rule)), coldButton("复制", () => openWizard(rule, true)),
     coldButton("删除", () => removeColdRule(rule, source), "danger"));
   card.append(origin, flow, destinations, actions);
   return card;
@@ -753,11 +754,12 @@ function wizardField(caption, control) {
   return label;
 }
 
-function wizardInput(caption, value, update, {placeholder = "", multiline = false} = {}) {
+function wizardInput(caption, value, update, {placeholder = "", multiline = false, secret = false} = {}) {
   const control = element(multiline ? "textarea" : "input");
   control.value = value ?? "";
   control.placeholder = placeholder;
-  control.autocomplete = "off";
+  if (secret) control.type = "password";
+  control.autocomplete = secret ? "new-password" : "off";
   control.addEventListener("input", () => { if (coldEditable()) update(control.value); });
   return wizardField(caption, control);
 }
@@ -770,57 +772,51 @@ function wizardSelect(caption, value, options, update) {
   return wizardField(caption, select);
 }
 
-function chatChoices(records, selected, single, change) {
+function chatChoices(records, selected, group, change) {
   const list = element("div", undefined, "chat-options");
   for (const chat of records) {
-    const id = chat.chat_id;
     const label = element("label", undefined, "chat-choice");
     const input = element("input");
-    input.type = single ? "radio" : "checkbox";
-    if (single) input.name = "wizard-source-choice";
-    input.checked = selected.has(id);
-    input.setAttribute("aria-label", chat.name + " " + (chat.note || id));
+    input.type = "radio";
+    input.name = group;
+    input.checked = selected?.chat_id === chat.chat_id;
+    input.setAttribute("aria-label", chat.name + " " + (chat.note || chat.chat_id));
     input.addEventListener("change", () => {
-      if (!coldEditable()) return;
-      if (single) selected.clear();
-      if (input.checked) selected.set(id, chat);
-      else selected.delete(id);
-      change();
+      if (coldEditable() && input.checked) change(chat);
     });
     const name = element("span");
-    name.append(element("strong", chat.name), element("small", chat.note || id, "cold-id"));
+    name.append(element("strong", chat.name), element("small", chat.note || chat.chat_id, "cold-id"));
     label.append(input, name);
     list.append(label);
   }
   return list;
 }
 
-function newTarget(type = WEBHOOK) {
-  return {type, alias: "", account: "", manual: "", selected: new Map(), chats: [], message: ""};
+function newTarget(type = WEBHOOK, original = null) {
+  const account = original?.sender_account_id || "";
+  const alias = original?.target_id || "";
+  const id = original && type === REAL_ACCOUNT && targetChatId(original);
+  return {type, alias, account, original, manual: "", url: "", conversationId: "", webhookMode: "existing",
+    selected: id ? {chat_id: id, name: targetName(original)} : null, chats: [], message: ""};
 }
 
-function openWizard(rule = null) {
+function openWizard(originalRule = null, copy = false) {
   if (!coldEditable()) return;
   const draft = coldDraft();
-  const source = draft.sources.find(row => row.source_id === rule?.source_id);
+  const rule = copy ? null : originalRule;
+  const source = draft.sources.find(row => row.source_id === originalRule?.source_id);
   const profile = source?.auth_profile_path || draft.sources.find(row => row.auth_profile_path)?.auth_profile_path || "";
   const original = source && {chat_id: source.source_type === "FEISHU_CHAT" ?
     sourceChatId(source) : source.source_id, name: sourceName(source), source};
-  const targets = rule?.targets.map(item => {
-    const target = {...newTarget(item.sender_type), alias: item.target_id, account: item.sender_account_id || "",
-      original: item};
-    const id = targetChatId(item);
-    if (item.sender_type === REAL_ACCOUNT && id) {
-      target.selected.set(id, {chat_id: id, name: targetName(item)});
-    }
-    return target;
-  });
+  const legacyTargets = rule?.targets.length > 1 ? rule.targets : [];
+  const target = rule?.targets[0];
   chatPicker.wizard = {
-    step: 0, rule, profile, chats: [], selected: new Map(original ? [[original.chat_id, original]] : []),
-    original, message: "", targets: targets || [newTarget()], newCustomer: false, customerName: "",
-    customer: rule?.customer_id || draft.customers.find(isEnabled)?.customer_id || "",
-    filters: Object.fromEntries(filterFields.map(([name]) => [name, [...(rule?.[name] || [])]])),
-    images: rule ? !webhookOnly(rule) && (rule.allow_image ?? true) : false,
+    step: 0, rule, profile, chats: [], selected: original, original, message: "",
+    legacyTargets, legacyIndex: "", target: legacyTargets.length ? null : newTarget(target?.sender_type, target),
+    newCustomer: false, customerName: "",
+    customer: originalRule?.customer_id || draft.customers.find(isEnabled)?.customer_id || "",
+    filters: Object.fromEntries(filterFields.map(([name]) => [name, [...(originalRule?.[name] || [])]])),
+    images: originalRule ? !webhookOnly(originalRule) && (originalRule.allow_image ?? true) : false,
   };
   byId("wizard-title").textContent = rule ? "编辑线路" : "新建转发线路";
   renderWizard();
@@ -859,6 +855,9 @@ async function discoverChats(state, profile, update) {
       return;
     }
     state.chats = result.chats;
+    for (const chat of state.chats) {
+      if (nativeChat.test(chat.chat_id)) chatPicker.discovered.set(chat.chat_id, chat);
+    }
     rememberChatNames(state.chats);
     state.message = state.chats.length ? "已读取 " + state.chats.length + " 个可见会话，类型未确认。" : "侧边栏暂无可读取的会话。";
   } catch (error) {
@@ -884,23 +883,36 @@ function sourceStep(wizard) {
   const area = element("div");
   const refreshList = () => {
     const records = new Map();
+    const existing = new Map();
     for (const source of coldDraft().sources) {
-      if (source.source_type !== "FEISHU_CHAT" || profileKey(source.auth_profile_path) !== profileKey(wizard.profile)) continue;
+      if (source.source_type !== "FEISHU_CHAT") continue;
       const id = sourceChatId(source);
-      if (nativeChat.test(id)) records.set(id, {chat_id: id, name: sourceName(source), source});
+      if (!nativeChat.test(id)) continue;
+      const record = {chat_id: id, name: sourceName(source), source};
+      if (!existing.has(id)) existing.set(id, record);
+      if (!records.has(id) && profileKey(source.auth_profile_path) === profileKey(wizard.profile)) records.set(id, record);
     }
-    for (const chat of wizard.chats) records.set(chat.chat_id, {...records.get(chat.chat_id), ...chat});
-    if (wizard.original && wizard.selected.has(wizard.original.chat_id) && !records.has(wizard.original.chat_id)) {
-      records.set(wizard.original.chat_id, wizard.original);
+    for (const chat of wizard.chats) {
+      records.set(chat.chat_id, {...(records.get(chat.chat_id) || existing.get(chat.chat_id)), ...chat});
     }
-    area.replaceChildren(chatChoices(records.values(), wizard.selected, Boolean(wizard.rule), () => wizardError()));
-    status.textContent = wizard.message || (wizard.rule ? "编辑时选择一个源群。" : "可选多个群，每个群生成一张线路卡片。");
+    if (wizard.original && wizard.selected?.source === wizard.original.source) {
+      const id = wizard.original.chat_id;
+      records.set(id, {...wizard.original, ...records.get(id), source: wizard.original.source});
+    }
+    if (wizard.selected && records.has(wizard.selected.chat_id)) {
+      wizard.selected = records.get(wizard.selected.chat_id);
+    }
+    area.replaceChildren(chatChoices(records.values(), wizard.selected, "wizard-source-choice", chat => {
+      wizard.selected = chat;
+      wizardError();
+    }));
+    status.textContent = wizard.message || "每条线路选择一个源群。";
     refresh.disabled = !wizard.profile.trim();
   };
   const path = wizardInput("采集账号 Profile 路径", wizard.profile, value => {
     wizard.profile = value;
     wizard.chats = [];
-    wizard.selected.clear();
+    wizard.selected = null;
     wizard.message = "";
     refreshList();
     wizardError();
@@ -914,39 +926,84 @@ function sourceStep(wizard) {
   return browser;
 }
 
-function webhookAccounts(alias) {
-  return [...new Set((deployment().webhooks || []).filter(row => row.target_id === alias)
-    .map(row => row.sender_account_id || ""))];
+function webhookChoices() {
+  const choices = new Map();
+  for (const row of [...(deployment().webhooks || []), ...chatPicker.webhooks.values()]) {
+    const accounts = choices.get(row.target_id) || new Set();
+    accounts.add(row.sender_account_id || "");
+    choices.set(row.target_id, accounts);
+  }
+  const envAlias = configState.model.env.fields?.FEISHU_DELIVERY_TARGET_ID?.value;
+  if (envAlias && !choices.has(envAlias)) choices.set(envAlias, new Set([""]));
+  return choices;
+}
+
+function webhookConversation(alias) {
+  return chatPicker.webhooks.get(alias)?.conversation_id ||
+    deployment().target_conversations?.find(row => row.sender_type === WEBHOOK && row.target_id === alias)?.conversation_id;
 }
 
 function webhookFields(target) {
   const fields = element("div", undefined, "chat-browser");
-  const accounts = element("div");
-  const updateAccounts = () => {
-    const choices = webhookAccounts(target.alias.trim());
-    accounts.replaceChildren();
-    if (choices.length > 1) {
-      accounts.append(wizardSelect("Webhook 发送账号", String(choices.indexOf(target.account)),
-        choices.map((id, index) => [String(index), id || "默认绑定"]),
-        value => { target.account = choices[Number(value)] ?? ""; }));
-    }
-  };
-  const input = wizardInput("目标别名", target.alias, value => {
-    target.alias = value;
-    const choices = webhookAccounts(value.trim());
-    if (!choices.includes(target.account)) target.account = choices.find(id => id === "") ?? choices[0] ?? "";
-    updateAccounts();
-    wizardError();
-  }, {placeholder: "例如 webhook_demo"});
-  const aliases = element("datalist");
-  aliases.id = "wizard-webhooks-" + chatPicker.wizard.targets.indexOf(target);
-  const envAlias = configState.model.env.fields?.FEISHU_DELIVERY_TARGET_ID?.value;
-  for (const alias of new Set([...(deployment().webhooks || []).map(row => row.target_id), envAlias].filter(Boolean))) {
-    aliases.append(new Option(alias));
+  const modes = element("div", undefined, "target-modes");
+  for (const [mode, caption] of [["existing", "选择已有目标别名"], ["new", "填写新 Webhook 地址"]]) {
+    const button = coldButton(caption, () => {
+      if (!coldEditable() || target.webhookMode === mode) return;
+      target.webhookMode = mode;
+      renderWizard();
+    }, "target-mode");
+    button.setAttribute("aria-pressed", String(target.webhookMode === mode));
+    modes.append(button);
   }
-  input.querySelector("input").setAttribute("list", aliases.id);
-  fields.append(input, aliases, accounts, element("p", "Webhook 仅支持纯文本", "field-help"));
-  updateAccounts();
+  fields.append(modes);
+  if (target.webhookMode === "new") {
+    const alias = wizardInput("目标别名", target.alias, value => { target.alias = value; wizardError(); },
+      {placeholder: "例如 webhook_demo"});
+    const url = wizardInput("Webhook 地址", target.url, value => { target.url = value; wizardError(); },
+      {placeholder: "https://open.feishu.cn/open-apis/bot/v2/hook/…", secret: true});
+    const chat = wizardInput("目标群会话 ID", target.conversationId, value => {
+      target.conversationId = value;
+      if (select) select.value = value;
+      wizardError();
+    }, {placeholder: "19 位会话 ID，已有映射时可留空"});
+    const chatInput = chat.querySelector("input");
+    chatInput.inputMode = "numeric";
+    let select;
+    fields.append(alias, url);
+    if (chatPicker.discovered.size) {
+      const known = wizardSelect("从已拉取的群选择", target.conversationId, [...chatPicker.discovered.values()]
+        .map(row => [row.chat_id, row.name + " · " + row.chat_id]), value => {
+          if (value) {
+            target.conversationId = chatInput.value = value;
+            wizardError();
+          }
+        });
+      select = known.querySelector("select");
+      fields.append(known);
+    }
+    fields.append(chat);
+  } else {
+    const choices = webhookChoices();
+    const accounts = element("div");
+    const updateAccounts = () => {
+      const available = [...(choices.get(target.alias) || [])];
+      accounts.replaceChildren();
+      if (available.length > 1) {
+        accounts.append(wizardSelect("Webhook 发送账号", String(available.indexOf(target.account)),
+          available.map((id, index) => [String(index), id || "默认绑定"]),
+          value => { target.account = available[Number(value)] ?? ""; }));
+      }
+    };
+    fields.append(wizardSelect("目标别名", target.alias, [...choices.keys()].map(alias => [alias, alias]), value => {
+      target.alias = value;
+      const available = choices.get(value);
+      target.account = available?.has("") ? "" : (available?.values().next().value || "");
+      updateAccounts();
+      wizardError();
+    }), accounts);
+    updateAccounts();
+  }
+  fields.append(element("p", "Webhook 仅支持纯文本", "field-help"));
   return fields;
 }
 
@@ -958,14 +1015,18 @@ function realAccountFields(target) {
       .map(binding => [binding.conversation_id, {chat_id: binding.conversation_id,
         name: chatNames.get(binding.conversation_id) || targetName({target_id: binding.target_id})}]));
     for (const chat of target.chats) records.set(chat.chat_id, chat);
-    area.replaceChildren(chatChoices(records.values(), target.selected, false, () => wizardError()));
+    area.replaceChildren(chatChoices(records.values(), target.selected, "wizard-target-choice", chat => {
+      target.selected = chat;
+      target.manual = manualInput.value = "";
+      wizardError();
+    }));
     status.textContent = target.message;
   };
   fields.append(wizardSelect("真人发送账号 Profile", target.account,
     accounts.map(([id, account]) => [id, id + " · " + account.user_data_dir]), value => {
       target.account = value;
       target.chats = [];
-      target.selected.clear();
+      target.selected = null;
       target.manual = "";
       target.message = "";
       renderWizard();
@@ -976,10 +1037,17 @@ function realAccountFields(target) {
   const status = element("p", accounts.length ? "" : "请先在部署配置中添加真人发送账号。", "field-help");
   status.setAttribute("role", "status");
   const area = element("div");
-  const manual = wizardInput("手动输入目标群 ID", target.manual, value => { target.manual = value; },
-    {placeholder: "19 位飞书会话 ID"});
-  manual.querySelector("input").inputMode = "numeric";
-  manual.querySelector("input").disabled = !account;
+  const manual = wizardInput("手动输入目标群 ID", target.manual, value => {
+    target.manual = value;
+    if (value.trim()) {
+      target.selected = null;
+      for (const input of area.querySelectorAll("input")) input.checked = false;
+    }
+    wizardError();
+  }, {placeholder: "19 位飞书会话 ID"});
+  const manualInput = manual.querySelector("input");
+  manualInput.inputMode = "numeric";
+  manualInput.disabled = !account;
   fields.append(refresh, status, area, manual);
   if (accounts.length) refreshList();
   return fields;
@@ -987,45 +1055,46 @@ function realAccountFields(target) {
 
 function targetsStep(wizard) {
   const fields = element("div", undefined, "chat-browser");
-  for (const [index, target] of wizard.targets.entries()) {
-    const editor = element("section", undefined, "target-editor");
-    editor.setAttribute("aria-label", "投递目标 " + (index + 1));
-    const modes = element("div", undefined, "target-modes");
-    for (const [type, title, detail] of [[WEBHOOK, "Webhook 机器人", "按已绑定的目标别名投递"],
-      [REAL_ACCOUNT, "真人小号代发", "按发送账号和会话投递"]]) {
-      const button = configButton(title, "action-btn target-mode", () => {
-        if (!coldEditable() || target.type === type) return;
-        wizard.targets[index] = newTarget(type);
+  const target = wizard.target;
+  if (wizard.legacyTargets.length) {
+    fields.append(element("p", "此线路原有多个目标。编辑完成后只保留所选目标。", "field-help"),
+      wizardSelect("保留现有目标", wizard.legacyIndex, wizard.legacyTargets.map((item, index) =>
+        [String(index), (channelNames[item.sender_type] || "") + " · " + targetName(item)]), value => {
+        wizard.legacyIndex = value;
+        const item = value === "" ? null : wizard.legacyTargets[Number(value)];
+        wizard.target = item ? newTarget(item.sender_type, item) : null;
         renderWizard();
-      });
-      button.setAttribute("aria-pressed", String(target.type === type));
-      button.append(element("small", detail));
-      modes.append(button);
-    }
-    editor.append(modes, target.type === WEBHOOK ? webhookFields(target) : target.type === REAL_ACCOUNT ?
-      realAccountFields(target) : element("p", "现有应用机器人 · " + targetName(target)));
-    if (wizard.targets.length > 1) editor.append(coldButton("移除此目标", () => {
-      if (!coldEditable()) return;
-      wizard.targets.splice(index, 1);
-      renderWizard();
-    }, "danger"));
-    fields.append(editor);
+      }));
   }
-  const textOnly = wizard.targets.every(target => target.type === WEBHOOK);
-  const images = element("input");
-  images.type = "checkbox";
-  images.disabled = textOnly;
-  images.checked = !textOnly && wizard.images;
-  images.addEventListener("change", () => { if (coldEditable()) wizard.images = images.checked; });
-  const label = element("label", undefined, "cold-switch");
-  label.append(images, element("span", "转发图片"));
-  fields.append(coldButton("+ 增加另一个目标", () => {
-    if (!coldEditable()) return;
-    wizard.targets.push(newTarget());
-    renderWizard();
-  }), label);
-  if (!textOnly && wizard.targets.some(target => target.type === WEBHOOK)) {
-    fields.append(element("p", "图片只发送给支持图片的目标。", "field-help"));
+  const editor = element("section", undefined, "target-editor");
+  editor.setAttribute("aria-label", "投递目标");
+  const modes = element("div", undefined, "target-modes");
+  for (const [type, title, detail] of [[WEBHOOK, "Webhook 机器人", "按目标别名或 Webhook 地址投递"],
+    [REAL_ACCOUNT, "真人小号代发", "按发送账号和会话投递"]]) {
+    const button = coldButton(title, () => {
+      if (!coldEditable() || target?.type === type) return;
+      wizard.legacyIndex = "";
+      wizard.target = newTarget(type);
+      renderWizard();
+    }, "target-mode");
+    button.setAttribute("aria-pressed", String(target?.type === type));
+    button.append(element("small", detail));
+    modes.append(button);
+  }
+  editor.append(modes);
+  if (target?.type === WEBHOOK) editor.append(webhookFields(target));
+  else if (target?.type === REAL_ACCOUNT) editor.append(realAccountFields(target));
+  else if (target) editor.append(element("p", "现有应用机器人 · " + targetName(target.original)));
+  fields.append(editor);
+  if (target) {
+    const images = element("input");
+    images.type = "checkbox";
+    images.disabled = target.type === WEBHOOK;
+    images.checked = !images.disabled && wizard.images;
+    images.addEventListener("change", () => { if (coldEditable()) wizard.images = images.checked; });
+    const label = element("label", undefined, "cold-switch");
+    label.append(images, element("span", "转发图片"));
+    fields.append(label);
   }
   return fields;
 }
@@ -1071,47 +1140,47 @@ function renderWizard() {
   updateWizardControls();
 }
 
-function resolveWizardTargets(wizard) {
-  const targets = [];
-  const added = [];
-  const bindings = realBindings();
-  for (const target of wizard.targets) {
-    if (target.type === WEBHOOK) {
-      const alias = target.alias.trim();
-      if (!alias) throw new Error("请填写 Webhook 目标别名。");
-      const account = target.account.trim();
-      targets.push({target_id: alias, sender_type: WEBHOOK, sender_account_id: account});
-      continue;
+function resolveWizardTarget(target) {
+  if (!target) throw new Error("请选择一个投递目标。");
+  if (target.type === WEBHOOK) {
+    const alias = target.alias.trim();
+    const binding = {target_id: alias, sender_type: WEBHOOK, sender_account_id: target.account};
+    if (target.webhookMode === "existing") {
+      if (!webhookChoices().get(alias)?.has(target.account)) throw new Error("请选择已配置的 Webhook 目标别名。");
+      return {binding};
     }
-    if (target.type !== REAL_ACCOUNT) {
-      targets.push(target.original);
-      continue;
-    }
-    const selected = new Map(target.selected);
-    const manual = target.manual.trim();
-    if (manual && !nativeChat.test(manual)) throw new Error("手动输入的群 ID 必须为 19 位数字。");
-    if (manual && !selected.has(manual)) selected.set(manual, {chat_id: manual});
-    if (!target.account || !selected.size) throw new Error("请选择真人发送账号及目标群，或填入目标群 ID。");
-    for (const chat of selected.values()) {
-      const matches = [...bindings, ...added].filter(item => item.sender_account_id === target.account &&
-        item.conversation_id === chat.chat_id);
-      let binding = matches.find(item => item.target_id === target.original?.target_id) || matches[0];
-      if (!binding) {
-        const url = chat.home_url || target.chats.find(row => row.chat_id === chat.chat_id)?.home_url ||
-          deployment().feishu_home_url || configState.model.env.fields?.FEISHU_WEB_HOME_URL?.value;
-        if (!messengerUrl(url || "")) throw new Error("请先拉取并选择目标群，或配置可信的飞书消息页入口后再手动输入群 ID。");
-        if (!configState.model.deployment.editable) throw new Error("新增真人号目标群前，请先配置 deployment.yaml。");
-        binding = {target_id: "target_" + crypto.randomUUID(), sender_account_id: target.account,
-          conversation_id: chat.chat_id, url};
-        added.push(binding);
-      }
-      targets.push({target_id: binding.target_id, sender_type: REAL_ACCOUNT, sender_account_id: target.account});
-    }
+    if (!configState.model.deployment.editable) throw new Error("新增 Webhook 前，请先配置 deployment.yaml。");
+    if (!alias || /\s/.test(alias)) throw new Error("请填写不含空白的 Webhook 目标别名。");
+    const url = target.url.trim();
+    if (!webUrl(url, true) || new URL(url).hash) throw new Error("Webhook 地址必须是合法的 HTTPS URL。");
+    const enteredId = target.conversationId.trim();
+    if (enteredId && !nativeChat.test(enteredId)) throw new Error("目标群会话 ID 必须为 19 位数字。");
+    const previousId = webhookConversation(alias);
+    if (previousId && enteredId && previousId !== enteredId) throw new Error("目标会话变更时请使用新的 Webhook 目标别名。");
+    if (!enteredId && !previousId) throw new Error("全新 Webhook 目标别名需要填写目标群会话 ID。");
+    const conversationId = enteredId || chatPicker.webhooks.get(alias)?.conversation_id;
+    return {binding: {...binding, sender_account_id: ""}, webhook: {target_id: alias, webhook_url: url,
+      ...(conversationId ? {conversation_id: conversationId} : {})}};
   }
-  if (new Set(targets.map(target => target.target_id)).size !== targets.length) {
-    throw new Error("同一条线路的投递目标不能重复。");
+  if (target.type !== REAL_ACCOUNT) return {binding: target.original};
+
+  const manual = target.manual.trim();
+  if (manual && !nativeChat.test(manual)) throw new Error("手动输入的群 ID 必须为 19 位数字。");
+  const chat = manual ? {chat_id: manual} : target.selected;
+  if (!target.account || !chat) throw new Error("请选择真人发送账号及一个目标群，或填入目标群 ID。");
+  const matches = realBindings().filter(item => item.sender_account_id === target.account &&
+    item.conversation_id === chat.chat_id);
+  let real = matches.find(item => item.target_id === target.original?.target_id) || matches[0];
+  let added;
+  if (!real) {
+    const url = chat.home_url || target.chats.find(row => row.chat_id === chat.chat_id)?.home_url ||
+      deployment().feishu_home_url || configState.model.env.fields?.FEISHU_WEB_HOME_URL?.value;
+    if (!messengerUrl(url || "")) throw new Error("请先拉取并选择目标群，或配置可信的飞书消息页入口后再手动输入群 ID。");
+    if (!configState.model.deployment.editable) throw new Error("新增真人号目标群前，请先配置 deployment.yaml。");
+    real = added = {target_id: "target_" + crypto.randomUUID(), sender_account_id: target.account,
+      conversation_id: chat.chat_id, url};
   }
-  return {targets, added};
+  return {binding: {target_id: real.target_id, sender_type: REAL_ACCOUNT, sender_account_id: target.account}, added};
 }
 
 function finishWizard(wizard) {
@@ -1121,26 +1190,20 @@ function finishWizard(wizard) {
   const customer = wizard.newCustomer ? {customer_id: "customer_" + crypto.randomUUID(), customer_name: name,
     status: "ENABLED"} : draft.customers.find(row => row.customer_id === wizard.customer);
   if (!customer) throw new Error("请选择或新建归属客户。");
-  const {targets, added} = resolveWizardTargets(wizard);
-  const sources = [];
-  const rules = [...wizard.selected.values()].map(chat => {
-    let source = chat.source;
-    if (!source) {
-      source = {source_id: "src_" + crypto.randomUUID(), source_type: "FEISHU_CHAT",
-        target_endpoint: chat.chat_id, auth_profile_path: wizard.profile.trim()};
-      sources.push(source);
-    }
-    const rule = {...(wizard.rule || {rule_id: "rule_" + crypto.randomUUID(), status: "ENABLED", dispatch_mode: "PARALLEL"}),
-      ...wizard.filters, customer_id: customer.customer_id, source_id: source.source_id, targets,
-      allow_image: !targets.every(target => target.sender_type === WEBHOOK) && wizard.images};
-    if (!isEnabled(source) || !isEnabled(customer)) rule.status = "DISABLED";
-    return rule;
-  });
+  const {binding, added, webhook} = resolveWizardTarget(wizard.target);
+  const chat = wizard.selected;
+  const source = chat.source || {source_id: "src_" + crypto.randomUUID(), source_type: "FEISHU_CHAT",
+    target_endpoint: chat.chat_id, auth_profile_path: wizard.profile.trim()};
+  const rule = {...(wizard.rule || {rule_id: "rule_" + crypto.randomUUID(), status: "ENABLED", dispatch_mode: "PARALLEL"}),
+    ...wizard.filters, customer_id: customer.customer_id, source_id: source.source_id, targets: [binding],
+    allow_image: binding.sender_type !== WEBHOOK && wizard.images};
+  if (!isEnabled(source) || !isEnabled(customer)) rule.status = "DISABLED";
   if (wizard.newCustomer) draft.customers.push(customer);
-  draft.sources.push(...sources);
-  if (wizard.rule) draft.rules.splice(draft.rules.indexOf(wizard.rule), 1, rules[0]);
-  else draft.rules.push(...rules);
-  chatPicker.bindings.push(...added);
+  if (!chat.source) draft.sources.push(source);
+  if (wizard.rule) draft.rules.splice(draft.rules.indexOf(wizard.rule), 1, rule);
+  else draft.rules.push(rule);
+  if (added) chatPicker.bindings.push(added);
+  if (webhook) chatPicker.webhooks.set(webhook.target_id, webhook);
   byId("cold-wizard").close();
   coldChanged();
 }
@@ -1149,8 +1212,8 @@ function advanceWizard() {
   if (!coldEditable() || !chatPicker.wizard) return;
   const wizard = chatPicker.wizard;
   try {
-    if (wizard.step === 0 && !wizard.selected.size) throw new Error("请至少选择一个源群。");
-    if (wizard.step === 1) resolveWizardTargets(wizard);
+    if (wizard.step === 0 && !wizard.selected) throw new Error("请选择一个源群。");
+    if (wizard.step === 1) resolveWizardTarget(wizard.target);
     if (wizard.step === 2) {
       finishWizard(wizard);
       return;
@@ -1710,6 +1773,7 @@ async function readConfig(reset = false) {
       configState.dirty.clear();
       configState.invalid = null;
       chatPicker.bindings = [];
+      chatPicker.webhooks.clear();
     }
     keepConfig(snapshot, reset);
     if (reset) {
@@ -1774,10 +1838,13 @@ async function changeConfig(action) {
       const bindings = chatPicker.bindings.filter(binding => targets.some(target =>
         target.sender_type === "FEISHU_REAL_ACCOUNT" && target.target_id === binding.target_id &&
         target.sender_account_id === binding.sender_account_id));
-      const result = await configRequest("/api/config/save-apply", {data: payload, revisions, bindings}, model.token);
+      const webhooks = [...chatPicker.webhooks.values()].filter(hook => targets.some(target =>
+        target.sender_type === WEBHOOK && target.target_id === hook.target_id && !target.sender_account_id));
+      const result = await configRequest("/api/config/save-apply", {data: payload, revisions, bindings, webhooks}, model.token);
       saved = true;
       configState.dirty.clear();
       chatPicker.bindings = [];
+      chatPicker.webhooks.clear();
       byId("cold-version").textContent = "配置版本 " + result.version;
       keepConfig(await configRequest("/api/config"), true);
       configToast("已保存并生效 · 规则库版本 " + result.version);
