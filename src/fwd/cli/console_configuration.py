@@ -29,7 +29,7 @@ from fwd.adapters.console_snapshot import _redactor, applied_rules
 from fwd.adapters.db.sqlite_repos import SQLiteRepositoryStore
 from fwd.adapters.feishu_dom import native_id
 from fwd.application.config_service import ConfigError, ConfigService, ConfigSnapshot
-from fwd.cli import feishu_chats
+from fwd.cli import console_profiles, feishu_chats, feishu_login
 from fwd.cli.console_env import (
     ENV_FIELDS,
     FIXED_FIELDS,
@@ -285,7 +285,11 @@ class ConsoleConfiguration:
         self._cold = cold
         self._busy = False
         self._restart_error = False
+        self._profile_logins = console_profiles.ProfileLogins(root, self._cold_lease)
         self._parser = ConfigService(SQLiteRepositoryStore(db), parse_config_yaml)
+
+    def close(self) -> None:
+        self._profile_logins.close()
 
     def _files(self) -> dict[str, bytes | None]:
         return {
@@ -479,10 +483,85 @@ class ConsoleConfiguration:
         except (ConsoleConfigError, OSError):
             return True
 
+    def _sender_profiles(self, deployment: dict[str, Any]) -> dict[str, Path]:
+        path = self._paths["deployment"]
+        base = path.parent if path is not None else self._root
+        return {
+            name: (base / account["user_data_dir"]).resolve()
+            for name, account in deployment.get("real_accounts", {}).items()
+        }
+
+    def _cold_profiles(self, files: dict[str, bytes | None]) -> ConfigReply:
+        deployment = self._deployment_doc(files)
+        env = self._environment(files)
+        credentials = _literal_secrets(env, deployment)
+        sources = {
+            (self._root / row["auth_profile_path"]).resolve(): row["source_id"]
+            for row in self._rules_doc(files)["sources"]
+            if row["source_type"] == "FEISHU_CHAT" and row.get("auth_profile_path")
+        }
+        senders = self._sender_profiles(deployment)
+        profiles = console_profiles.discover_profiles(self._root, sources, {path: name for name, path in senders.items()})
+        return ConfigReply(HTTPStatus.OK, {
+            "profiles": [row for row in profiles if not _contains_secret(row, credentials)],
+            "sender_paths": {name: console_profiles.relative_profile(path, self._root)
+                             for name, path in senders.items() if not _contains_secret([name, str(path)], credentials)},
+            "home_configured": bool(deployment.get("feishu_home_url") or env.get("FEISHU_WEB_HOME_URL")),
+        })
+
+    def _cold_login(self, body: dict[str, object], files: dict[str, bytes | None]) -> ConfigReply:
+        name, entry = body.get("name"), body.get("home")
+        if set(body) - {"name", "home"} or not isinstance(name, str) or entry is not None and not isinstance(entry, str):
+            raise _bad_request()
+        if self._cold_locked():
+            raise _conflict("engine_running", _COLD_LOCK_MESSAGE)
+        env = self._environment(files)
+        configured = self._deployment_doc(files).get("feishu_home_url") or env.get("FEISHU_WEB_HOME_URL")
+        if not configured and "FEISHU_WEB_HOME_URL" in self._overrides:
+            raise FieldError("请先设置进程环境中的 FEISHU_WEB_HOME_URL")
+        env_path = self._paths["env"]
+        assert env_path is not None
+
+        def save_initial_home(actual: str) -> None:
+            if not configured:
+                feishu_login.save_home(env_path, actual, files["env"])
+
+        job = self._profile_logins.start(name, configured or entry or "", save_initial_home)
+        return ConfigReply(HTTPStatus.ACCEPTED, {"job": job})
+
+    def _merge_cold_conversations(self, deployment: dict[str, Any], bindings: list[object]) -> None:
+        accounts = deployment.setdefault("real_accounts", {})
+        conversations = deployment.setdefault("conversations", [])
+        deployment_path = self._paths["deployment"]
+        assert deployment_path is not None
+        for entry in bindings:
+            if not isinstance(entry, dict):
+                raise _bad_request()
+            binding = {**entry}
+            profile = binding.pop("profile", None)
+            if profile is not None:
+                alias = binding.get("sender_account_id")
+                if not isinstance(profile, str) or not profile.strip() or not isinstance(alias, str):
+                    raise _bad_request()
+                directory = (self._root / profile).resolve()
+                existing = accounts.get(alias)
+                if existing is not None:
+                    if (deployment_path.parent / existing["user_data_dir"]).resolve() != directory:
+                        raise FieldError("真人发送账号别名已绑定其他 Profile")
+                else:
+                    verified = console_profiles.verified_profile(directory)
+                    if not verified or not verified.account:
+                        raise FieldError("请先扫码登录并验证真人发送账号身份")
+                    accounts[alias] = {
+                        "user_data_dir": console_profiles.relative_profile(directory, deployment_path.parent),
+                        "expected_account_id": verified.account,
+                    }
+            conversations.append(binding)
+
     def _configured_chats(self, profile: Path, files: Mapping[str, bytes | None]) -> list[dict[str, str]]:
         deployment = self._deployment_doc(files)
         rules = self._rules_doc(files)
-        accounts = deployment.get("real_accounts", {})
+        accounts = self._sender_profiles(deployment)
         env = self._environment(files)
         redact = _redactor(env, _literal_secrets(env, deployment))
         labels = {
@@ -492,7 +571,7 @@ class ConsoleConfiguration:
         }
         for row in deployment.get("conversations", []):
             account = accounts.get(row["sender_account_id"])
-            if account and (self._root / account["user_data_dir"]).resolve() == profile:
+            if account == profile:
                 labels.setdefault(row["conversation_id"], row["target_id"])
         return [
             {"chat_id": chat_id, "name": redact(label), "chat_type": "unknown"}
@@ -507,13 +586,22 @@ class ConsoleConfiguration:
         env = self._environment(files)
         redact = _redactor(env, _literal_secrets(env, deployment))
         accounts = [
-            name for name, account in deployment.get("real_accounts", {}).items()
-            if (self._root / account["user_data_dir"]).resolve() == profile and redact(name) == name
+            name for name, path in self._sender_profiles(deployment).items()
+            if path == profile and redact(name) == name
         ]
         try:
             with self._cold_lease():
-                home = deployment.get("feishu_home_url") or env.get("FEISHU_WEB_HOME_URL")
-                chats = asyncio.run(feishu_chats.read_visible(profile, home))
+                verified = console_profiles.verified_profile(profile)
+                home = ((verified.home if verified else None) or deployment.get("feishu_home_url")
+                        or env.get("FEISHU_WEB_HOME_URL"))
+                try:
+                    chats = asyncio.run(feishu_chats.read_visible(
+                        profile, home,
+                        verified=lambda actual, account: console_profiles.record_login(profile, actual, account),
+                    ))
+                except feishu_chats.ProfileLoginRequired:
+                    console_profiles.forget_login(profile)
+                    raise FieldError("飞书账号需要登录，请使用配置台的扫码登录") from None
         except ConsoleConfigError as exc:
             if exc.code != "engine_running":
                 raise
@@ -522,6 +610,7 @@ class ConsoleConfiguration:
             })
         return ConfigReply(HTTPStatus.OK, {
             "scope": "visible", "accounts": accounts,
+            "sender_verified": bool((verified := console_profiles.verified_profile(profile)) and verified.account),
             "chats": [{**chat, "name": redact(chat["name"])} for chat in chats],
         })
 
@@ -541,7 +630,7 @@ class ConsoleConfiguration:
                     raise FieldError("新增投递绑定前，请先配置 deployment.yaml")
                 deployment = self._deployment_doc(files)
                 if bindings:
-                    deployment["conversations"] = deployment.get("conversations", []) + bindings
+                    self._merge_cold_conversations(deployment, bindings)
                 if hooks:
                     credentials = _upsert_cold_webhooks(deployment, hooks)
                     public_deployment = {**deployment, "webhooks": [
@@ -676,8 +765,18 @@ class ConsoleConfiguration:
                     return self._cold_save(body, files)
                 if path == "/api/config/chats":
                     return self._cold_chats(body, files)
+                if path == "/api/config/profiles" and not body:
+                    return self._cold_profiles(files)
+                if path == "/api/config/profile-login":
+                    return self._cold_login(body, files)
+                if path in {"/api/config/profile-login/status", "/api/config/profile-login/cancel"}:
+                    if set(body) != {"job"} or not isinstance(body["job"], str):
+                        raise _bad_request()
+                    return ConfigReply(HTTPStatus.OK, self._profile_logins.status(
+                        body["job"], cancel=path.endswith("/cancel"),
+                    ))
                 raise _bad_request()
-            if path in ("/api/config/save-apply", "/api/config/chats"):
+            if path in ("/api/config/save-apply", "/api/config/chats") or path.startswith("/api/config/profile"):
                 raise _bad_request()
             if path == "/api/control/restart":
                 return self._apply(body, files, restart=True)

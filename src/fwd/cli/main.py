@@ -1465,6 +1465,7 @@ async def _serve_local_console(
                 cold=cold,
             )
             view.configuration = editor
+            shutdown.callback(editor.close)
             worker = shutdown.enter_context(start_console(host, port, view))
         except Exception:
             if settings is None:
