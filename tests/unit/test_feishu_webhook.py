@@ -571,8 +571,8 @@ async def scenario(wire: Wire, tmp_path: Path) -> AsyncIterator[DeliveryScenario
     ("kind", "expected", "sent"),
     [
         (MessageType.TEXT, STATUS.SUCCESS, True),
-        (MessageType.MIXED, STATUS.DEGRADED, True),
-        (MessageType.IMAGE, STATUS.DEAD_LETTER, False),
+        (MessageType.MIXED, STATUS.SUCCESS, True),
+        (MessageType.IMAGE, STATUS.CANCELLED, False),
     ],
 )
 async def test_dispatch_payload(
@@ -590,7 +590,8 @@ async def test_dispatch_payload(
     assert [r.content for r in scenario.wire.requests] == (
         [payload(BODY)] if sent else []
     )
-    assert len(scenario.alerts) == int(expected != STATUS.SUCCESS)
+    assert task.error_reason == ("TARGET_CHANNEL_NO_IMAGE_SUPPORT" if not sent else "")
+    assert not scenario.alerts
 
 
 @pytest.mark.parametrize("success_on", [None, 2, 3, 4])
