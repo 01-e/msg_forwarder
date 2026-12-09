@@ -20,7 +20,7 @@ Python 两种写法继续可用，启动时给出弃用提示，提醒纯数据�
 | `app_bot_destinations` | 映射，键为目标别名。每项含必填 `receive_id`、可选 `receive_id_type`（唯一允许值 `chat_id`，也是默认值）。 |
 | `real_accounts` | 映射，键为发送账号别名。每项含必填 `user_data_dir` 与 `expected_account_id`。相对 Profile 路径以部署 YAML 所在目录为基准。使用内置飞书适配器时，账号 ID 为 19 位原生 ID。 |
 | `conversations` | 列表。每项含必填 `target_id`、`sender_account_id`、`url`、`conversation_id`。由 `(target_id, sender_account_id)` 唯一标识。账号须在 `real_accounts` 中声明，URL 须为飞书 `/next/messenger/` 页面，目标会话须为 19 位原生 ID。同一实际会话的 URL 及同一目标别名的实际会话身份必须一致。 |
-| `feishu_home_url` | 飞书网页源首页字符串，须为飞书 `/next/messenger/` 页面。省略或 `null` 时沿用 `FEISHU_WEB_HOME_URL`。 |
+| `feishu_home_url` | 飞书网页源首页字符串，须为飞书或 Lark 的 HTTPS `/next/messenger/` 页面。省略、`null` 或空字符串时沿用 `FEISHU_WEB_HOME_URL`。 |
 | `source_conversations` | 源 ID 到实际会话身份的字符串映射。 |
 | `target_conversations` | 列表。每项含必填 `sender_type`、`target_id`、`conversation_id`。由 `(sender_type, target_id)` 唯一标识。通道为 `FEISHU_WEBHOOK`、`FEISHU_APP_BOT` 或 `FEISHU_REAL_ACCOUNT`。真人显式声明须与同别名的会话配置一致。 |
 
@@ -140,4 +140,4 @@ Ubuntu 使用安装入口 `fwd` 或兼容入口 `fwd-cli`。服务用户为 `fwd
 
 冷配置台通过同源、启动级 Token 保护的 `POST /api/config/profiles` 列出配置目录上级 `profiles/` 的直接子目录及已登记 Profile。登录状态为本地最近一次可信消息页验证结果，未经验证的目录仍可选择或使用自定义路径。发送账号的相对路径按部署 YAML 所在目录解析。
 
-`POST /api/config/profile-login` 使用账号标识在私有 `profiles/` 中启动扫码，`/status` 和 `/cancel` 使用返回的会话标识轮询或取消。扫码期间持有同库锁和同 Profile 锁，二维码只在回环会话内提供，完成、取消或失败后清除。首次缺少飞书入口时，操作员可填写可信入口，登录成功后以确认的消息页原子补齐 `.env`。真人代发从可信会话读取当前账号 ID，在首次保存线路时将经验证的账号与投递目标一起登记到部署 YAML。
+`POST /api/config/profile-login` 使用账号标识在私有 `profiles/` 中启动扫码，`/status` 和 `/cancel` 使用返回的会话标识轮询或取消。扫码期间持有同库锁和同 Profile 锁，二维码只在回环会话内提供，完成、取消或失败后清除。入口依次使用部署配置、`FEISHU_WEB_HOME_URL`、操作员填写的地址及默认的 `https://www.feishu.cn/next/messenger/`。认证跳转须落在 `feishu.cn`、`larksuite.com` 或其子域的可信 HTTPS 页面，允许与入口域名不同。首次缺少飞书入口时，登录成功后以确认的消息页原子补齐 `.env`。真人代发从可信会话读取当前账号 ID，在首次保存线路时将经验证的账号与投递目标一起登记到部署 YAML。
