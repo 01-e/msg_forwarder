@@ -94,7 +94,7 @@ from fwd.application.ingestion_service import IngestionService, route_identity
 from fwd.application.maintenance_service import MaintenanceService
 from fwd.application.mutation_service import MutationService
 from fwd.application.recovery_scanner import RecoveryScanner
-from fwd.cli import feishu_login
+from fwd.cli import feishu_chats, feishu_login
 from fwd.cli.console_configuration import Candidate, ConsoleConfiguration, RestartPlan
 from fwd.cli.console_env import (
     RECEIPT_KEY,
@@ -1263,6 +1263,24 @@ def auth_login(
             typer.echo("已保存 .env。显式配置的部署入口或进程环境仍按原优先级生效。")
 
     _execute(authenticate())
+
+
+@app.command("feishu-chats")
+def list_feishu_chats(
+    ctx: typer.Context,
+    profile: Annotated[Path, typer.Option(help="已登录的 Chromium Profile 目录")],
+    as_json: Annotated[bool, typer.Option("--json", help="输出 JSON 数组")] = False,
+) -> None:
+    """列出侧栏中可验证的飞书会话名称和 19 位 ID。"""
+    settings: Settings = ctx.obj
+    chats = _execute(feishu_chats.read_visible(profile, settings.deployment.feishu_home_url))
+    if as_json:
+        typer.echo(json.dumps(chats, ensure_ascii=False))
+        return
+    typer.echo("会话 ID\t名称\t会话类型（可见会话）")
+    for chat in chats:
+        name = "".join(character for character in chat["name"] if character.isprintable())
+        typer.echo(f"{chat['chat_id']}\t{name}\t未确认")
 
 
 @app.command("convert-deployment")
