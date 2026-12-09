@@ -248,6 +248,7 @@ class BrowserSession(_PrivatePort, Protocol):
     async def start(self) -> None: ...
     async def root_process(self) -> RootProcess: ...
     async def page(self) -> Page: ...
+    async def new_page(self) -> Page: ...
     async def close(self) -> bool: ...
 
 
@@ -414,6 +415,11 @@ class PlaywrightSession(_Private):
         return page
 
     @_private_io
+    async def new_page(self) -> Page:
+        assert self._context is not None
+        return await self._context.new_page()
+
+    @_private_io
     async def close(self) -> bool:
         # A caller can cancel either handshake before start() receives its result.
         processes: tuple[RootProcess, ...] = ()
@@ -463,6 +469,140 @@ class PlaywrightSession(_Private):
 class PlaywrightSessionFactory(_Private):
     def create(self, directory: Path) -> BrowserSession:
         return PlaywrightSession(directory)
+
+
+class _BrowserGeneration(_Private):
+    def __init__(self, session: BrowserSession) -> None:
+        self.session = session
+        self.retired: asyncio.Future[str] = asyncio.get_running_loop().create_future()
+        self.closed = asyncio.Event()
+        self.leases = 0
+        self.pages = 0
+        self.memory: asyncio.Task[None] | None = None
+
+    def retire(self, reason: str) -> None:
+        if not self.retired.done():
+            self.retired.set_result(reason)
+
+    async def wait_for_rotation(self) -> None:
+        reason = await asyncio.shield(self.retired)
+        if reason != "memory_restart":
+            raise _Fault(reason)
+
+    async def page(self) -> Page:
+        self.pages += 1
+        return await (self.session.page() if self.pages == 1 else self.session.new_page())
+
+    def monitor(self, watch: Callable[[], Awaitable[None]]) -> None:
+        if self.memory is not None or self.retired.done():
+            return
+
+        async def rotate() -> None:
+            await watch()
+            self.retire("memory_restart")
+
+        self.memory = asyncio.create_task(rotate())
+        self.memory.add_done_callback(_retrieve_exception)
+
+
+class _BrowserProfile(_Private):
+    def __init__(self, directory: Path, factory: BrowserSessionFactory) -> None:
+        self.directory, self.factory = directory, factory
+        self.loop = asyncio.get_running_loop()
+        self.members = 0
+        self.lock = asyncio.Lock()
+        # Serialize initial tab assignment and redirect discovery. Consumption
+        # runs outside this lock and each observer owns its own page.
+        self.navigation = asyncio.Lock()
+        self.generation: _BrowserGeneration | None = None
+        self.start_failure: tuple[int, str] = (0, "")
+        self.isolated = False
+        self.next_rotation = 0.0
+
+    async def acquire(self, timeout: float) -> _BrowserGeneration:
+        revision = self.start_failure[0]
+        while True:
+            async with self.lock:
+                if self.isolated:
+                    raise _Fault("browser_exit_unconfirmed")
+                if self.start_failure[0] != revision:
+                    raise _Fault(self.start_failure[1])
+                current = self.generation
+                if current is None:
+                    current = _BrowserGeneration(self.factory.create(self.directory))
+                    self.generation = current
+                    try:
+                        async with asyncio.timeout(timeout):
+                            await current.session.start()
+                    except asyncio.CancelledError:
+                        await _finish(self._shutdown(current, timeout))
+                        raise
+                    except Exception as exc:
+                        self.start_failure = revision + 1, _diagnose(exc)[0]
+                        await _finish(self._shutdown(current, timeout))
+                        raise
+                if not current.retired.done():
+                    current.leases += 1
+                    return current
+            await current.closed.wait()
+
+    async def _shutdown(self, current: _BrowserGeneration, timeout: float) -> None:
+        confirmed = False
+        try:
+            if current.memory is not None:
+                current.memory.cancel()
+                await asyncio.gather(current.memory, return_exceptions=True)
+            shutdown = asyncio.create_task(current.session.close())
+            shutdown.add_done_callback(_retrieve_exception)
+            async with asyncio.timeout(timeout):
+                confirmed = await asyncio.shield(shutdown)
+        except Exception:
+            pass  # Quarantine the profile if browser exit cannot be verified.
+        finally:
+            self.isolated = not confirmed
+            self.generation = None
+            current.closed.set()
+
+    async def release(self, current: _BrowserGeneration, timeout: float) -> None:
+        async with self.lock:
+            current.leases -= 1
+            if current.leases == 0 and current.retired.done():
+                await self._shutdown(current, timeout)
+
+
+class FeishuBrowserPool(_Private):
+    """Reference-count persistent contexts by normalized profile directory."""
+
+    def __init__(self, sessions: BrowserSessionFactory | None = None) -> None:
+        self._factory = sessions if sessions is not None else PlaywrightSessionFactory()
+        self._entries: dict[Path, _BrowserProfile] = {}
+
+    def attach(self, directory: Path) -> _BrowserProfile:
+        with _profile_lock:
+            profile = self._entries.get(directory)
+            if (profile is not None and
+                    (profile.isolated or profile.loop is not asyncio.get_running_loop())):
+                raise SourceError("profile_in_use")
+            if profile is None:
+                if directory in _profiles:
+                    raise SourceError("profile_in_use")
+                profile = self._entries[directory] = _BrowserProfile(directory, self._factory)
+                _profiles.add(directory)
+            profile.members += 1
+            return profile
+
+    async def detach(self, profile: _BrowserProfile, timeout: float) -> None:
+        async with profile.lock:
+            profile.members -= 1
+            if not profile.members and profile.generation is not None:
+                await profile._shutdown(profile.generation, timeout)
+            with _profile_lock:
+                if not profile.members and not profile.isolated:
+                    self._entries.pop(profile.directory)
+                    _profiles.discard(profile.directory)
+
+
+_default_pool = FeishuBrowserPool()
 
 
 def _origin(url: str) -> tuple[str, str, int]:
@@ -574,6 +714,7 @@ class FeishuWebSource(_Private):
         media: BrowserMedia,
         recovery: RecoveryHooks,
         sessions: BrowserSessionFactory | None = None,
+        pool: FeishuBrowserPool | None = None,
         memory: ContextMemoryProbe | None = None,
         media_origins: tuple[str, ...] = (),
         memory_limit_bytes: int = 800_000_000,
@@ -597,7 +738,11 @@ class FeishuWebSource(_Private):
         if any(origin[0] != "https" for origin in self._origins):
             raise ValueError("invalid_media_origin")
         self._parser, self._media, self._hooks = parser, media, recovery
-        self._factory = sessions if sessions is not None else PlaywrightSessionFactory()
+        if pool is not None and sessions is not None:
+            raise ValueError("configure either a profile pool or a session factory")
+        self._pool = pool if pool is not None else (
+            FeishuBrowserPool(sessions) if sessions is not None else _default_pool
+        )
         self._memory = memory if memory is not None else PsutilMemoryProbe()
         self._memory_limit = memory_limit_bytes
         self._check, self._poll, self._timeout = (
@@ -611,7 +756,6 @@ class FeishuWebSource(_Private):
         self._page: Page | None = None
         self._offline: int | None = None
         self._rotation_at: int | None = None
-        self._next_rotation = 0.0
         self._skipped: tuple[tuple[int, int], ...] = ()
         self._last_window: tuple[int, int] | None = None
         self._known: dict[str, int] = {}
@@ -619,7 +763,6 @@ class FeishuWebSource(_Private):
         self._recalled: set[str] = set()
         self._images: dict[str, tuple[tuple[bytes, ...], tuple[ImageAsset, ...]]] = {}
         self._document_origin: tuple[str, str, int]
-        self._isolated = False
         self._state_sync_failed = False
 
     async def start(self, channel: SourceChannel, callbacks: SourceCallbacks) -> None:
@@ -687,20 +830,18 @@ class FeishuWebSource(_Private):
         )
 
     async def _run(self, directory: Path, ready: _Ready) -> None:
-        with _profile_lock:
-            if directory in _profiles:
-                ready.set_result("profile_in_use")
-                return
-            _profiles.add(directory)
-        self._isolated = False
-        reason = "source_stopped"
+        try:
+            profile = self._pool.attach(directory)
+        except SourceError as exc:
+            ready.set_result(str(exc))
+            return
+        reason: str | asyncio.CancelledError = "source_stopped"
         try:
             state = await self._hooks.read(self._channel.source_id)
             self._offline = state.offline_since_ms
-            await self._listen(directory, ready)
+            await self._listen(profile, ready)
         except asyncio.CancelledError as exc:
-            if not ready.done():
-                ready.set_result(exc)
+            reason = exc
             raise
         except _Fault as fault:
             reason = str(fault)
@@ -708,20 +849,18 @@ class FeishuWebSource(_Private):
             reason = "source_service_failed"
             structlog.get_logger().error("Feishu source failed", reason=reason, **_diagnose(exc)[1])
         finally:
-            if not self._isolated:
-                with _profile_lock:
-                    _profiles.discard(directory)
+            await _finish(self._pool.detach(profile, self._timeout))
             if not ready.done():
                 ready.set_result(reason)
 
-    async def _listen(self, directory: Path, ready: _Ready) -> None:
+    async def _listen(self, profile: _BrowserProfile, ready: _Ready) -> None:
         retries = 0
         self._rotation_at = None
         while True:
             self._online = False
             self._gap_at: int | None = None
             try:
-                await self._attempt(directory, ready)
+                await self._attempt(profile, ready)
                 reason = "memory_restart"
             except _Fault as fault:
                 reason = str(fault)
@@ -738,15 +877,15 @@ class FeishuWebSource(_Private):
                 )
             if self._online:
                 retries = 0
-            if reason == "memory_restart" and not self._isolated:
+            if reason == "memory_restart" and not profile.isolated:
                 self._rotation_at = self._gap_at
                 continue
             if self._offline is None:
                 interrupted_at = self._rotation_at if self._rotation_at is not None else self._gap_at
                 self._offline = self._clock() if interrupted_at is None else interrupted_at
             self._rotation_at = None
-            if self._isolated or retries == 3:
-                code = "browser_exit_unconfirmed" if self._isolated else reason
+            if profile.isolated or retries == 3:
+                code = "browser_exit_unconfirmed" if profile.isolated else reason
                 await self._state(SessionStatus.OFFLINE_ALERTED, code)
                 raise _Fault(code)
             # Each attempt drains and closes its observer before reporting an outage.
@@ -782,8 +921,9 @@ class FeishuWebSource(_Private):
             await self._sleep(self._channel.heartbeat_interval_sec)
             await self._healthy(page)
 
-    async def _watch_memory(self, session: BrowserSession) -> None:
-        allowed_at = max(self._next_rotation, self._now() + _MEMORY_WARMUP_S)
+    async def _watch_memory(self, profile: _BrowserProfile, session: BrowserSession) -> None:
+        allowed_at = max(profile.next_rotation, self._now() + _MEMORY_WARMUP_S)
+        source_id = self._channel.source_id
         warned = False
         while True:
             try:
@@ -795,17 +935,17 @@ class FeishuWebSource(_Private):
                 if type(size) is int and size > self._memory_limit:
                     now = self._now()
                     if now >= allowed_at:
-                        self._next_rotation = now + _MEMORY_ROTATION_COOLDOWN_S
+                        profile.next_rotation = now + _MEMORY_ROTATION_COOLDOWN_S
                         structlog.get_logger().info(
                             "Rotating Feishu browser for memory pressure",
-                            source_id=self._channel.source_id,
+                            source_id=source_id,
                             memory_bytes=size, limit_bytes=self._memory_limit,
                         )
                         return
                     if not warned:
                         structlog.get_logger().warning(
                             "Feishu browser RAM above limit during restart cooldown",
-                            source_id=self._channel.source_id,
+                            source_id=source_id,
                             memory_bytes=size, limit_bytes=self._memory_limit,
                         )
                         warned = True
@@ -814,7 +954,8 @@ class FeishuWebSource(_Private):
             await self._sleep(self._check)
 
     async def _close(
-        self, session: BrowserSession, observer: LiveObservation | None
+        self, profile: _BrowserProfile, current: _BrowserGeneration,
+        page: Page | None, observer: LiveObservation | None,
     ) -> None:
         async with self._lock:
             self._page = None
@@ -823,37 +964,42 @@ class FeishuWebSource(_Private):
                     async with asyncio.timeout(self._timeout):
                         await observer.close()
             except Exception:
-                pass  # Closing the context also disposes the observer.
+                pass  # Page teardown also disposes the observer.
             finally:
-                self._isolated = True
-                shutdown = asyncio.create_task(session.close())
-                shutdown.add_done_callback(_retrieve_exception)
                 try:
-                    async with asyncio.timeout(self._timeout):
-                        self._isolated = not await asyncio.shield(shutdown)
+                    if not current.retired.done() and page is not None:
+                        async with asyncio.timeout(self._timeout):
+                            await page.close()
                 except Exception:
-                    pass  # Keep ownership until exit is positively confirmed.
+                    pass  # The generation may have closed the page already.
+                finally:
+                    await profile.release(current, self._timeout)
 
-    async def _attempt(self, directory: Path, ready: _Ready) -> None:
-        session = self._factory.create(directory)
+    async def _attempt(self, profile: _BrowserProfile, ready: _Ready) -> None:
+        current = await profile.acquire(self._timeout)
+        page = None
         observer = None
-        watches: list[asyncio.Task[None]] = []
+        rotation = asyncio.create_task(current.wait_for_rotation())
+        watches = [rotation]
         try:
-            async with asyncio.timeout(self._timeout):
-                await session.start()
-                page = await session.page()
-                active = await self._parser.open_chat(page, self._channel.target_endpoint)
-                if isinstance(active, Page):
-                    page = active
+            async with profile.navigation:
+                if current.retired.done():
+                    await rotation
+                    return
+                async with asyncio.timeout(self._timeout):
+                    page = await current.page()
+                    active = await self._parser.open_chat(page, self._channel.target_endpoint)
+                    if isinstance(active, Page) and active is not page:
+                        original, page = page, active
+                        if not original.is_closed():
+                            await original.close()
             await self._healthy(page)
             async with self._lock:
                 async with asyncio.timeout(self._timeout):
                     observer = await self._parser.observe(page)
                 self._document_origin = _origin(page.url)
                 self._page = page
-                watches = [
-                    asyncio.create_task(self._heartbeat(page)),
-                ]
+                watches.append(asyncio.create_task(self._heartbeat(page)))
                 recovered = self._clock()
                 state = await self._hooks.read(self._channel.source_id)
                 self._skipped = state.skipped
@@ -870,15 +1016,22 @@ class FeishuWebSource(_Private):
                         page, state.last_watermark_ms or self._rotation_at, recovered, None
                     )
                 await asyncio.sleep(0)
-                for watch in watches:
+                for watch in reversed(watches):
                     if watch.done():
                         watch.result()
+                if rotation.done():
+                    return
                 await self._consume(page, observer, ready_at=recovered)
                 self._rotation_at = None
-                watches.append(asyncio.create_task(self._watch_memory(session)))
+                current.monitor(lambda: self._watch_memory(profile, current.session))
                 if not ready.done():
                     ready.set_result(None)
             await self._stream(page, observer, watches)
+        except Exception as exc:
+            reason = str(exc) if isinstance(exc, _Fault) else _diagnose(exc)[0]
+            if current.leases == 1 or self._page is not None or reason == "login_required":
+                current.retire(reason)
+            raise
         finally:
             if self._gap_at is None:
                 self._gap_at = self._clock()
@@ -888,7 +1041,7 @@ class FeishuWebSource(_Private):
             try:
                 await asyncio.gather(*watches, return_exceptions=True)
             finally:
-                await _finish(self._close(session, observer))
+                await _finish(self._close(profile, current, page, observer))
 
     async def _stream(
         self, page: Page, observer: LiveObservation, watches: list[asyncio.Task[None]]

@@ -14,6 +14,7 @@ from unittest.mock import AsyncMock, Mock
 
 import httpx
 import pytest
+import yaml
 from PIL import Image
 from playwright import async_api
 from playwright._impl._errors import TargetClosedError
@@ -614,6 +615,123 @@ async def test_sustained_memory_pressure_rotates_with_cooldown_without_offline_a
         assert await conn.execute_fetchall("SELECT COUNT(*) FROM pending_alerts") == [(0,)]
 
 
+def shared_pool(rig):
+    def create(directory):
+        session = rig.create(directory)
+
+        def tab():
+            return Mock(spec=async_api.Page, url=URL)
+
+        session.page.side_effect = tab
+        session.new_page = AsyncMock(side_effect=tab)
+        return session
+
+    rig.factory.create.side_effect = create
+    return web.FeishuBrowserPool(rig.factory)
+
+
+@pytest.mark.parametrize("trigger", ["pressure", "disconnect"])
+async def test_shared_profile_rotates_once_and_recovers_each_observer(rig, tmp_path, trigger):
+    pool = shared_pool(rig)
+    sibling = Rig(tmp_path)
+    try:
+        sibling.channel = replace(
+            sibling.channel, source_id="sibling", target_endpoint="other-chat",
+            auth_profile_path=str(tmp_path / "alias" / ".." / "profile"),
+        )
+        left = await rig.start(sessions=None, pool=pool)
+        right = await sibling.start(sessions=None, pool=pool)
+        assert left._page is not right._page and len(rig.sessions) == 1
+        old_pages = left._page, right._page
+        rig.parser.open_chat.assert_awaited_once_with(old_pages[0], "chat-id")
+        sibling.parser.open_chat.assert_awaited_once_with(old_pages[1], "other-chat")
+        await until(lambda: rig.probe.rss.await_count == 1)
+        assert not sibling.probe.rss.called
+
+        if trigger == "pressure":
+            rig.elapsed = 90
+            rig.probe.rss.side_effect = [800_000_001, 0]
+            rig.mem_tick.put_nowait(True)
+        else:
+            rig.parser.probe.side_effect = ["disconnected", "ready"]
+            rig.heartbeat.put_nowait(True)
+        await until(lambda: len(rig.parser.edges) == len(sibling.parser.edges) == 2
+                    and left._online and right._online)
+        assert len(rig.sessions) == 2 and rig.sessions[0].close.await_count == 1
+        assert left._page is not right._page and left._page not in old_pages and right._page not in old_pages
+        expected = [ONLINE, ONLINE] if trigger == "pressure" else [ONLINE, RECONNECT, ONLINE]
+        assert rig.statuses == sibling.statuses == expected
+        tab = left._page
+        await left.stop()
+        tab.close.assert_awaited_once()
+        assert not rig.sessions[1].close.called
+        await sibling.parser.feed(row("still-live"))
+        sibling.callbacks.on_message.assert_awaited_once()
+        await right.stop()
+        rig.sessions[1].close.assert_awaited_once()
+    finally:
+        for source in sibling.sources:
+            await source.stop()
+
+
+async def test_apply_hot_add_remove_shared_profile_keeps_independent_watermarks(rig, tmp_path, monkeypatch):
+    from fwd.cli import main
+
+    pool = shared_pool(rig)
+    monkeypatch.setattr(web, "_default_pool", pool)
+    parsers = {"first": Parser(), "second": Parser()}
+    settings = main.Settings(
+        tmp_path / "reload.db",
+        {"FEISHU_DELIVERY_TARGET_ID": "hook", "FEISHU_DELIVERY_WEBHOOK_URL": "https://fixture.invalid/hook"},
+        main.Deployment(feishu_pages=parsers, target_conversations={(SenderType.FEISHU_WEBHOOK, "hook"): "dest"}),
+    )
+    config = main._config(settings.db, settings)
+    rows = [
+        {"source_id": sid, "source_type": "FEISHU_CHAT", "target_endpoint": str(index) * 19,
+         "auth_profile_path": rig.channel.auth_profile_path}
+        for index, sid in enumerate(parsers, 1)
+    ]
+
+    async def apply(count):
+        await config.apply(yaml.safe_dump({
+            "customers": [{"customer_id": "c", "customer_name": "Client", "status": "ENABLED"}],
+            "sources": rows[:count],
+            "rules": [
+                {"rule_id": item["source_id"], "customer_id": "c", "source_id": item["source_id"],
+                     "dispatch_mode": "PARALLEL", "targets": [
+                         {"target_id": "hook", "sender_type": "FEISHU_WEBHOOK", "sender_account_id": ""}
+                     ]}
+                for item in rows[:count]
+            ],
+        }))
+
+    await apply(1)
+    async with main.build_runtime(settings) as (runtime, snapshots):
+        try:
+            await runtime.start_sources(("first",))
+            original = runtime.sources["first"][1]
+            await apply(2)
+            await runtime.configure(await anext(snapshots), start=True)
+            assert runtime.sources["first"][1] is original and len(rig.sessions) == 1
+            first_tab, second_tab = [parser.open_chat.await_args.args[0] for parser in parsers.values()]
+            assert first_tab is not second_tab
+            now = main._now()
+            await asyncio.gather(parsers["first"].feed(row("same", stamp=now + 123)),
+                                 parsers["second"].feed(row("same", stamp=now + 456)))
+            async with runtime.bindings.store.transaction() as repo:
+                assert (await repo.get_source("first")).last_watermark_ms == now + 123
+                assert (await repo.get_source("second")).last_watermark_ms == now + 456
+            await apply(1)
+            await runtime.configure(await anext(snapshots), start=True)
+            assert list(runtime.sources) == ["first"] and runtime.sources["first"][1] is original
+            second_tab.close.assert_awaited_once()
+            first_tab.close.assert_not_awaited()
+            assert not rig.sessions[0].close.called
+        finally:
+            await runtime.stop_sources()
+    rig.sessions[0].close.assert_awaited_once()
+
+
 async def test_failed_rotation_promotes_its_gap_to_real_outage(rig):
     await rig.start()
     await until(lambda: rig.probe.rss.await_count == 1)
@@ -793,7 +911,8 @@ async def test_open_chat_retries_target_closed_or_replaced_frame(rig, monkeypatc
 
     first = page()
     latest = page() if replace_page else first
-    context = Mock(pages=[first])
+    occupied = page()
+    context = Mock(pages=[first, occupied])
     first.context = latest.context = context
     initial_wait = first.locator.return_value.filter.return_value.or_.return_value.first.wait_for
 
@@ -801,7 +920,7 @@ async def test_open_chat_retries_target_closed_or_replaced_frame(rig, monkeypatc
         initial_wait.side_effect = None
         if replace_page:
             first.is_closed.return_value = True
-            context.pages = [latest]
+            context.pages = [latest, occupied]
             raise TargetClosedError("Locator.wait_for: Target page, context or browser has been closed")
         raise async_api.Error("Execution context was destroyed, most likely because of a navigation")
 
@@ -827,6 +946,7 @@ async def test_messenger_redirect_reuses_only_a_trusted_landing(monkeypatch):
     actual = "https://new.feishu.cn/next/messenger/"
     parser = protocol.PlaywrightFeishuPageProtocol(original)
     page = Mock(url=actual + "?from=login", goto=AsyncMock(return_value=Mock(status=200)))
+    page.context.pages = [page]
     page.locator.return_value.is_visible = AsyncMock(return_value=False)
     shell = page.locator.return_value.filter.return_value
     shell.count = AsyncMock(return_value=1)
