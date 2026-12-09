@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import AsyncIterator
 from dataclasses import replace
 from typing import TYPE_CHECKING, Literal, TypedDict, cast
@@ -15,6 +16,7 @@ from fwd.adapters.feishu_dom import (
     LOGIN,
     MESSENGER,
     SCROLLER,
+    TITLE,
     RowEvidence,
     feishu_origin,
     inspect_chat,
@@ -41,6 +43,13 @@ from fwd.domain.models import MessageType
 
 if TYPE_CHECKING:
     from playwright.async_api import JSHandle, Page
+
+
+class VisibleChat(TypedDict):
+    chat_id: str
+    name: str
+    chat_type: Literal["unknown"]
+    home_url: str
 
 
 class _Snapshot(RowEvidence):
@@ -316,8 +325,7 @@ class PlaywrightFeishuPageProtocol:
                         raise exc from None
         raise AssertionError("unreachable")
 
-    async def _open_chat(self, page: Page, target_endpoint: str, *, navigate: bool) -> Page:
-        self._target, self._account = target_endpoint, None
+    async def _land_messenger(self, page: Page, *, navigate: bool) -> bool:
         if self._home_url:
             self._origin = feishu_origin(self._home_url)
             if navigate:
@@ -349,7 +357,7 @@ class PlaywrightFeishuPageProtocol:
             if not await shell.count() and await missing.count():
                 raise SourceError("feishu_page_not_found")
             if await page.locator(LOGIN).is_visible():
-                return page
+                return False
         if current != self._origin:
             if urlsplit(page.url).path.rstrip("/") != MESSENGER.rstrip("/"):
                 raise SourceError("invalid_feishu_redirect")
@@ -358,6 +366,51 @@ class PlaywrightFeishuPageProtocol:
                 configured_origin=self._origin, landed_origin=current,
             )
             self._home_url, self._origin = current + MESSENGER, current
+        return True
+
+    async def list_visible_chats(self, page: Page) -> list[VisibleChat]:
+        """Read verified entries from the currently rendered sidebar."""
+        if not await self._land_messenger(page, navigate=True):
+            raise SourceError("login_required")
+        if urlsplit(page.url).path.rstrip("/") != MESSENGER.rstrip("/"):
+            raise SourceError("invalid_feishu_redirect")
+        origin = feishu_origin(page.url)
+        cards = page.locator("[data-feed-id] .a11y_feed_card_item").filter(visible=True)
+        identifiers = await cards.evaluate_all(
+            "cards => cards.map(card => card.closest('[data-feed-id]').getAttribute('data-feed-id'))"
+        )
+        initial = await inspect_chat(page)
+        if initial["login"]:
+            raise SourceError("login_required")
+        chats: list[VisibleChat] = []
+        for chat_id in dict.fromkeys(item for item in identifiers if native_id(item)):
+            try:
+                async with asyncio.timeout(3):
+                    await select_chat(page, chat_id)
+                    evidence = await inspect_chat(page)
+                    if evidence["login"]:
+                        raise SourceError("login_required")
+                    if feishu_origin(page.url) != origin or evidence["chat"] != chat_id:
+                        continue
+                    titles = await page.locator(TITLE).filter(visible=True).all_inner_texts()
+            except (PlaywrightTimeoutError, TimeoutError):
+                continue
+            if len(titles) == 1 and (name := " ".join(titles[0].split())):
+                chats.append({"chat_id": chat_id, "name": name, "chat_type": "unknown",
+                              "home_url": origin + MESSENGER})
+        previous = initial["chat"]
+        if previous and chats and previous != chats[-1]["chat_id"]:
+            try:
+                async with asyncio.timeout(3):
+                    await select_chat(page, previous)
+            except (PlaywrightTimeoutError, TimeoutError):
+                pass
+        return chats
+
+    async def _open_chat(self, page: Page, target_endpoint: str, *, navigate: bool) -> Page:
+        self._target, self._account = target_endpoint, None
+        if not await self._land_messenger(page, navigate=navigate):
+            return page
         await select_chat(page, target_endpoint)
         status = await inspect_chat(page)
         if status["login"]:
