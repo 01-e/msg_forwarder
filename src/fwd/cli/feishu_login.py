@@ -2,9 +2,11 @@
 
 import asyncio
 import os
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable
+from contextlib import asynccontextmanager
 from pathlib import Path
 from tempfile import mkstemp
+from urllib.parse import urlsplit
 
 from playwright.async_api import Error as PlaywrightError
 from playwright.async_api import Page, async_playwright
@@ -16,7 +18,10 @@ from fwd.adapters.feishu_dom import (
     MESSENGER,
     SCROLLER,
     feishu_origin,
+    inspect_chat,
     messenger_url,
+    native_id,
+    select_chat,
 )
 from fwd.application.config_service import ConfigError
 from fwd.cli.console_env import edit_env
@@ -24,7 +29,10 @@ from fwd.cli.console_env import edit_env
 _QR = LOGIN + " .new-scan-qrcode-container .newLogin_scan-QR-code > canvas"
 
 
-async def _scan(page: Page, output: Path | None, notify: Callable[[str], None]) -> str:
+async def _scan(
+    page: Page, output: Path | None, notify: Callable[[str], None], *,
+    publish: Callable[[bytes], None] | None = None,
+) -> str:
     previous = b""
     descriptor = None
     try:
@@ -44,6 +52,10 @@ async def _scan(page: Page, output: Path | None, notify: Callable[[str], None]) 
                     if feishu_origin(page.url) != origin:
                         continue
                     if image != previous:
+                        if publish is not None:
+                            publish(image)
+                            previous = image
+                            continue
                         if descriptor is None:
                             if output is None:
                                 descriptor, name = mkstemp(prefix="fwd-login-", suffix=".png")
@@ -83,7 +95,8 @@ async def _scan(page: Page, output: Path | None, notify: Callable[[str], None]) 
                     os.close(descriptor)
 
 
-async def login(profile: Path, home: str, output: Path | None, timeout: int, notify: Callable[[str], None]) -> str:
+@asynccontextmanager
+async def _login_page(profile: Path, home: str, timeout: int) -> AsyncIterator[Page]:
     try:
         url = messenger_url(home)
     except ValueError:
@@ -98,7 +111,7 @@ async def login(profile: Path, home: str, output: Path | None, timeout: int, not
                     response = await page.goto(url, wait_until="domcontentloaded")
                     if response and response.status >= 400:
                         raise ConfigError(f"飞书入口返回 HTTP {response.status}，请核对 --home-url")
-                    return await _scan(page, output, notify)
+                    yield page
             finally:
                 await context.close()
     except TimeoutError:
@@ -109,6 +122,48 @@ async def login(profile: Path, home: str, output: Path | None, timeout: int, not
         if any(mark in str(exc).lower() for mark in ("processsingleton", "singletonlock", "in use")):
             raise ConfigError("登录目录正在使用，请先停止使用该目录的采集服务") from None
         raise ConfigError("Chromium 登录失败，请检查浏览器安装、目录权限和网络") from None
+
+
+async def login(profile: Path, home: str, output: Path | None, timeout: int, notify: Callable[[str], None]) -> str:
+    async with _login_page(profile, home, timeout) as page:
+        return await _scan(page, output, notify)
+
+
+async def messenger_account(page: Page, home: str) -> str | None:
+    """Use the same trusted chat evidence as the real-account sender."""
+    def at_home() -> bool:
+        return feishu_origin(page.url) + urlsplit(page.url).path.rstrip("/") == home.rstrip("/")
+
+    if not at_home():
+        return None
+    evidence = await inspect_chat(page)
+    if evidence["online"] and not evidence["login"] and native_id(evidence["account"]):
+        return evidence["account"]
+    cards = page.locator("[data-feed-id] .a11y_feed_card_item").filter(visible=True)
+    ids = await cards.evaluate_all(
+        "cards => cards.map(card => card.closest('[data-feed-id]').getAttribute('data-feed-id'))"
+    )
+    for chat_id in list(dict.fromkeys(value for value in ids if native_id(value)))[:3]:
+        try:
+            async with asyncio.timeout(3):
+                await select_chat(page, chat_id)
+                evidence = await inspect_chat(page)
+                if (at_home() and not evidence["login"] and evidence["online"]
+                        and evidence["chat"] == chat_id and native_id(evidence["account"])):
+                    return evidence["account"]
+        except (TimeoutError, ValueError, PlaywrightError):
+            continue
+    return None
+
+
+async def login_web(profile: Path, home: str, publish: Callable[[bytes], None]) -> tuple[str, str | None]:
+    async with _login_page(profile, home, 300) as page:
+        actual = await _scan(page, None, lambda _: None, publish=publish)
+        try:
+            account = await messenger_account(page, actual)
+        except (ValueError, PlaywrightError):
+            account = None
+        return actual, account
 
 
 def save_home(path: Path, url: str, original: bytes | None) -> None:

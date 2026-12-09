@@ -1,0 +1,183 @@
+"""Discover private Chromium profiles and manage a single cold-console QR login."""
+
+import asyncio
+import base64
+import json
+import os
+import re
+import secrets
+from collections.abc import Callable, Mapping
+from contextlib import AbstractContextManager
+from dataclasses import dataclass, field
+from http import HTTPStatus
+from pathlib import Path
+from threading import Event, Lock, Thread
+from typing import NamedTuple
+
+from fwd.adapters.config_files import file_lock, private_bytes, replace_config
+from fwd.adapters.feishu_dom import messenger_url, native_id
+from fwd.application.config_service import ConfigError
+from fwd.cli import feishu_chats, feishu_login
+from fwd.ports.console_config import ConsoleConfigError
+
+_MARKER = ".fwd-profile-login.json"
+_PENDING = {"starting", "qr_ready"}
+
+
+class VerifiedProfile(NamedTuple):
+    home: str
+    account: str | None
+
+
+def verified_profile(directory: Path) -> VerifiedProfile | None:
+    try:
+        payload = private_bytes(directory / _MARKER, limit=4096)
+        if payload is None:
+            return None
+        value = json.loads(payload)
+        if not isinstance(value, dict) or not isinstance(value.get("home"), str):
+            return None
+        account = value.get("account")
+        return VerifiedProfile(messenger_url(value["home"]), account if native_id(account) else None)
+    except (OSError, ValueError):
+        return None
+
+
+def record_login(directory: Path, home: str, account: str | None) -> None:
+    replace_config(directory / _MARKER, json.dumps({
+        "home": messenger_url(home), "account": account if native_id(account) else None,
+    }).encode())
+
+
+def forget_login(directory: Path) -> None:
+    (directory / _MARKER).unlink(missing_ok=True)
+
+
+def relative_profile(directory: Path, base: Path) -> str:
+    try:
+        return Path(os.path.relpath(directory, base)).as_posix()
+    except ValueError:  # Windows drive mismatch.
+        return directory.as_posix()
+
+
+def discover_profiles(root: Path, sources: Mapping[Path, str], accounts: Mapping[Path, str]) -> list[dict[str, object]]:
+    profiles_dir = root.parent / "profiles"
+    directories = set(sources) | set(accounts)
+    if profiles_dir.is_dir() and not profiles_dir.is_symlink():
+        directories.update(child.resolve() for child in profiles_dir.iterdir()
+                           if not child.is_symlink() and child.is_dir())
+    result: list[dict[str, object]] = []
+    for path in sorted(directories):
+        verified = verified_profile(path)
+        result.append({
+            "name": path.name or sources.get(path) or accounts.get(path),
+            "path": relative_profile(path, root),
+            "logged_in": verified is not None,
+            "sender_verified": bool(verified and verified.account),
+        })
+    return result
+
+
+@dataclass
+class _Job:
+    id: str
+    directory: Path
+    state: str = "starting"
+    qr: str = ""
+    message: str = ""
+    cancelled: Event = field(default_factory=Event)
+
+
+class ProfileLogins:
+    def __init__(self, root: Path, lease: Callable[[], AbstractContextManager[None]]) -> None:
+        self._root = root
+        self._lease = lease
+        self._guard = Lock()
+        self._job: _Job | None = None
+        self._thread: Thread | None = None
+
+    def start(self, name: str, home: str, on_verified: Callable[[str], None]) -> str:
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}", name) or Path(name).is_reserved():
+            raise ConfigError("账号标识请使用 1–64 位字母、数字、下划线或连字符")
+        try:
+            url = messenger_url(home)
+        except ValueError:
+            raise ConfigError("请填写有效的飞书 /next/messenger/ 消息页入口") from None
+        parent = self._root.parent / "profiles"
+        directory = parent / name
+        if parent.is_symlink() or directory.is_symlink() or directory.resolve().parent != parent.resolve():
+            raise ConfigError("扫码登录目录必须在本地 profiles 目录中")
+        with self._guard:
+            if self._job and self._job.state in _PENDING:
+                raise ConsoleConfigError(HTTPStatus.CONFLICT, "login_busy", "已有扫码登录在进行")
+            job = _Job(secrets.token_urlsafe(24), directory)
+            thread = Thread(target=self._run, args=(job, url, on_verified), daemon=True, name="fwd-profile-login")
+            self._job, self._thread = job, thread
+            thread.start()
+            return job.id
+
+    def status(self, job_id: str, cancel: bool = False) -> dict[str, object]:
+        with self._guard:
+            job = self._job
+            if job is None or job.id != job_id:
+                raise ConsoleConfigError(HTTPStatus.NOT_FOUND, "login_missing", "扫码会话不存在或已替换")
+            if cancel and job.state in _PENDING:
+                job.cancelled.set()
+                job.qr = ""
+            return {
+                "state": job.state,
+                "qr": job.qr,
+                "message": job.message,
+                "profile": relative_profile(job.directory, self._root) if job.state == "succeeded" else None,
+            }
+
+    def close(self) -> None:
+        with self._guard:
+            if self._job and self._job.state in _PENDING:
+                self._job.cancelled.set()
+            thread = self._thread
+        if thread is not None:
+            thread.join(timeout=8)
+
+    def _publish(self, job: _Job, image: bytes) -> None:
+        if len(image) > 256 * 1024 or not image.startswith(b"\x89PNG\r\n\x1a\n"):
+            return
+        with self._guard:
+            if not job.cancelled.is_set():
+                job.qr = base64.b64encode(image).decode("ascii")
+                job.state = "qr_ready"
+
+    async def _scan(self, job: _Job, home: str) -> tuple[str, str | None]:
+        task = asyncio.create_task(feishu_login.login_web(job.directory, home, lambda data: self._publish(job, data)))
+        while not task.done():
+            if job.cancelled.is_set():
+                task.cancel()
+                break
+            await asyncio.wait({task}, timeout=0.2)
+        return await task
+
+    def _run(self, job: _Job, home: str, on_verified: Callable[[str], None]) -> None:
+        state, message = "failed", "扫码登录未完成，请重试"
+        try:
+            with self._lease():
+                if job.directory.is_symlink() or job.directory.parent.is_symlink():
+                    raise ConfigError("扫码登录目录必须在本地 profiles 目录中")
+                job.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+                with file_lock(job.directory / ".fwd-chat-list.lock"):
+                    if feishu_chats.profile_busy(job.directory):
+                        raise ConfigError("该 Profile 正在使用，请先关闭对应浏览器")
+                    actual, account = asyncio.run(self._scan(job, home))
+                    if job.cancelled.is_set():
+                        raise asyncio.CancelledError
+                    record_login(job.directory, actual, account)
+                    on_verified(actual)
+            state, message = "succeeded", ""
+        except asyncio.CancelledError:
+            state, message = "cancelled", ""
+        except (ConfigError, ConsoleConfigError) as error:
+            message = str(error)
+        except Exception:
+            message = "无法启动登录或保存 Profile，请检查目录和 Chromium 状态"
+        finally:
+            with self._guard:
+                job.state, job.message, job.qr = state, message, ""
