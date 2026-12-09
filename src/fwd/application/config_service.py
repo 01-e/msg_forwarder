@@ -15,6 +15,7 @@ from fwd.domain.models import (
     EnableStatus,
     ForwardRule,
     ForwardTarget,
+    SenderType,
     SourceChannel,
 )
 from fwd.ports.repositories import RepositoryStore
@@ -41,6 +42,10 @@ _MANAGED = {
     ForwardRule: {"effective_start_time_ms", "rule_updated_at_ms"},
 }
 _IDS = {"customer_id", "source_id", "rule_id", "target_id", "target_endpoint"}
+
+
+def _webhook_only(targets: tuple[ForwardTarget, ...]) -> bool:
+    return bool(targets) and all(target.sender_type == SenderType.FEISHU_WEBHOOK for target in targets)
 
 
 def _field_value(expected: Any, value: object, path: str) -> Any:
@@ -86,6 +91,8 @@ def _record(model: type[Record], raw: object, path: str) -> Record:
         values[name] = value
     if model in (Customer, ForwardRule):
         values.update(dict.fromkeys(managed, 0))
+    if model is ForwardRule and "allow_image" not in values and _webhook_only(values["targets"]):
+        values["allow_image"] = False
     return model(**values)
 
 
@@ -176,6 +183,11 @@ class ConfigService:
     def _prepare(
         self, candidate: ConfigSnapshot, previous: ConfigSnapshot,
     ) -> tuple[dict[str, Customer], dict[str, SourceChannel], dict[str, ForwardRule]]:
+        for index, rule in enumerate(candidate.rules):
+            if rule.allow_image and _webhook_only(rule.targets):
+                raise ConfigError(
+                    f"rules[{index}].allow_image 必须为 false：FEISHU_WEBHOOK 目标仅支持文本"
+                )
         if self._validate_snapshot is not None:
             self._validate_snapshot(candidate)
         customers = {row.customer_id: row for row in candidate.customers}

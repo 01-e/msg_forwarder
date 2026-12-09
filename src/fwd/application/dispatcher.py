@@ -72,25 +72,24 @@ class _Attempt:
     interval: float
 
 
-def _payload(message: SourceMessage, sender: SenderAdapter) -> tuple[SourceMessage, str]:
+def _payload(message: SourceMessage, sender: SenderAdapter) -> tuple[SourceMessage | None, str]:
     if message.msg_type not in (MessageType.MIXED, MessageType.IMAGE):
         return message, ""
+    if not sender.capabilities.supports_image_upload:
+        if message.msg_type == MessageType.IMAGE or not message.raw_text:
+            return None, "TARGET_CHANNEL_NO_IMAGE_SUPPORT"
+        return replace(message, image_assets=(), msg_type=MessageType.TEXT), ""
     available = tuple(
         image
         for image in message.image_assets
         if image.status.strip().lower() == "ok" and image.local_path
     )
-    if not sender.capabilities.supports_image_upload:
-        available = ()
-        reason = "channel does not support images"
-    else:
-        reason = "source images unavailable"
     if available and len(available) == len(message.image_assets):
         return message, ""
     if not available and not message.raw_text:
-        raise SendRejected(reason)
+        raise SendRejected("source images unavailable")
     kind = message.msg_type if available else MessageType.TEXT
-    return replace(message, image_assets=available, msg_type=kind), reason
+    return replace(message, image_assets=available, msg_type=kind), "source images unavailable"
 
 
 async def _authorized_message(
@@ -98,7 +97,7 @@ async def _authorized_message(
     task: DeliveryTask,
     rule: ForwardRule,
     target: ForwardTarget,
-) -> SourceMessage | None:
+) -> tuple[SourceMessage | None, str]:
     customer = await repo.get_customer(task.customer_id)
     message = await repo.get_message(task.msg_uid)
     if (
@@ -111,11 +110,13 @@ async def _authorized_message(
         or message.source_state == SourceState.RECALLED
         or message.source_created_ms < rule.effective_start_time_ms
     ):
-        return None
+        return None, ""
     source = await repo.get_source(message.source_id)
     if source is None or source.status == EnableStatus.DISABLED:
-        return None
-    return filter_message(rule, message, source)
+        return None, ""
+    filtered = filter_message(rule, message, source)
+    reason = "RULE_IMAGE_DISABLED" if message.msg_type == MessageType.IMAGE and not rule.allow_image else ""
+    return filtered, reason
 
 
 async def _write_state(repo: Repositories, old: DeliveryTask, new: DeliveryTask) -> bool:
@@ -206,7 +207,7 @@ class Dispatcher:
                 sender_type=task.sender_type,
                 sender_account_id=task.sender_account_id,
             )
-            message = await _authorized_message(repo, task, rule, target) if rule else None
+            message, reason = await _authorized_message(repo, task, rule, target) if rule else (None, "")
             now = self._now()
             if not rule or message is None:
                 await _write_state(
@@ -217,6 +218,7 @@ class Dispatcher:
                         status=DeliveryStatus.CANCELLED,
                         force_replay_flag=False,
                         next_retry_at_ms=0,
+                        error_reason="\n".join(filter(None, (reason, task.error_reason))),
                         updated_at_ms=now,
                     ),
                 )
@@ -277,25 +279,28 @@ class Dispatcher:
         try:
             sender = self._sender(work.target)
             message, reason = _payload(work.message, sender)
-            async with self._store.transaction() as repo:
-                if not await repo.start_send(task, now_ms=self._now()):
-                    return
-            task = replace(task, send_phase=SendPhase.STARTED)
-            finished = asyncio.Event()
-            heartbeat = asyncio.create_task(self._renew_while_sending(task, finished))
-            try:
-                receipt = await sender.send(work.target, message)
-            finally:
-                if work.interval:
-                    self._last_send[key] = self._monotonic()
-                finished.set()
-                await heartbeat
-            if not receipt and (
-                sender.capabilities.supports_inline_edit or sender.capabilities.supports_recall
-            ):
-                raise SendOutcomeUnknown("missing whole-delivery receipt")
-            if reason:
-                status = DeliveryStatus.DEGRADED
+            if message is None:
+                status = DeliveryStatus.CANCELLED
+            else:
+                async with self._store.transaction() as repo:
+                    if not await repo.start_send(task, now_ms=self._now()):
+                        return
+                task = replace(task, send_phase=SendPhase.STARTED)
+                finished = asyncio.Event()
+                heartbeat = asyncio.create_task(self._renew_while_sending(task, finished))
+                try:
+                    receipt = await sender.send(work.target, message)
+                finally:
+                    if work.interval:
+                        self._last_send[key] = self._monotonic()
+                    finished.set()
+                    await heartbeat
+                if not receipt and (
+                    sender.capabilities.supports_inline_edit or sender.capabilities.supports_recall
+                ):
+                    raise SendOutcomeUnknown("missing whole-delivery receipt")
+                if reason:
+                    status = DeliveryStatus.DEGRADED
         except SendRetryable as exc:
             reason = f"retryable: {send_error_summary(exc)}"
             status = DeliveryStatus.DEAD_LETTER

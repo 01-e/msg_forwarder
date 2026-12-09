@@ -1,4 +1,5 @@
 import asyncio
+import json
 import multiprocessing
 import os
 import sqlite3
@@ -9,10 +10,12 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import AsyncMock
 
+import httpx
 import pytest
 from structlog.testing import capture_logs
 
 from fwd.adapters.db.sqlite_repos import SQLiteRepositoryStore
+from fwd.adapters.senders.feishu_webhook import FeishuWebhookSender, WebhookEndpoint
 from fwd.application import dispatcher as dispatcher_module
 from fwd.application.alert_service import AlertCategory, AlertService, _Entry
 from fwd.application.dispatcher import Dispatcher
@@ -246,8 +249,8 @@ def lab(tmp_path: Path) -> Iterator[Lab]:
         (MessageType.IMAGE, (BAD, LAST), True, True, Status.DEGRADED, (LAST,)),
         (MessageType.MIXED, (BAD, MISSING), True, True, Status.DEGRADED, ()),
         (MessageType.IMAGE, (BAD, MISSING), True, True, Status.DEAD_LETTER, ()),
-        (MessageType.MIXED, (OK,), True, False, Status.DEGRADED, ()),
-        (MessageType.IMAGE, (OK,), True, False, Status.DEAD_LETTER, ()),
+        (MessageType.MIXED, (OK,), True, False, Status.SUCCESS, ()),
+        (MessageType.IMAGE, (OK,), True, False, Status.CANCELLED, ()),
         (MessageType.MIXED, (OK, BAD), False, False, Status.SUCCESS, ()),
         (MessageType.IMAGE, (OK,), False, True, Status.CANCELLED, ()),
     ],
@@ -276,10 +279,45 @@ async def test_media_delivery(
         assert saved.downstream_msg_id == RECEIPT and saved.delivered_at_ms is not None
     else:
         assert not lab.sender.calls and saved.downstream_msg_id is None
+    if kind == MessageType.IMAGE and expected == Status.CANCELLED:
+        assert saved.error_reason == ("RULE_IMAGE_DISABLED" if not allow else "TARGET_CHANNEL_NO_IMAGE_SUPPORT")
     assert len(lab.alerts) == int(expected in (Status.DEGRADED, Status.DEAD_LETTER))
     async with lab.store.transaction() as repo:
         source = await repo.get_message(task.msg_uid)
         assert source and source.image_assets == images
+
+
+@pytest.mark.parametrize("kind", [MessageType.IMAGE, MessageType.MIXED])
+async def test_webhook_capability_does_not_change_sibling_delivery(lab: Lab, kind: MessageType) -> None:
+    hook = await lab.enqueue(kind=kind, images=(OK,), group="hook", sender_type=SenderType.FEISHU_WEBHOOK)
+    bot = await lab.enqueue(kind=kind, images=(OK,), group="bot")
+    requests = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        requests.append(json.loads(request.content))
+        return httpx.Response(200, json={"code": 0})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        webhook = FeishuWebhookSender(
+            endpoints={("hook", ""): WebhookEndpoint(webhook_url="https://fixture.invalid/hook")},
+            client=client,
+        )
+        await Dispatcher(
+            lab.store, resolve_sender=lambda target: webhook if target.target_id == "hook" else lab.sender,
+            clock_ms=lab.clock.now, alerts=lab.alert_service,
+        ).dispatch_due()
+
+    saved = await lab.read(hook)
+    if kind == MessageType.IMAGE:
+        assert saved.status == Status.CANCELLED and saved.error_reason == "TARGET_CHANNEL_NO_IMAGE_SUPPORT"
+        assert not requests
+    else:
+        assert saved.status == Status.SUCCESS and not saved.error_reason
+        assert requests == [{"msg_type": "text", "content": {"text": "BTC\n正文"}}]
+    assert (await lab.read(bot)).status == Status.SUCCESS
+    ((_, payload, _),) = lab.sender.calls
+    assert (payload.msg_type, payload.image_assets) == (kind, (OK,))
+    assert not lab.alerts
 
 
 async def test_confirmed_multibubble_delivery_on_receiptless_channel(lab: Lab) -> None:

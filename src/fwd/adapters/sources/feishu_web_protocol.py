@@ -289,6 +289,7 @@ class PlaywrightFeishuPageProtocol:
         if not native_id(target_endpoint):
             raise SourceError("invalid_feishu_chat_id")
         context = page.context
+        occupied = {tab for tab in context.pages if tab is not page}
         for attempt in range(3):
             try:
                 return await self._open_chat(page, target_endpoint, navigate=attempt == 0)
@@ -300,12 +301,15 @@ class PlaywrightFeishuPageProtocol:
                 )):
                     raise
                 available = [candidate for candidate in context.pages
-                             if not candidate.is_closed() and _trusted_page(candidate.url)]
+                             if candidate not in occupied and not candidate.is_closed()
+                             and _trusted_page(candidate.url)]
                 if available:
                     page = available[-1]
                 elif page.is_closed():
                     try:
-                        page = await context.wait_for_event("page", timeout=1000)
+                        page = await context.wait_for_event(
+                            "page", predicate=lambda candidate: candidate not in occupied, timeout=1000
+                        )
                     except PlaywrightTimeoutError:
                         continue
                     except PlaywrightError:

@@ -186,6 +186,8 @@ def test_rule_crud_and_stale_file_keep_the_draft(tmp_path, port, page):
         field(page, "rules.1.status").select_option("DISABLED")
         field(page, "rules.1.targets.0.target_id").fill("hook")
         field(page, "rules.1.targets.0.sender_type").select_option("FEISHU_WEBHOOK")
+        page.locator(".rule-item[open]").get_by_text("发言人、图片与投递节奏", exact=True).click()
+        field(page, "rules.1.allow_image").uncheck()
         page.get_by_role("button", name="保存规则", exact=True).click()
         expect(page.locator("#editor-count")).to_have_text("2 条")
         expect(page.locator(".rule-item[open]")).to_have_count(0)
