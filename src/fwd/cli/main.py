@@ -614,6 +614,8 @@ class Settings:
         return endpoint
 
     def validate_webhook_binding(self, snapshot: ConfigSnapshot) -> None:
+        if not snapshot.rules:
+            return
         target_id = self.env.get("FEISHU_DELIVERY_TARGET_ID", "")
         url = self.env.get("FEISHU_DELIVERY_WEBHOOK_URL", "")
         if not target_id and not url:

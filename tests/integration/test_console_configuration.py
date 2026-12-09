@@ -166,6 +166,42 @@ def cold_body(snapshot, rules):
             "data": rules}
 
 
+@pytest.mark.parametrize("keep_customer", [False, True])
+@pytest.mark.parametrize("retiring_routes", [False, True])
+def test_empty_cold_config_preflight_skips_webhook_bindings(tmp_path, keep_customer, retiring_routes):
+    db = tmp_path / "fwd.db"
+    previous = cli._config(db).parse(RULES if retiring_routes else "customers: []\nsources: []\nrules: []")
+    rules = """customers:
+  - {customer_id: demo, customer_name: Fixture, status: ENABLED}
+sources: []
+rules: []
+""" if keep_customer else "customers: []\nsources: []\nrules: []"
+    env = {"FEISHU_DELIVERY_TARGET_ID": "reserved", "FEISHU_DELIVERY_WEBHOOK_URL": WEBHOOK}
+    candidate = cli._console_candidate(db, None, env, previous, None)
+
+    candidate.rules.validate(rules, previous)
+    with pytest.raises(cli.ConfigError, match="FEISHU_DELIVERY_TARGET_ID"):
+        candidate.rules.validate(RULES, previous)
+
+
+def test_empty_cold_config_is_written_and_applied(tmp_path):
+    configuration = editor(tmp_path, reference=None, cold=True, overrides={
+        "FEISHU_DELIVERY_TARGET_ID": "reserved", "FEISHU_DELIVERY_WEBHOOK_URL": WEBHOOK,
+    })
+    snapshot = get(configuration)
+    empty = {"customers": [], "sources": [], "rules": []}
+    status, result = send(
+        configuration, "POST", "/api/config/save-apply", cold_body(snapshot, empty), token=snapshot["token"]
+    )
+
+    assert status == 200
+    assert result == {"saved": True, "applied": True, "version": 1}
+    assert (tmp_path / "rules.yaml").is_file()
+    assert get(configuration)["rules"]["data"] == empty
+    applied = applied_rules(tmp_path / "fwd.db")
+    assert (applied.customers, applied.sources, applied.rules) == ((), (), ())
+
+
 def test_cold_configuration_blocks_saves_and_profile_access_while_running(folder, monkeypatch):
     monkeypatch.setattr(cli.feishu_chats, "read_visible", lambda *_: pytest.fail("Running service profile opened"))
     configuration = editor(folder, cold=True)

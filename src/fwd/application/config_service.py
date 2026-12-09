@@ -196,10 +196,15 @@ class ConfigService:
         _disable_omitted(customers, {row.customer_id: row for row in previous.customers})
         _disable_omitted(sources, {row.source_id: row for row in previous.sources})
         _disable_omitted(rules, {row.rule_id: row for row in previous.rules})
-        _validate(
-            customers, sources, rules,
-            identify_source=self._identify_source, identify_target=self._identify_target,
-        )
+        if candidate.rules:
+            _validate(
+                customers, sources, rules,
+                identify_source=self._identify_source, identify_target=self._identify_target,
+            )
+        else:
+            # Retired routes remain in SQLite without requiring their old bindings.
+            for source in candidate.sources:
+                self._identify_source(source)
         return customers, sources, rules
 
     def validate(self, yaml_text: str, previous: ConfigSnapshot) -> None:
