@@ -75,6 +75,33 @@ async def enqueue(path: Path, rule_id: str, statuses: tuple[DeliveryStatus, ...]
             ))
 
 
+async def test_webhook_only_image_default_and_explicit_validation(db_path: Path) -> None:
+    config = configuration()
+    first = config["rules"][0]
+    first["targets"][0]["sender_type"] = "FEISHU_WEBHOOK"
+    cfg = service(db_path)
+    assert await cfg.apply(yaml.safe_dump(config)) == 1
+    store = SQLiteRepositoryStore(db_path)
+    async with store.transaction() as repo:
+        assert (await repo.get_rule("first")).allow_image is False
+        assert (await repo.get_rule("second")).allow_image is True
+
+    first["allow_image"] = True
+    with pytest.raises(ConfigError, match=r"rules\[0\]\.allow_image.*FEISHU_WEBHOOK"):
+        await cfg.apply(yaml.safe_dump(config))
+    async with store.transaction() as repo:
+        assert await repo.config_version() == 1
+        assert (await repo.get_rule("first")).allow_image is False
+
+    first["allow_image"] = False
+    assert await cfg.apply(yaml.safe_dump(config)) == 2
+    first["allow_image"] = True
+    first["targets"].append({"target_id": "bot", "sender_type": "FEISHU_APP_BOT", "sender_account_id": "bot"})
+    assert await cfg.apply(yaml.safe_dump(config)) == 3
+    async with store.transaction() as repo:
+        assert (await repo.get_rule("first")).allow_image is True
+
+
 async def test_valid_yaml_preserves_runtime_state_and_advances_only_edited_rule_time(
     db_path: Path,
 ) -> None:
