@@ -520,8 +520,10 @@ async def test_memory_restart_waits_for_callback(rig, rss):
 
     rig.callbacks.on_message.side_effect = busy
     await rig.start()
+    await until(lambda: rig.probe.rss.await_count == 1)
     rig.parser.edges[-1].events.append(row())
     await entered.wait()
+    rig.elapsed = 90
     rig.probe.rss.side_effect = [rss, 0]
     rig.mem_tick.put_nowait(True)
     await until(lambda: rig.probe.rss.await_count >= 2)
@@ -529,7 +531,7 @@ async def test_memory_restart_waits_for_callback(rig, rss):
     rig.clock += 1
     release.set()
     if rss > 800_000_000:
-        await until(lambda: rig.statuses == [ONLINE, RECONNECT, ONLINE])
+        await until(lambda: rig.statuses == [ONLINE, ONLINE])
         assert len(rig.sessions) == 2 and rig.sessions[0].close.await_count == 1
         assert len(rig.parser.requests) == 1
     else:
@@ -547,6 +549,8 @@ async def test_exclusion_and_failed_exit_quarantine(rig, tmp_path):
     with pytest.raises(web.SourceError, match="profile_in_use"):
         await rig.source().start(alias, rig.callbacks)
     rig.sessions[0].close.side_effect = RuntimeError(URL + SECRET)
+    await until(lambda: rig.probe.rss.await_count == 1)
+    rig.elapsed = 90
     rig.probe.rss.return_value = 800_000_001
     rig.mem_tick.put_nowait(True)
     await until(lambda: OFFLINE in rig.statuses)
@@ -554,6 +558,73 @@ async def test_exclusion_and_failed_exit_quarantine(rig, tmp_path):
     with pytest.raises(web.SourceError, match="profile_in_use"):
         await rig.source().start(alias, rig.callbacks)
     assert len(rig.sessions) == 1
+
+
+async def test_sustained_memory_pressure_rotates_with_cooldown_without_offline_alerts(rig, tmp_path):
+    db = tmp_path / "rotations.db"
+    rig.hooks = await configure(rig, db)
+    rig.probe.rss.return_value = 800_000_001
+
+    async def sample(at, *, rotates=False):
+        rig.elapsed = at
+        rig.clock = 4_000_000 + int(at * 1000)
+        count = rig.probe.rss.await_count
+        rig.mem_tick.put_nowait(True)
+        await until(lambda: rig.probe.rss.await_count >= count + (2 if rotates else 1))
+
+    with capture_logs() as logs:
+        await rig.start()
+        await until(lambda: rig.probe.rss.await_count == 1)
+        for elapsed in (10, 20, 89):
+            await sample(elapsed)
+            assert len(rig.sessions) == 1
+        assert len([log for log in logs if log["log_level"] == "warning"]) == 1
+        closing, release = asyncio.Event(), asyncio.Event()
+
+        async def slow_close():
+            closing.set()
+            await release.wait()
+            return True
+
+        rig.sessions[0].close.side_effect = slow_close
+        samples = rig.probe.rss.await_count
+        await sample(90)
+        await asyncio.wait_for(closing.wait(), 2)
+        try:
+            assert len(rig.sessions) == 1 and rig.statuses == [ONLINE]
+            async with rig.hooks.store.transaction() as repo:
+                saved = await repo.get_source(rig.channel.source_id)
+            assert saved.session_status == ONLINE and saved.offline_since_ms is None
+        finally:
+            release.set()
+        await until(lambda: rig.probe.rss.await_count >= samples + 2)
+        await until(lambda: len(rig.hooks.states) == 2)
+        for elapsed in (101, 181, 389):
+            await sample(elapsed)
+            assert len(rig.sessions) == 2
+        # Continue past an hour, including 12 healthy rotations under constant pressure.
+        for cycle in range(2, 14):
+            await sample(90 + 300 * (cycle - 1), rotates=True)
+            await until(lambda: len(rig.hooks.states) == cycle + 1)
+        assert not rig.waits
+        assert len(rig.sessions) == len(rig.hooks.states) == 14
+        assert len(rig.parser.requests) == 13
+        assert all(state.to_status == ONLINE and state.offline_since_ms is None for state in rig.hooks.states)
+    async with open_database(db) as conn:
+        assert await conn.execute_fetchall("SELECT COUNT(*) FROM pending_alerts") == [(0,)]
+
+
+async def test_failed_rotation_promotes_its_gap_to_real_outage(rig):
+    await rig.start()
+    await until(lambda: rig.probe.rss.await_count == 1)
+    gap = rig.clock + 90_000
+    rig.elapsed, rig.clock = 90, gap
+    rig.probe.rss.return_value = 800_000_001
+    rig.parser.open_chat.side_effect = [async_api.TimeoutError("navigation timeout"), None]
+    rig.mem_tick.put_nowait(True)
+    await until(lambda: rig.statuses == [ONLINE, RECONNECT, ONLINE])
+    assert rig.hooks.states[1].offline_since_ms == gap
+    assert rig.parser.requests == [(gap, gap + 10_000)]
 
 
 async def test_public_error_chain_and_no_disclosure(rig, caplog):
@@ -808,6 +879,9 @@ class Process:
     def is_running(self):
         return True
 
+    def status(self):
+        return "running"
+
 
 async def test_default_driver_root_and_rss(rig, monkeypatch, tmp_path):
     calls = []
@@ -890,6 +964,71 @@ async def test_default_probe_ambiguous_root_and_permissions(monkeypatch, tmp_pat
         await web.PsutilMemoryProbe().rss(web.RootProcess(1, 1))
     assert exc.value.__cause__ is exc.value.__context__ is None
     assert SECRET not in repr(exc.value)
+
+
+async def test_linux_memory_probe_counts_shared_pages_proportionally(monkeypatch):
+    root = Process(10, [], 600_000_000)
+    child = Process(11, [], 400_000_000)
+    root.descendants = [child, child]
+    root.memory_full_info = lambda: SimpleNamespace(pss=450_000_000)
+    child.memory_full_info = lambda: SimpleNamespace(pss=250_000_000)
+    monkeypatch.setattr(web, "sys", SimpleNamespace(platform="linux"))
+    monkeypatch.setattr(web, "_psutil", SimpleNamespace(Process=lambda _: root, NoSuchProcess=Gone))
+    assert await web.PsutilMemoryProbe().rss(web.RootProcess(10, 10)) == 700_000_000
+    child.memory_full_info = lambda: SimpleNamespace()
+    assert await web.PsutilMemoryProbe().rss(web.RootProcess(10, 10)) == 1_000_000_000
+
+
+async def test_driver_stop_drains_eof_and_waits_for_remaining_chromium_child(monkeypatch, tmp_path):
+    stopped, retrieved = asyncio.Event(), asyncio.Event()
+
+    class DriverError(asyncio.Future):
+        def exception(self):
+            retrieved.set()
+            return super().exception()
+
+    failure = DriverError()
+    root, child = Process(10, [], 10), Process(11, [], 10)
+    root.descendants = [child]
+    processes = {10: root, 11: child}
+
+    def process(pid):
+        if pid not in processes:
+            raise Gone()
+        return processes[pid]
+
+    async def close_context():
+        processes.pop(10)
+
+    async def stop_driver():
+        failure.set_exception(Exception("Connection closed while reading from the driver"))
+        stopped.set()
+
+    context = SimpleNamespace(close=close_context)
+    driver = SimpleNamespace(
+        chromium=SimpleNamespace(launch_persistent_context=AsyncMock(return_value=context)),
+        stop=stop_driver,
+    )
+    manager = SimpleNamespace(
+        start=AsyncMock(return_value=driver),
+        _client=SimpleNamespace(_transport=SimpleNamespace(on_error_future=failure)),
+    )
+    monkeypatch.setattr(async_api, "async_playwright", lambda: manager)
+    monkeypatch.setattr(web, "_psutil", SimpleNamespace(Process=process, NoSuchProcess=Gone))
+    monkeypatch.setattr(web, "_find_root", lambda *_: web.RootProcess(10, 10))
+    session = web.PlaywrightSession(tmp_path)
+    await session.start()
+    close = asyncio.create_task(session.close())
+    try:
+        await stopped.wait()
+        await retrieved.wait()
+        assert not close.done()
+        processes.pop(11)
+        assert await asyncio.wait_for(close, 2)
+    finally:
+        if not close.done():
+            close.cancel()
+            await asyncio.gather(close, return_exceptions=True)
 
 
 def png():

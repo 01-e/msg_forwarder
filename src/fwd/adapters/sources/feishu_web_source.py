@@ -8,6 +8,7 @@ import hashlib
 import math
 import re
 import secrets
+import sys
 import threading
 import time
 import traceback
@@ -40,6 +41,9 @@ if TYPE_CHECKING:
 
 _psutil = import_module("psutil")
 _HOUR_MS = 3_600_000
+_MEMORY_WARMUP_S = 90.0
+_MEMORY_ROTATION_COOLDOWN_S = 300.0
+_BROWSER_EXIT_GRACE_S = 5.0
 _profiles: set[Path] = set()
 _profile_lock = threading.Lock()
 _P = ParamSpec("_P")
@@ -297,9 +301,25 @@ def _find_root(directory: Path, tag: str) -> RootProcess | None:
 
 def _exited(root: RootProcess) -> bool:
     try:
-        return bool(_psutil.Process(root.pid).create_time() != root.create_time)
+        process = _psutil.Process(root.pid)
+        return bool(process.create_time() != root.create_time or process.status() == "zombie")
     except _psutil.NoSuchProcess:
         return True
+
+
+def _owned_processes(root: RootProcess) -> tuple[RootProcess, ...]:
+    owned = [root]
+    try:
+        process = _psutil.Process(root.pid)
+        if process.create_time() == root.create_time:
+            for child in process.children(recursive=True):
+                try:
+                    owned.append(RootProcess(child.pid, child.create_time()))
+                except _psutil.NoSuchProcess:
+                    continue
+    except _psutil.NoSuchProcess:
+        pass
+    return tuple(owned)
 
 
 class PsutilMemoryProbe(_Private):
@@ -308,20 +328,50 @@ class PsutilMemoryProbe(_Private):
         proc = _psutil.Process(root.pid)
         if proc.create_time() != root.create_time:
             raise SourceError("stale_browser_root")
-        sizes: dict[tuple[int, float], int] = {}
+        sizes: dict[tuple[int, float], tuple[int, int | None]] = {}
         for child in (proc, *proc.children(recursive=True)):
             identity = child.pid, child.create_time()
             if identity not in sizes:
-                sizes[identity] = child.memory_info().rss
+                rss, pss = child.memory_info().rss, None
+                if sys.platform == "linux":
+                    try:
+                        pss = getattr(child.memory_full_info(), "pss", None)
+                    except _psutil.AccessDenied:
+                        pass
+                sizes[identity] = rss, pss
                 if not child.is_running():
                     raise SourceError("unstable_browser_tree")
         if not proc.is_running():
             raise SourceError("stale_browser_root")
-        return sum(sizes.values())
+        # RSS includes whole shared mappings in every process. Use one consistent
+        # measure for the tree, falling back to RSS if Linux PSS is unavailable.
+        proportional = [pss for _, pss in sizes.values() if pss is not None]
+        return sum(proportional) if len(proportional) == len(sizes) else sum(rss for rss, _ in sizes.values())
 
     @_private_io
     async def rss(self, root: RootProcess) -> int:
         return await asyncio.to_thread(self._measure, root)
+
+
+def _retrieve_exception(future: asyncio.Future[_T]) -> None:
+    if not future.cancelled():
+        future.exception()
+
+
+async def _start_driver() -> Playwright:
+    from playwright.async_api import async_playwright
+
+    manager = async_playwright()
+    try:
+        return await manager.start()
+    finally:
+        # Playwright may signal driver EOF both through an API call and through
+        # its transport Future. Observe the latter for this driver only.
+        owner = getattr(manager, "_client", None) or getattr(manager, "_connection", None)
+        transport = getattr(owner, "_transport", None)
+        failure = getattr(transport, "on_error_future", None)
+        if isinstance(failure, asyncio.Future):
+            failure.add_done_callback(_retrieve_exception)
 
 
 class PlaywrightSession(_Private):
@@ -336,15 +386,15 @@ class PlaywrightSession(_Private):
 
     @_private_io
     async def start(self) -> None:
-        from playwright.async_api import async_playwright
-
-        self._driver_start = asyncio.create_task(async_playwright().start())
+        self._driver_start = asyncio.create_task(_start_driver())
+        self._driver_start.add_done_callback(_retrieve_exception)
         self._driver = await asyncio.shield(self._driver_start)
         self._launch = asyncio.create_task(
             self._driver.chromium.launch_persistent_context(
                 self.directory, headless=True, args=[self._tag]
             )
         )
+        self._launch.add_done_callback(_retrieve_exception)
         self._context = await asyncio.shield(self._launch)
         await self.root_process()
 
@@ -366,7 +416,7 @@ class PlaywrightSession(_Private):
     @_private_io
     async def close(self) -> bool:
         # A caller can cancel either handshake before start() receives its result.
-        no_root_before_shutdown = False
+        processes: tuple[RootProcess, ...] = ()
         try:
             if self._driver is None and self._driver_start is not None:
                 self._driver = await asyncio.shield(self._driver_start)
@@ -379,7 +429,8 @@ class PlaywrightSession(_Private):
                 self._root = await asyncio.to_thread(
                     _find_root, self.directory, self._tag
                 )
-                no_root_before_shutdown = self._root is None
+            if self._root is not None:
+                processes = await asyncio.to_thread(_owned_processes, self._root)
         except Exception:
             pass
         finally:
@@ -393,11 +444,18 @@ class PlaywrightSession(_Private):
             finally:
                 if self._driver is not None:
                     await self._driver.stop()
-        if self._root is not None:
-            return await asyncio.to_thread(_exited, self._root)
+        if processes:
+            try:
+                async with asyncio.timeout(_BROWSER_EXIT_GRACE_S):
+                    while not await asyncio.to_thread(
+                        lambda: all(_exited(process) for process in processes)
+                    ):
+                        await asyncio.sleep(0.1)
+                    return True
+            except TimeoutError:
+                return False
         return self._launch is None or (
             self._context is None
-            and no_root_before_shutdown
             and await asyncio.to_thread(_find_root, self.directory, self._tag) is None
         )
 
@@ -552,6 +610,8 @@ class FeishuWebSource(_Private):
         self._owner: asyncio.Task[None] | None = None
         self._page: Page | None = None
         self._offline: int | None = None
+        self._rotation_at: int | None = None
+        self._next_rotation = 0.0
         self._skipped: tuple[tuple[int, int], ...] = ()
         self._last_window: tuple[int, int] | None = None
         self._known: dict[str, int] = {}
@@ -656,6 +716,7 @@ class FeishuWebSource(_Private):
 
     async def _listen(self, directory: Path, ready: _Ready) -> None:
         retries = 0
+        self._rotation_at = None
         while True:
             self._online = False
             self._gap_at: int | None = None
@@ -677,10 +738,13 @@ class FeishuWebSource(_Private):
                 )
             if self._online:
                 retries = 0
+            if reason == "memory_restart" and not self._isolated:
+                self._rotation_at = self._gap_at
+                continue
             if self._offline is None:
-                self._offline = (
-                    self._gap_at if self._gap_at is not None else self._clock()
-                )
+                interrupted_at = self._rotation_at if self._rotation_at is not None else self._gap_at
+                self._offline = self._clock() if interrupted_at is None else interrupted_at
+            self._rotation_at = None
             if self._isolated or retries == 3:
                 code = "browser_exit_unconfirmed" if self._isolated else reason
                 await self._state(SessionStatus.OFFLINE_ALERTED, code)
@@ -689,9 +753,8 @@ class FeishuWebSource(_Private):
             # A failed ONLINE write during healthy consumption is retried in place.
             if retries == 0 and self._page is None:
                 await self._state(SessionStatus.RECONNECTING, reason)
-            if reason != "memory_restart":
-                retries += 1
-                await self._sleep(10.0)
+            retries += 1
+            await self._sleep(10.0)
 
     async def _healthy(self, page: Page) -> None:
         since = self._now()
@@ -720,14 +783,34 @@ class FeishuWebSource(_Private):
             await self._healthy(page)
 
     async def _watch_memory(self, session: BrowserSession) -> None:
+        allowed_at = max(self._next_rotation, self._now() + _MEMORY_WARMUP_S)
+        warned = False
         while True:
             try:
                 async with asyncio.timeout(self._timeout):
                     size = await self._memory.rss(await session.root_process())
-                if type(size) is int and size > self._memory_limit:
-                    return
             except Exception:
                 pass  # An unverifiable process tree cannot authorize a restart.
+            else:
+                if type(size) is int and size > self._memory_limit:
+                    now = self._now()
+                    if now >= allowed_at:
+                        self._next_rotation = now + _MEMORY_ROTATION_COOLDOWN_S
+                        structlog.get_logger().info(
+                            "Rotating Feishu browser for memory pressure",
+                            source_id=self._channel.source_id,
+                            memory_bytes=size, limit_bytes=self._memory_limit,
+                        )
+                        return
+                    if not warned:
+                        structlog.get_logger().warning(
+                            "Feishu browser RAM above limit during restart cooldown",
+                            source_id=self._channel.source_id,
+                            memory_bytes=size, limit_bytes=self._memory_limit,
+                        )
+                        warned = True
+                else:
+                    warned = False
             await self._sleep(self._check)
 
     async def _close(
@@ -743,9 +826,11 @@ class FeishuWebSource(_Private):
                 pass  # Closing the context also disposes the observer.
             finally:
                 self._isolated = True
+                shutdown = asyncio.create_task(session.close())
+                shutdown.add_done_callback(_retrieve_exception)
                 try:
                     async with asyncio.timeout(self._timeout):
-                        self._isolated = not await session.close()
+                        self._isolated = not await asyncio.shield(shutdown)
                 except Exception:
                     pass  # Keep ownership until exit is positively confirmed.
 
@@ -768,7 +853,6 @@ class FeishuWebSource(_Private):
                 self._page = page
                 watches = [
                     asyncio.create_task(self._heartbeat(page)),
-                    asyncio.create_task(self._watch_memory(session)),
                 ]
                 recovered = self._clock()
                 state = await self._hooks.read(self._channel.source_id)
@@ -779,13 +863,19 @@ class FeishuWebSource(_Private):
                     await self._recover(
                         page, state.last_watermark_ms, recovered, self._offline
                     )
+                elif self._rotation_at is not None:
+                    # Recover the planned blind interval without starting an outage
+                    # clock or classifying it as skipped downtime.
+                    await self._recover(
+                        page, state.last_watermark_ms or self._rotation_at, recovered, None
+                    )
                 await asyncio.sleep(0)
                 for watch in watches:
                     if watch.done():
                         watch.result()
-                if watches[1].done():
-                    return
                 await self._consume(page, observer, ready_at=recovered)
+                self._rotation_at = None
+                watches.append(asyncio.create_task(self._watch_memory(session)))
                 if not ready.done():
                     ready.set_result(None)
             await self._stream(page, observer, watches)
