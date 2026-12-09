@@ -8,6 +8,7 @@ from threading import Event
 from types import SimpleNamespace
 
 import pytest
+import yaml
 from typer.testing import CliRunner
 
 from fwd.adapters import local_console
@@ -319,6 +320,93 @@ real_accounts:
     assert [(item.target_id, item.sender_account_id) for item in targets] == [("hook", ""), ("picked", "account")]
     assert (folder / "deployment.yaml.bak").read_bytes() == original_deployment
     assert "1000000000000000004" in deployment.read_text(encoding="utf-8")
+
+
+def test_cold_webhook_binding_is_applied_and_can_be_rotated_without_resupplying_identity(folder):
+    configuration = editor(folder, cold=True)
+    deployment = folder / "deployment.yaml"
+    before = deployment.read_bytes()
+    snapshot = get(configuration)
+    rules = snapshot["rules"]["data"]
+    rules["rules"][0]["targets"][0]["target_id"] = "new-hook"
+    path = "/api/config/save-apply"
+    chat_id = "1000000000000000004"
+    address = "https://open.feishu.cn/open-apis/bot/v2/hook/synthetic-hook-canary"
+    hook = {"target_id": "new-hook", "webhook_url": address, "conversation_id": chat_id}
+
+    status, result = send(configuration, "POST", path,
+        {**cold_body(snapshot, rules), "webhooks": [hook]}, token=snapshot["token"])
+    assert status == 200 and result["version"] == 1
+    assert (folder / "deployment.yaml.bak").read_bytes() == before
+    deployed = yaml.safe_load(deployment.read_bytes())
+    assert any(row["webhook_url"] == address and row["target_id"] == "new-hook" for row in deployed["webhooks"])
+    assert {"target_id": "new-hook", "sender_type": "FEISHU_WEBHOOK", "conversation_id": chat_id} in (
+        deployed["target_conversations"]
+    )
+    if os.name == "posix":
+        assert deployment.stat().st_mode & 0o777 == 0o600
+        assert (folder / "deployment.yaml.bak").stat().st_mode & 0o777 == 0o600
+    assert applied_rules(folder / "fwd.db").rules[0].targets[0].target_id == "new-hook"
+    snapshot = get(configuration)
+    assert "synthetic-hook-canary" not in json.dumps(snapshot)
+
+    before_rotation = deployment.read_bytes()
+    rotated = {**hook, "webhook_url": address + "-rotated"}
+    del rotated["conversation_id"]
+    rules = snapshot["rules"]["data"]
+    status, result = send(configuration, "POST", path,
+        {**cold_body(snapshot, rules), "webhooks": [rotated]}, token=snapshot["token"])
+    assert status == 200 and result["version"] == 2
+    assert (folder / "deployment.yaml.bak").read_bytes() == before_rotation
+    current = yaml.safe_load(deployment.read_bytes())
+    assert current["target_conversations"] == deployed["target_conversations"]
+    assert len(current["webhooks"]) == len(deployed["webhooks"])
+    assert any(row["webhook_url"] == rotated["webhook_url"] for row in current["webhooks"])
+
+
+@pytest.mark.parametrize(("url", "chat_id", "error"), [
+    ("http://example.test/private-canary", "1000000000000000004", "HTTPS"),
+    ("https://example.test/private-canary", None, "缺少实际会话映射"),
+    ("https://example.test/private-canary", "1000000000000000001", "检测到转发环路"),
+])
+def test_cold_webhook_preflight_failure_keeps_both_files(folder, url, chat_id, error):
+    configuration = editor(folder, cold=True)
+    snapshot = get(configuration)
+    paths = [folder / "rules.yaml", folder / "deployment.yaml"]
+    before = [path.read_bytes() for path in paths]
+    rules = snapshot["rules"]["data"]
+    rules["rules"][0]["targets"][0]["target_id"] = "new-hook"
+    hook = {"target_id": "new-hook", "webhook_url": url, "conversation_id": chat_id}
+    status, result = send(configuration, "POST", "/api/config/save-apply",
+        {**cold_body(snapshot, rules), "webhooks": [hook]}, token=snapshot["token"])
+    assert status == 422 and error in result["error"]
+    assert "private-canary" not in json.dumps(result)
+    assert [path.read_bytes() for path in paths] == before
+    assert not any(path.with_suffix(".yaml.bak").exists() for path in paths)
+    assert not (folder / "fwd.db").exists()
+
+
+def test_cold_webhook_rolls_back_deployment_and_rules_if_apply_fails(folder, monkeypatch):
+    configuration = editor(folder, cold=True)
+    snapshot = get(configuration)
+    deployment = folder / "deployment.yaml"
+    rules_path = folder / "rules.yaml"
+    before = deployment.read_bytes(), rules_path.read_bytes()
+    rules = snapshot["rules"]["data"]
+    rules["rules"][0]["targets"][0]["target_id"] = "new-hook"
+    hook = {"target_id": "new-hook", "webhook_url": "https://example.test/private-canary",
+            "conversation_id": "1000000000000000004"}
+
+    async def fail(*_):
+        assert before[0] != deployment.read_bytes()
+        assert before[1] != rules_path.read_bytes()
+        raise sqlite3.OperationalError("fixture interrupted apply")
+
+    monkeypatch.setattr(cli.ConfigService, "apply", fail)
+    status, _ = send(configuration, "POST", "/api/config/save-apply",
+        {**cold_body(snapshot, rules), "webhooks": [hook]}, token=snapshot["token"])
+    assert status == 503
+    assert (deployment.read_bytes(), rules_path.read_bytes()) == before
 
 
 @pytest.mark.parametrize(

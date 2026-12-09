@@ -5,7 +5,7 @@ import sys
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
-from stat import S_ISREG
+from stat import S_IMODE, S_ISREG
 from tempfile import NamedTemporaryFile
 
 
@@ -127,7 +127,7 @@ def apply_config_files(
         written: list[tuple[Path, bytes | None]] = []
         try:
             for path, before, after in updates:
-                if before == after:
+                if before == after and (sys.platform == "win32" or S_IMODE(path.stat().st_mode) == 0o600):
                     continue
                 if before is not None:
                     _atomic_replace(path.with_name(path.name + ".bak"), before)

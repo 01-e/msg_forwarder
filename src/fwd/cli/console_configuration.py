@@ -179,6 +179,52 @@ def _merge_webhooks(data: dict[str, Any], current: dict[str, Any]) -> None:
                 row[name] = old.get(name)
 
 
+def _upsert_cold_webhooks(deployment: dict[str, Any], entries: list[object]) -> list[str]:
+    hooks = deployment.setdefault("webhooks", [])
+    identities = deployment.setdefault("target_conversations", [])
+    default_hooks = {row["target_id"]: row for row in hooks if not row.get("sender_account_id")}
+    hook_identities = {
+        row["target_id"]: row for row in identities if row["sender_type"] == "FEISHU_WEBHOOK"
+    }
+    submitted: set[str] = set()
+    updated = []
+    for entry in entries:
+        if not isinstance(entry, dict) or set(entry) - {"target_id", "webhook_url", "conversation_id"}:
+            raise _bad_request()
+        alias, url, chat_id = entry.get("target_id"), entry.get("webhook_url"), entry.get("conversation_id")
+        if not isinstance(alias, str) or not alias or re.search(r"[\s\x00-\x1f\x7f]", alias):
+            raise FieldError("Webhook 目标别名不能为空或包含空白和控制字符")
+        if alias in submitted:
+            raise FieldError("Webhook 目标别名不能重复提交")
+        submitted.add(alias)
+        try:
+            if not isinstance(url, str) or re.search(r"[\\\s\x00-\x1f\x7f]", url):
+                raise ValueError
+            address = urlsplit(url)
+            if address.scheme != "https" or not address.hostname or address.username is not None or address.fragment:
+                raise ValueError
+            _ = address.port
+        except ValueError:
+            raise FieldError("Webhook 地址必须是合法的 HTTPS URL") from None
+        hook = default_hooks.get(alias)
+        if hook is None:
+            hook = {"target_id": alias}
+            hooks.append(hook)
+        hook["webhook_url"] = url
+        updated.append(hook)
+
+        if chat_id in (None, ""):
+            continue
+        if not isinstance(chat_id, str) or not native_id(chat_id):
+            raise FieldError("Webhook 目标会话 ID 必须为 19 位数字")
+        identity = hook_identities.get(alias)
+        if identity is None:
+            identities.append({"sender_type": "FEISHU_WEBHOOK", "target_id": alias, "conversation_id": chat_id})
+        elif identity["conversation_id"] != chat_id:
+            raise FieldError("目标会话变更时请使用新的 Webhook 目标别名")
+    return _literal_secrets({}, {"webhooks": updated})
+
+
 def _is_protected_endpoint(value: object) -> bool:
     return isinstance(value, str) and bool(
         _URL.search(value) or mask_text(value) != value
@@ -480,28 +526,39 @@ class ConsoleConfiguration:
         })
 
     def _cold_save(self, body: dict[str, object], files: dict[str, bytes | None]) -> ConfigReply:
-        rules, bindings = body.get("data"), body.get("bindings", [])
-        if set(body) - {"revisions", "data", "bindings"} or not isinstance(rules, dict) or not isinstance(bindings, list):
+        rules, bindings, hooks = body.get("data"), body.get("bindings", []), body.get("webhooks", [])
+        if (set(body) - {"revisions", "data", "bindings", "webhooks"} or not isinstance(rules, dict)
+                or not isinstance(bindings, list) or not isinstance(hooks, list)):
             raise _bad_request()
         self._verify(body.get("revisions"), self._revisions(files))
         with self._scene_lock(), self._cold_lease():
             self._verify(self._files(), files)
+            updates = []
+            proposed = dict(files)
+            if bindings or hooks:
+                deployment_path = self._paths["deployment"]
+                if deployment_path is None:
+                    raise FieldError("新增投递绑定前，请先配置 deployment.yaml")
+                deployment = self._deployment_doc(files)
+                if bindings:
+                    deployment["conversations"] = deployment.get("conversations", []) + bindings
+                if hooks:
+                    credentials = _upsert_cold_webhooks(deployment, hooks)
+                    public_deployment = {**deployment, "webhooks": [
+                        {key: value for key, value in row.items() if key not in _WEBHOOK_FIELDS}
+                        for row in deployment["webhooks"]
+                    ]}
+                    if _contains_secret(rules, credentials) or _contains_secret(public_deployment, credentials):
+                        raise FieldError("请仅在 Webhook 地址字段填写投递凭据")
+                check_deployment(deployment)
+                proposed["deployment"] = encoded = _yaml(deployment).encode("utf-8")
+                updates.append((deployment_path, files["deployment"], encoded))
             _merge_source_endpoints(rules, self._rules_doc(files))
             check_rules(rules)
             text = _yaml(rules)
             path = self._paths["rules"]
             assert path is not None
-            updates = [(path, files["rules"], text.encode("utf-8"))]
-            proposed = dict(files)
-            if bindings:
-                deployment_path = self._paths["deployment"]
-                if deployment_path is None:
-                    raise FieldError("新增真人号目标群前，请先配置 deployment.yaml")
-                deployment = self._deployment_doc(files)
-                deployment["conversations"] = deployment.get("conversations", []) + bindings
-                check_deployment(deployment)
-                proposed["deployment"] = encoded = _yaml(deployment).encode("utf-8")
-                updates.append((deployment_path, files["deployment"], encoded))
+            updates.append((path, files["rules"], text.encode("utf-8")))
             if len({path.resolve() for path, _, _ in updates}) != len(updates):
                 raise FieldError("rules.yaml 与 deployment.yaml 必须使用不同文件")
             if any(len(content) > _LIMIT for _, _, content in updates):
