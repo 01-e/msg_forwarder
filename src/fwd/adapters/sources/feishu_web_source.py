@@ -6,9 +6,12 @@ import asyncio
 import base64
 import hashlib
 import math
+import re
 import secrets
+import sys
 import threading
 import time
+import traceback
 from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine
 from dataclasses import dataclass
 from functools import wraps
@@ -17,7 +20,13 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Literal, ParamSpec, Protocol, TypeVar
 from urllib.parse import urlsplit
 
+import structlog
+from playwright.async_api import Error as PlaywrightError
+from playwright.async_api import Page
+from playwright.async_api import TimeoutError as PlaywrightTimeoutError
+
 from fwd.domain.formatter import format_card, format_quote
+from fwd.domain.masking import mask_secret, mask_text
 from fwd.domain.models import (
     ImageAsset,
     MessageType,
@@ -28,10 +37,13 @@ from fwd.domain.models import (
 from fwd.ports.source_adapter import EditedMessage, IncomingMessage, SourceCallbacks
 
 if TYPE_CHECKING:
-    from playwright.async_api import BrowserContext, ElementHandle, Page, Playwright
+    from playwright.async_api import BrowserContext, ElementHandle, Playwright
 
 _psutil = import_module("psutil")
 _HOUR_MS = 3_600_000
+_MEMORY_WARMUP_S = 90.0
+_MEMORY_ROTATION_COOLDOWN_S = 300.0
+_BROWSER_EXIT_GRACE_S = 5.0
 _profiles: set[Path] = set()
 _profile_lock = threading.Lock()
 _P = ParamSpec("_P")
@@ -44,7 +56,42 @@ class SourceError(Exception):
 
 
 class _Disconnected(Exception):
-    pass
+    def __init__(self, reason: str, diagnostic: dict[str, object]) -> None:
+        super().__init__(reason)
+        self.diagnostic = diagnostic
+
+
+def _diagnose(exc: Exception) -> tuple[str, dict[str, object]]:
+    if isinstance(exc, _Disconnected):
+        return str(exc), exc.diagnostic
+    message = str(exc)
+    reason = "session_interrupted"
+    if isinstance(exc, (PlaywrightTimeoutError, TimeoutError)):
+        reason = "browser_timeout"
+    elif isinstance(exc, PlaywrightError) and "ERR_TOO_MANY_REDIRECTS" in message:
+        reason = "invalid_feishu_redirect"
+    elif isinstance(exc, PlaywrightError) and any(marker in message.lower() for marker in (
+        "processsingleton", "singletonlock", "profile appears to be in use",
+        "user data directory is already in use",
+    )):
+        reason = "profile_in_use"
+    elif isinstance(exc, SourceError) and message in {
+        "invalid_feishu_redirect", "feishu_page_not_found", "feishu_navigation_failed",
+        "feishu_web_home_url_required", "feishu_account_identity_unavailable",
+    }:
+        reason = message
+    # Driver call logs can contain whole documents, navigation URLs and launch arguments.
+    # Keep the exception's headline and frame locations without source lines or locals.
+    headline = message.splitlines()[0] if message else ""
+    headline = re.sub(r"https?://\S+|<[^>]+>.*|(?:[A-Za-z]:[\\/]|/)[^\s]+", "[private]", headline)
+    if reason == "session_interrupted" and re.fullmatch(r"[\w.+/-]+", headline):
+        headline = mask_secret(headline)
+    diagnostic: dict[str, object] = {
+        "error": type(exc).__name__ + "(" + repr(mask_text(headline)[:400]) + ")",
+        "frames": [f"{Path(frame.filename).name}:{frame.lineno}:{frame.name}"
+                  for frame in traceback.extract_tb(exc.__traceback__)],
+    }
+    return reason, diagnostic
 
 
 def _private_io(
@@ -56,9 +103,9 @@ def _private_io(
     async def safe(*args: _P.args, **kwargs: _P.kwargs) -> _T:
         try:
             return await fn(*args, **kwargs)
-        except Exception:
-            pass
-        raise _Disconnected("browser_io_failed")
+        except Exception as exc:
+            reason, diagnostic = _diagnose(exc)
+        raise _Disconnected("browser_io_failed" if reason == "session_interrupted" else reason, diagnostic)
 
     return safe
 
@@ -174,8 +221,8 @@ class LiveObservation(_PrivatePort, Protocol):
 
 
 class FeishuPageProtocol(_PrivatePort, Protocol):
-    async def open_chat(self, page: Page, target_endpoint: str) -> None:
-        """Open the configured chat and verify its identity before returning."""
+    async def open_chat(self, page: Page, target_endpoint: str) -> Page | None:
+        """Verify the chat and return the active page if it replaced the original."""
         ...
 
     async def probe(self, page: Page) -> PageHealth: ...
@@ -254,9 +301,25 @@ def _find_root(directory: Path, tag: str) -> RootProcess | None:
 
 def _exited(root: RootProcess) -> bool:
     try:
-        return bool(_psutil.Process(root.pid).create_time() != root.create_time)
+        process = _psutil.Process(root.pid)
+        return bool(process.create_time() != root.create_time or process.status() == "zombie")
     except _psutil.NoSuchProcess:
         return True
+
+
+def _owned_processes(root: RootProcess) -> tuple[RootProcess, ...]:
+    owned = [root]
+    try:
+        process = _psutil.Process(root.pid)
+        if process.create_time() == root.create_time:
+            for child in process.children(recursive=True):
+                try:
+                    owned.append(RootProcess(child.pid, child.create_time()))
+                except _psutil.NoSuchProcess:
+                    continue
+    except _psutil.NoSuchProcess:
+        pass
+    return tuple(owned)
 
 
 class PsutilMemoryProbe(_Private):
@@ -265,20 +328,50 @@ class PsutilMemoryProbe(_Private):
         proc = _psutil.Process(root.pid)
         if proc.create_time() != root.create_time:
             raise SourceError("stale_browser_root")
-        sizes: dict[tuple[int, float], int] = {}
+        sizes: dict[tuple[int, float], tuple[int, int | None]] = {}
         for child in (proc, *proc.children(recursive=True)):
             identity = child.pid, child.create_time()
             if identity not in sizes:
-                sizes[identity] = child.memory_info().rss
+                rss, pss = child.memory_info().rss, None
+                if sys.platform == "linux":
+                    try:
+                        pss = getattr(child.memory_full_info(), "pss", None)
+                    except _psutil.AccessDenied:
+                        pass
+                sizes[identity] = rss, pss
                 if not child.is_running():
                     raise SourceError("unstable_browser_tree")
         if not proc.is_running():
             raise SourceError("stale_browser_root")
-        return sum(sizes.values())
+        # RSS includes whole shared mappings in every process. Use one consistent
+        # measure for the tree, falling back to RSS if Linux PSS is unavailable.
+        proportional = [pss for _, pss in sizes.values() if pss is not None]
+        return sum(proportional) if len(proportional) == len(sizes) else sum(rss for rss, _ in sizes.values())
 
     @_private_io
     async def rss(self, root: RootProcess) -> int:
         return await asyncio.to_thread(self._measure, root)
+
+
+def _retrieve_exception(future: asyncio.Future[_T]) -> None:
+    if not future.cancelled():
+        future.exception()
+
+
+async def _start_driver() -> Playwright:
+    from playwright.async_api import async_playwright
+
+    manager = async_playwright()
+    try:
+        return await manager.start()
+    finally:
+        # Playwright may signal driver EOF both through an API call and through
+        # its transport Future. Observe the latter for this driver only.
+        owner = getattr(manager, "_client", None) or getattr(manager, "_connection", None)
+        transport = getattr(owner, "_transport", None)
+        failure = getattr(transport, "on_error_future", None)
+        if isinstance(failure, asyncio.Future):
+            failure.add_done_callback(_retrieve_exception)
 
 
 class PlaywrightSession(_Private):
@@ -293,15 +386,15 @@ class PlaywrightSession(_Private):
 
     @_private_io
     async def start(self) -> None:
-        from playwright.async_api import async_playwright
-
-        self._driver_start = asyncio.create_task(async_playwright().start())
+        self._driver_start = asyncio.create_task(_start_driver())
+        self._driver_start.add_done_callback(_retrieve_exception)
         self._driver = await asyncio.shield(self._driver_start)
         self._launch = asyncio.create_task(
             self._driver.chromium.launch_persistent_context(
                 self.directory, headless=True, args=[self._tag]
             )
         )
+        self._launch.add_done_callback(_retrieve_exception)
         self._context = await asyncio.shield(self._launch)
         await self.root_process()
 
@@ -323,7 +416,7 @@ class PlaywrightSession(_Private):
     @_private_io
     async def close(self) -> bool:
         # A caller can cancel either handshake before start() receives its result.
-        no_root_before_shutdown = False
+        processes: tuple[RootProcess, ...] = ()
         try:
             if self._driver is None and self._driver_start is not None:
                 self._driver = await asyncio.shield(self._driver_start)
@@ -336,7 +429,8 @@ class PlaywrightSession(_Private):
                 self._root = await asyncio.to_thread(
                     _find_root, self.directory, self._tag
                 )
-                no_root_before_shutdown = self._root is None
+            if self._root is not None:
+                processes = await asyncio.to_thread(_owned_processes, self._root)
         except Exception:
             pass
         finally:
@@ -350,11 +444,18 @@ class PlaywrightSession(_Private):
             finally:
                 if self._driver is not None:
                     await self._driver.stop()
-        if self._root is not None:
-            return await asyncio.to_thread(_exited, self._root)
+        if processes:
+            try:
+                async with asyncio.timeout(_BROWSER_EXIT_GRACE_S):
+                    while not await asyncio.to_thread(
+                        lambda: all(_exited(process) for process in processes)
+                    ):
+                        await asyncio.sleep(0.1)
+                    return True
+            except TimeoutError:
+                return False
         return self._launch is None or (
             self._context is None
-            and no_root_before_shutdown
             and await asyncio.to_thread(_find_root, self.directory, self._tag) is None
         )
 
@@ -509,6 +610,8 @@ class FeishuWebSource(_Private):
         self._owner: asyncio.Task[None] | None = None
         self._page: Page | None = None
         self._offline: int | None = None
+        self._rotation_at: int | None = None
+        self._next_rotation = 0.0
         self._skipped: tuple[tuple[int, int], ...] = ()
         self._last_window: tuple[int, int] | None = None
         self._known: dict[str, int] = {}
@@ -517,6 +620,7 @@ class FeishuWebSource(_Private):
         self._images: dict[str, tuple[tuple[bytes, ...], tuple[ImageAsset, ...]]] = {}
         self._document_origin: tuple[str, str, int]
         self._isolated = False
+        self._state_sync_failed = False
 
     async def start(self, channel: SourceChannel, callbacks: SourceCallbacks) -> None:
         if self._owner is not None and not self._owner.done():
@@ -600,8 +704,9 @@ class FeishuWebSource(_Private):
             raise
         except _Fault as fault:
             reason = str(fault)
-        except Exception:
+        except Exception as exc:
             reason = "source_service_failed"
+            structlog.get_logger().error("Feishu source failed", reason=reason, **_diagnose(exc)[1])
         finally:
             if not self._isolated:
                 with _profile_lock:
@@ -611,6 +716,7 @@ class FeishuWebSource(_Private):
 
     async def _listen(self, directory: Path, ready: _Ready) -> None:
         retries = 0
+        self._rotation_at = None
         while True:
             self._online = False
             self._gap_at: int | None = None
@@ -619,23 +725,36 @@ class FeishuWebSource(_Private):
                 reason = "memory_restart"
             except _Fault as fault:
                 reason = str(fault)
-            except Exception:
-                reason = "session_interrupted"
+                if reason == "login_required" and retries == 0:
+                    structlog.get_logger().warning(
+                        "飞书会话需要登录。请执行 fwd auth login --source <source_id>",
+                        source_id=self._channel.source_id, reason=reason,
+                    )
+            except Exception as exc:
+                reason, diagnostic = _diagnose(exc)
+                structlog.get_logger().error(
+                    "Feishu listener interrupted", source_id=self._channel.source_id,
+                    reason=reason, **diagnostic,
+                )
             if self._online:
                 retries = 0
+            if reason == "memory_restart" and not self._isolated:
+                self._rotation_at = self._gap_at
+                continue
             if self._offline is None:
-                self._offline = (
-                    self._gap_at if self._gap_at is not None else self._clock()
-                )
+                interrupted_at = self._rotation_at if self._rotation_at is not None else self._gap_at
+                self._offline = self._clock() if interrupted_at is None else interrupted_at
+            self._rotation_at = None
             if self._isolated or retries == 3:
                 code = "browser_exit_unconfirmed" if self._isolated else reason
                 await self._state(SessionStatus.OFFLINE_ALERTED, code)
                 raise _Fault(code)
-            if retries == 0:
+            # Each attempt drains and closes its observer before reporting an outage.
+            # A failed ONLINE write during healthy consumption is retried in place.
+            if retries == 0 and self._page is None:
                 await self._state(SessionStatus.RECONNECTING, reason)
-            if reason != "memory_restart":
-                retries += 1
-                await self._sleep(10.0)
+            retries += 1
+            await self._sleep(10.0)
 
     async def _healthy(self, page: Page) -> None:
         since = self._now()
@@ -664,14 +783,34 @@ class FeishuWebSource(_Private):
             await self._healthy(page)
 
     async def _watch_memory(self, session: BrowserSession) -> None:
+        allowed_at = max(self._next_rotation, self._now() + _MEMORY_WARMUP_S)
+        warned = False
         while True:
             try:
                 async with asyncio.timeout(self._timeout):
                     size = await self._memory.rss(await session.root_process())
-                if type(size) is int and size > self._memory_limit:
-                    return
             except Exception:
                 pass  # An unverifiable process tree cannot authorize a restart.
+            else:
+                if type(size) is int and size > self._memory_limit:
+                    now = self._now()
+                    if now >= allowed_at:
+                        self._next_rotation = now + _MEMORY_ROTATION_COOLDOWN_S
+                        structlog.get_logger().info(
+                            "Rotating Feishu browser for memory pressure",
+                            source_id=self._channel.source_id,
+                            memory_bytes=size, limit_bytes=self._memory_limit,
+                        )
+                        return
+                    if not warned:
+                        structlog.get_logger().warning(
+                            "Feishu browser RAM above limit during restart cooldown",
+                            source_id=self._channel.source_id,
+                            memory_bytes=size, limit_bytes=self._memory_limit,
+                        )
+                        warned = True
+                else:
+                    warned = False
             await self._sleep(self._check)
 
     async def _close(
@@ -687,9 +826,11 @@ class FeishuWebSource(_Private):
                 pass  # Closing the context also disposes the observer.
             finally:
                 self._isolated = True
+                shutdown = asyncio.create_task(session.close())
+                shutdown.add_done_callback(_retrieve_exception)
                 try:
                     async with asyncio.timeout(self._timeout):
-                        self._isolated = not await session.close()
+                        self._isolated = not await asyncio.shield(shutdown)
                 except Exception:
                     pass  # Keep ownership until exit is positively confirmed.
 
@@ -701,7 +842,9 @@ class FeishuWebSource(_Private):
             async with asyncio.timeout(self._timeout):
                 await session.start()
                 page = await session.page()
-                await self._parser.open_chat(page, self._channel.target_endpoint)
+                active = await self._parser.open_chat(page, self._channel.target_endpoint)
+                if isinstance(active, Page):
+                    page = active
             await self._healthy(page)
             async with self._lock:
                 async with asyncio.timeout(self._timeout):
@@ -710,7 +853,6 @@ class FeishuWebSource(_Private):
                 self._page = page
                 watches = [
                     asyncio.create_task(self._heartbeat(page)),
-                    asyncio.create_task(self._watch_memory(session)),
                 ]
                 recovered = self._clock()
                 state = await self._hooks.read(self._channel.source_id)
@@ -721,15 +863,19 @@ class FeishuWebSource(_Private):
                     await self._recover(
                         page, state.last_watermark_ms, recovered, self._offline
                     )
+                elif self._rotation_at is not None:
+                    # Recover the planned blind interval without starting an outage
+                    # clock or classifying it as skipped downtime.
+                    await self._recover(
+                        page, state.last_watermark_ms or self._rotation_at, recovered, None
+                    )
                 await asyncio.sleep(0)
                 for watch in watches:
                     if watch.done():
                         watch.result()
-                if watches[1].done():
-                    return
-                await self._state(SessionStatus.ONLINE, "live_ready", recovered)
-                self._offline = None
-                self._online = True
+                await self._consume(page, observer, ready_at=recovered)
+                self._rotation_at = None
+                watches.append(asyncio.create_task(self._watch_memory(session)))
                 if not ready.done():
                     ready.set_result(None)
             await self._stream(page, observer, watches)
@@ -749,10 +895,7 @@ class FeishuWebSource(_Private):
     ) -> None:
         while not any(watch.done() for watch in watches):
             async with self._lock:
-                async with asyncio.timeout(self._timeout):
-                    events = await observer.poll()
-                for event in events:
-                    await self._handoff(page, event)
+                events = await self._consume(page, observer)
             if events:
                 await asyncio.sleep(0)
             else:
@@ -769,6 +912,45 @@ class FeishuWebSource(_Private):
         for watch in watches:
             if watch.done():
                 watch.result()
+
+    async def _consume(
+        self, page: Page, observer: LiveObservation, *, ready_at: int | None = None
+    ) -> bool:
+        async with asyncio.timeout(self._timeout):
+            events = await observer.poll()
+        aligned = False
+        for event in events:
+            accepted = await self._handoff(page, event)
+            if accepted and not aligned:
+                await self._align_online(self._clock(), check_store=True)
+                aligned = True
+        if not events and not self._online:
+            await self._align_online(self._clock() if ready_at is None else ready_at)
+        return bool(events)
+
+    async def _align_online(self, at: int, *, check_store: bool = False) -> None:
+        try:
+            if self._online:
+                if not check_store:
+                    return
+                # The store retains an outage timestamp until the live observer recovers.
+                saved = await self._hooks.read(self._channel.source_id)
+                if saved.offline_since_ms is None:
+                    self._state_sync_failed = False
+                    return
+                self._online = False
+            await self._state(SessionStatus.ONLINE, "live_ready", at)
+        except Exception as exc:
+            if not self._state_sync_failed:
+                structlog.get_logger().error(
+                    "Could not synchronize live Feishu source state",
+                    source_id=self._channel.source_id, **_diagnose(exc)[1],
+                )
+            self._state_sync_failed = True
+            return
+        self._state_sync_failed = False
+        self._offline = None
+        self._online = True
 
     async def backfill(self, *, last_watermark_ms: int, recovered_at_ms: int) -> None:
         if not _timestamp(last_watermark_ms) or not _timestamp(recovered_at_ms):
@@ -821,24 +1003,22 @@ class FeishuWebSource(_Private):
                     await self._handoff(page, row)
         self._last_window = (watermark, recovered)
 
-    async def _handoff(self, page: Page, event: Event) -> None:
+    async def _handoff(self, page: Page, event: Event) -> bool:
         if asyncio.current_task() is not self._owner:
             # Explicit callers own retries. The public boundary sanitizes their error.
-            await self._event(page, event)
-            return
+            return await self._event(page, event)
         while True:
             try:
-                await self._event(page, event)
-                return
+                return await self._event(page, event)
             except Exception:
                 # Keep the drained event, its order, and the original recovery instant.
                 # A transient local transaction failure is not a new browser outage.
                 await self._sleep(self._poll)
 
-    async def _event(self, page: Page, event: Event) -> None:
+    async def _event(self, page: Page, event: Event) -> bool:
         try:
             if isinstance(event, MessageSnapshot):
-                await self._new(page, event)
+                return await self._new(page, event)
             elif isinstance(event, (Edit, Recall)):
                 mid = event.native_msg_id
                 if not mid.strip() and isinstance(event, Edit) and event.reference:
@@ -848,11 +1028,12 @@ class FeishuWebSource(_Private):
                 if not mid.strip() or not _timestamp(event.updated_at_ms):
                     raise _Parse("invalid_change")
                 if mid in self._recalled:
-                    return
+                    return False
                 if mid in self._known or await self._hooks.has_message(
                     self._channel.source_id, mid
                 ):
                     await self._mutation(page, event)
+                    return True
                 else:
                     # A live change may arrive before the add in another queued batch.
                     self._pending.setdefault(mid, []).append(event)
@@ -860,6 +1041,7 @@ class FeishuWebSource(_Private):
                 raise _Parse("invalid_event")
         except _Parse as fault:
             await _finish(self._hooks.parse_error(self._channel.source_id, str(fault)))
+        return False
 
     async def _snapshot(
         self, page: Page, ref: str, expected_id: str
@@ -882,12 +1064,12 @@ class FeishuWebSource(_Private):
             for v in (row.native_msg_id, row.sender_id, row.sender_name)
         )
 
-    async def _new(self, page: Page, row: MessageSnapshot) -> None:
+    async def _new(self, page: Page, row: MessageSnapshot) -> bool:
         if not _timestamp(row.source_created_ms):
             raise _Parse("invalid_message_time")
         if any(lo <= row.source_created_ms <= hi for lo, hi in self._skipped):
             self._pending.pop(row.native_msg_id, None)
-            return
+            return False
         if not self._identity(row):
             original_time = row.source_created_ms
             row = await self._snapshot(
@@ -927,6 +1109,7 @@ class FeishuWebSource(_Private):
             await self._event(page, changes[0])
             changes.pop(0)
         self._pending.pop(mid, None)
+        return True
 
     @staticmethod
     def _kind(row: MessageSnapshot) -> MessageType | Literal["QUOTE", "CARD", "FILE"]:

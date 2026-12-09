@@ -22,6 +22,7 @@ dependencies = [
 ]
 
 [project.scripts]
+fwd = "fwd.cli.main:app"
 fwd-cli = "fwd.cli.main:app"
 
 [dependency-groups]

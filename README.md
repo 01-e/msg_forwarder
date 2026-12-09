@@ -26,66 +26,42 @@ flowchart LR
 
 ## 5 分钟配置与启动
 
-以下步骤使用 Python 3.11+、`uv` 和带 `systemd` 的 Linux。开始转发前，请准备有权限的飞书会话和所选投递通道的凭据。安装下载、开通权限和首次网页登录所需时间单独计算。
-
-### 1. 准备源码与运行目录
-
-`/srv/msg_forwarder` 存放源码和 `.venv`。`/srv/fwd_runtime` 存放私有配置、SQLite 与媒体缓存、浏览器和登录资料。服务用户 `fwd` 需要能读取源码与虚拟环境，并能写入运行目录。
+将仓库放在使用 systemd 的 Ubuntu 主机 `/srv/msg_forwarder`，执行一次初始化。脚本创建隔离用户和私有目录、安装项目与 Chromium 系统依赖、注册并启动服务。首次启动使用空规则。重复执行保留已有配置和定制的服务文件。
 
 ```bash
 cd /srv/msg_forwarder
-uv sync --locked --no-managed-python
-
-id -u fwd >/dev/null 2>&1 || sudo useradd --system --user-group \
-  --home-dir /srv/fwd_runtime --shell /usr/sbin/nologin fwd
-sudo install -d -m 0700 -o fwd -g fwd /srv/fwd_runtime \
-  /srv/fwd_runtime/config /srv/fwd_runtime/data \
-  /srv/fwd_runtime/profiles /srv/fwd_runtime/browsers
+sudo bash scripts/deploy.sh
+sudo systemctl status fwd.service
 ```
 
-### 2. 安装 Chromium
+### 1. 填写私有配置
 
-飞书网页采集、真人投递及小众网页浏览器适配器使用 Chromium。新服务器可先用 Playwright 安装系统依赖，再以服务用户安装浏览器。
+在 `/srv/fwd_runtime/config` 编辑 `.env`、`rules.yaml` 与 `deployment.yaml`。服务用户为 `fwd`。新规则文件含一份带注释的飞书群转 Webhook 示例。将源会话和接收会话的占位值换成真实的 19 位 ID。
 
-```bash
-sudo /srv/msg_forwarder/.venv/bin/python -m playwright install-deps chromium
-sudo -u fwd env PLAYWRIGHT_BROWSERS_PATH=/srv/fwd_runtime/browsers \
-  /srv/msg_forwarder/.venv/bin/python -m playwright install chromium
-```
-
-### 3. 复制并填写私有配置
-
-以下复制命令用于首次部署。配置文件保存在运行目录，权限设为 `0600`。
-
-```bash
-cd /srv/msg_forwarder
-sudo install -m 0600 -o fwd -g fwd .env.example /srv/fwd_runtime/config/.env
-sudo install -m 0600 -o fwd -g fwd examples/rules.example.yaml /srv/fwd_runtime/config/rules.yaml
-sudo install -m 0600 -o fwd -g fwd examples/deployment.example.yaml \
-  /srv/fwd_runtime/config/deployment.yaml
-```
-
-- 按需在 [.env.example](.env.example) 的本地副本填写 `FEISHU_WEB_HOME_URL` 和所选发送通道的凭据。Webhook 示例使用单目标环境变量绑定。
+- 单目标 Webhook 需同时填写 `FEISHU_DELIVERY_TARGET_ID` 和 `FEISHU_DELIVERY_WEBHOOK_URL`。目标别名必须出现在规则的 `FEISHU_WEBHOOK` 目标中，并在 `deployment.yaml` 的 `target_conversations` 中映射到实际接收群。完全使用部署文件绑定时，两项环境值均留空。
 - 接收外部告警时，可填写管理员 HTTPS Webhook，或填写 SMTP 主机、端口、发件人和收件人。需要 SMTP 认证时同时填写用户名与密码。TLS 模式可填 `implicit` 或 `starttls`，留空时 465 端口使用 `implicit`，其他端口使用 `starttls`。沿用旧模板且只使用本地日志时，也请清空预填的 `ADMIN_SMTP_PORT=587`。
 - 按 [规则模板](examples/rules.example.yaml) 替换源会话 ID、发言人和目标。首次只接一种通道时，从快照中移除其他演示规则。飞书网页源和真人发送各自使用独立、已登录且归 `fwd` 所有的 Chromium Profile。首次运行或总台保存环境配置时会自动补齐 `FEISHU_RECEIPT_HMAC_KEY`。备份私有 `.env` 并跨重启保留此密钥，供真人账号验证已有回执。
 - 在 [YAML 部署绑定模板](examples/deployment.example.yaml) 填入实际会话身份，并在私有 `.env` 中设定 `FWD_DEPLOYMENT=deployment.yaml`。App Bot 的 OpenAPI `oc_…` 收件 ID 和用于防环的实际会话 ID 分开配置。内置飞书网页源的 `source_conversations` 可省略，填写时须与规则中的真实源会话 ID 一致。相同会话的各通道或别名共用同一个实际会话 ID。
 - 旧部署可继续使用 `FWD_DEPLOYMENT=local_deployment.py` 或模块名 `local_deployment`。小众网站协议、DOM 适配器和其他高级扩展继续使用受信任的 [Python 部署模块](examples/local_deployment.example.py)。
 
-### 4. 应用规则并启动
+### 2. 扫码登录、应用规则
 
-使用源码虚拟环境中的 Python 从配置目录启动 CLI。`apply` 对完整规则快照做绑定和环路校验，成功后原子写入 SQLite。
+下面的命令以服务用户运行，工作目录与 systemd 一致。Linux 默认从 `/srv/fwd_runtime/browsers` 查找 Chromium。其他位置可用 `PLAYWRIGHT_BROWSERS_PATH` 覆盖。
 
 ```bash
 fwd_cli() {
-  sudo -u fwd env PYTHONPATH=/srv/msg_forwarder/src:/srv/fwd_runtime/config \
-    PLAYWRIGHT_BROWSERS_PATH=/srv/fwd_runtime/browsers \
-    sh -c 'cd /srv/fwd_runtime/config && exec /srv/msg_forwarder/.venv/bin/python -m fwd.cli.main "$@"' sh "$@"
+  sudo -u fwd sh -c 'cd /srv/fwd_runtime/config && exec /srv/msg_forwarder/.venv/bin/fwd "$@"' sh "$@"
 }
 
+# 已有采集任务占用该 Profile 时，先在维护窗口停止服务。
+sudo systemctl stop fwd.service
+fwd_cli auth login --source feishu_source --home-url https://your-tenant.feishu.cn/next/messenger/
 fwd_cli apply -f rules.yaml
+sudo systemctl start fwd.service
 fwd_cli status
-fwd_cli run
 ```
+
+将 `feishu_source` 换成自己的源 ID。命令优先读取数据库中的源，首次部署也能读取 `rules.yaml`。保持命令运行，通过受信任的 SSH 连接读取终端提示的私有 PNG，在飞书手机端扫码。可用 `--output` 指定尚不存在的文件，`--timeout` 调整等待秒数。工具只截取二维码，登录结束或超时会清理文件。成功后可将实际租户入口写入 `.env`；已有的显式 Python/YAML 入口或进程环境覆盖仍优先。
 
 已有纯数据 Python 部署可在同一私有配置目录导出 YAML。转换命令会加载并执行受信任的源文件。输出保留已有的显式凭据，使用私有运行目录存放。
 
@@ -95,17 +71,14 @@ fwd_cli convert-deployment --source local_deployment.py --output deployment.yaml
 
 命令会列出已启用的高级 Python 字段并退出。成功导出后核对绑定，再切换 `.env` 中的 `FWD_DEPLOYMENT`、重新 `apply` 并重启守护进程。如果需要替换已有 YAML，显式传入 `--overwrite`。旧 YAML 会保存为同目录的 `deployment.yaml.bak`。
 
-### 5. 交给 systemd
-
-前台检查完成后用 `Ctrl+C` 正常结束进程，再安装 [服务模板](deploy/fwd.service.example)。服务使用相同的配置、数据库及浏览器路径，异常退出后自动重启。日志同时写入 journal 和 `/srv/fwd_runtime/logs/fwd.log`。文件为脱敏 UTF-8 JSON，每个文件最多 20 MiB，共保留当前文件及 6 份轮转副本。前台运行采用 `.env` 的 `FWD_LOG_PATH`。未配置时写入工作目录的 `runtime/logs/fwd.log`。
+### 3. 查看运行故障
 
 ```bash
-sudo install -m 0644 /srv/msg_forwarder/deploy/fwd.service.example /etc/systemd/system/fwd.service
-sudo systemctl daemon-reload
-sudo systemctl enable --now fwd.service
-sudo systemctl status fwd.service
 sudo journalctl -u fwd.service -f
+sudo tail -f /srv/fwd_runtime/logs/fwd.log
 ```
+
+`login_required` 表示需要扫码，`profile_in_use` 表示另一个 Chromium 占用登录目录，`browser_timeout` 表示页面操作或等待超时。收到 `feishu_page_not_found` 时，先核对租户入口。日志中的 `error` 和 `frames` 给出脱敏错误、函数名和行号。重连完成历史恢复并成功消费首批观察结果后，`fwd status` 会显示 `ONLINE`。
 
 ## 本地总台
 

@@ -16,10 +16,13 @@ import httpx
 import pytest
 from PIL import Image
 from playwright import async_api
+from playwright._impl._errors import TargetClosedError
+from structlog.testing import capture_logs
 
 from fwd.adapters.db.connection import open_database
 from fwd.adapters.db.sqlite_repos import SQLiteRepositoryStore
 from fwd.adapters.media.media_manager import MediaManager
+from fwd.adapters.sources import feishu_web_protocol as protocol
 from fwd.adapters.sources import feishu_web_source as web
 from fwd.application.alert_service import AlertService
 from fwd.application.dispatcher import Dispatcher
@@ -133,7 +136,7 @@ class Observer:
 
 class Parser:
     def __init__(self):
-        self.open_chat = AsyncMock()
+        self.open_chat = AsyncMock(return_value=None)
         self.probe = AsyncMock(return_value="ready")
         self.rows = []
         self.edges = []
@@ -517,8 +520,10 @@ async def test_memory_restart_waits_for_callback(rig, rss):
 
     rig.callbacks.on_message.side_effect = busy
     await rig.start()
+    await until(lambda: rig.probe.rss.await_count == 1)
     rig.parser.edges[-1].events.append(row())
     await entered.wait()
+    rig.elapsed = 90
     rig.probe.rss.side_effect = [rss, 0]
     rig.mem_tick.put_nowait(True)
     await until(lambda: rig.probe.rss.await_count >= 2)
@@ -526,7 +531,7 @@ async def test_memory_restart_waits_for_callback(rig, rss):
     rig.clock += 1
     release.set()
     if rss > 800_000_000:
-        await until(lambda: rig.statuses == [ONLINE, RECONNECT, ONLINE])
+        await until(lambda: rig.statuses == [ONLINE, ONLINE])
         assert len(rig.sessions) == 2 and rig.sessions[0].close.await_count == 1
         assert len(rig.parser.requests) == 1
     else:
@@ -544,6 +549,8 @@ async def test_exclusion_and_failed_exit_quarantine(rig, tmp_path):
     with pytest.raises(web.SourceError, match="profile_in_use"):
         await rig.source().start(alias, rig.callbacks)
     rig.sessions[0].close.side_effect = RuntimeError(URL + SECRET)
+    await until(lambda: rig.probe.rss.await_count == 1)
+    rig.elapsed = 90
     rig.probe.rss.return_value = 800_000_001
     rig.mem_tick.put_nowait(True)
     await until(lambda: OFFLINE in rig.statuses)
@@ -551,6 +558,73 @@ async def test_exclusion_and_failed_exit_quarantine(rig, tmp_path):
     with pytest.raises(web.SourceError, match="profile_in_use"):
         await rig.source().start(alias, rig.callbacks)
     assert len(rig.sessions) == 1
+
+
+async def test_sustained_memory_pressure_rotates_with_cooldown_without_offline_alerts(rig, tmp_path):
+    db = tmp_path / "rotations.db"
+    rig.hooks = await configure(rig, db)
+    rig.probe.rss.return_value = 800_000_001
+
+    async def sample(at, *, rotates=False):
+        rig.elapsed = at
+        rig.clock = 4_000_000 + int(at * 1000)
+        count = rig.probe.rss.await_count
+        rig.mem_tick.put_nowait(True)
+        await until(lambda: rig.probe.rss.await_count >= count + (2 if rotates else 1))
+
+    with capture_logs() as logs:
+        await rig.start()
+        await until(lambda: rig.probe.rss.await_count == 1)
+        for elapsed in (10, 20, 89):
+            await sample(elapsed)
+            assert len(rig.sessions) == 1
+        assert len([log for log in logs if log["log_level"] == "warning"]) == 1
+        closing, release = asyncio.Event(), asyncio.Event()
+
+        async def slow_close():
+            closing.set()
+            await release.wait()
+            return True
+
+        rig.sessions[0].close.side_effect = slow_close
+        samples = rig.probe.rss.await_count
+        await sample(90)
+        await asyncio.wait_for(closing.wait(), 2)
+        try:
+            assert len(rig.sessions) == 1 and rig.statuses == [ONLINE]
+            async with rig.hooks.store.transaction() as repo:
+                saved = await repo.get_source(rig.channel.source_id)
+            assert saved.session_status == ONLINE and saved.offline_since_ms is None
+        finally:
+            release.set()
+        await until(lambda: rig.probe.rss.await_count >= samples + 2)
+        await until(lambda: len(rig.hooks.states) == 2)
+        for elapsed in (101, 181, 389):
+            await sample(elapsed)
+            assert len(rig.sessions) == 2
+        # Continue past an hour, including 12 healthy rotations under constant pressure.
+        for cycle in range(2, 14):
+            await sample(90 + 300 * (cycle - 1), rotates=True)
+            await until(lambda: len(rig.hooks.states) == cycle + 1)
+        assert not rig.waits
+        assert len(rig.sessions) == len(rig.hooks.states) == 14
+        assert len(rig.parser.requests) == 13
+        assert all(state.to_status == ONLINE and state.offline_since_ms is None for state in rig.hooks.states)
+    async with open_database(db) as conn:
+        assert await conn.execute_fetchall("SELECT COUNT(*) FROM pending_alerts") == [(0,)]
+
+
+async def test_failed_rotation_promotes_its_gap_to_real_outage(rig):
+    await rig.start()
+    await until(lambda: rig.probe.rss.await_count == 1)
+    gap = rig.clock + 90_000
+    rig.elapsed, rig.clock = 90, gap
+    rig.probe.rss.return_value = 800_000_001
+    rig.parser.open_chat.side_effect = [async_api.TimeoutError("navigation timeout"), None]
+    rig.mem_tick.put_nowait(True)
+    await until(lambda: rig.statuses == [ONLINE, RECONNECT, ONLINE])
+    assert rig.hooks.states[1].offline_since_ms == gap
+    assert rig.parser.requests == [(gap, gap + 10_000)]
 
 
 async def test_public_error_chain_and_no_disclosure(rig, caplog):
@@ -574,6 +648,207 @@ async def test_public_error_chain_and_no_disclosure(rig, caplog):
             + repr(rig.hooks.states)
             + caplog.text
         )
+
+
+@pytest.mark.parametrize(("failure", "reason"), [
+    (async_api.TimeoutError("Locator timed out: token=private-token-123"), "browser_timeout"),
+    (async_api.Error("Failed to create ProcessSingleton"), "profile_in_use"),
+    (async_api.Error("Page.goto: net::ERR_TOO_MANY_REDIRECTS"), "invalid_feishu_redirect"),
+    (RuntimeError("database unavailable"), "session_interrupted"),
+])
+async def test_listener_reports_cause_without_exposing_browser_data(rig, failure, reason):
+    rig.parser.open_chat.side_effect = failure
+    with capture_logs() as logs, pytest.raises(web.SourceError, match=reason):
+        await rig.start()
+    first = next(entry for entry in logs if entry["event"] == "Feishu listener interrupted")
+    assert first["reason"] == reason
+    assert type(failure).__name__ in first["error"]
+    assert any("_attempt" in frame for frame in first["frames"])
+    assert "private-token-123" not in repr(logs)
+
+
+async def test_login_required_has_one_actionable_hint(rig):
+    rig.parser.probe.return_value = "qr_login"
+    with capture_logs() as logs, pytest.raises(web.SourceError, match="login_required"):
+        await rig.start()
+    hints = [entry for entry in logs if "auth login --source" in entry["event"]]
+    assert len(hints) == 1
+    assert hints[0]["source_id"] == rig.channel.source_id
+
+
+async def test_first_poll_must_succeed_before_reconnect_publishes_online(rig):
+    first = Observer()
+    first.poll = AsyncMock(side_effect=async_api.TimeoutError("poll timed out"))
+    second = Observer()
+    rig.parser.observe = AsyncMock(side_effect=[first, second])
+    await rig.start()
+    assert second.polls >= 1
+    assert [(s.to_status, s.reason) for s in rig.hooks.states] == [
+        (RECONNECT, "browser_timeout"), (ONLINE, "live_ready"),
+    ]
+    assert rig.hooks.states[-1].offline_since_ms is None
+
+
+async def test_reconnected_observer_updates_the_cli_database(rig, tmp_path):
+    from fwd.cli import main
+
+    db = tmp_path / "state.db"
+    store = SQLiteRepositoryStore(db)
+    async with store.transaction() as repo:
+        await repo.save_source_config(rig.channel)
+    bindings = main.SourceBindings(store, main.SQLiteMaintenanceStore(db), AsyncMock(), rig.media, AsyncMock())
+    rig.parser.open_chat.side_effect = [async_api.TimeoutError("navigation timeout"), None]
+    await rig.start(recovery=bindings)
+    status = await main._status(main.Settings(db, {}, main.Deployment()), None, 10)
+    assert status["sources"][0]["session_status"] == ONLINE
+    async with open_database(db) as conn:
+        events = await conn.execute_fetchall(
+            "SELECT to_status, reason FROM channel_session_events WHERE source_id=? ORDER BY rowid",
+            (rig.channel.source_id,),
+        )
+    assert [tuple(event) for event in events] == [(RECONNECT, "browser_timeout"), (ONLINE, "live_ready")]
+
+
+@pytest.mark.parametrize("manual_recovery", [False, True])
+async def test_live_delivery_heals_status_without_restarting_the_observer(rig, tmp_path, manual_recovery):
+    from fwd.cli import main
+
+    db = tmp_path / "state.db"
+    store = (await configure(rig, db)).store
+    ingest = IngestionService(store, record_skip=Mock(), clock_ms=lambda: rig.clock)
+    rig.callbacks.on_message.side_effect = ingest.on_message
+    bindings = main.SourceBindings(store, main.SQLiteMaintenanceStore(db), AsyncMock(), rig.media, AsyncMock())
+    change = bindings.session_changed
+    online_attempts = 0
+
+    async def fail_first_online(event):
+        nonlocal online_attempts
+        if event.to_status == ONLINE:
+            online_attempts += 1
+            if online_attempts == 1:
+                raise OSError("temporary database error")
+        await change(event)
+
+    bindings.session_changed = AsyncMock(side_effect=fail_first_online)
+    rig.parser.open_chat.side_effect = [async_api.TimeoutError("navigation timeout"), None]
+    observer = Observer()
+    observer.events.append(row("first", stamp=rig.clock))
+    next_batch, live = asyncio.Event(), asyncio.Event()
+
+    async def poll():
+        if not observer.polls:
+            return await original_poll()
+        live.set()
+        await next_batch.wait()
+        return await original_poll()
+
+    original_poll = observer.poll
+    observer.poll = poll
+    rig.parser.observe = AsyncMock(return_value=observer)
+    await rig.start(recovery=bindings)
+    await live.wait()
+    settings = main.Settings(db, {}, main.Deployment())
+    assert (await main._status(settings, None, 10))["sources"][0]["session_status"] == RECONNECT
+    if manual_recovery:
+        await main._recover_session(settings, rig.channel.source_id, None)
+    observer.events.append(row("second", stamp=rig.clock))
+    next_batch.set()
+    await until(lambda: online_attempts >= 2 and rig.sources[0]._online)
+    assert (await main._status(settings, None, 10))["sources"][0]["session_status"] == ONLINE
+    assert [call.args[0].native_msg_id for call in rig.callbacks.on_message.await_args_list] == ["first", "second"]
+    sender = AsyncMock()
+    sender.capabilities = SenderCapabilities(
+        supports_single_bubble_mixed=False, supports_image_upload=False,
+        supports_recall=False, supports_inline_edit=False,
+    )
+    sender.send.return_value = "remote"
+    await Dispatcher(
+        store, resolve_sender=lambda target: sender,
+        alerts=bindings.alerts, clock_ms=lambda: rig.clock,
+    ).dispatch_due()
+    assert {call.args[1].native_msg_id for call in sender.send.await_args_list} == {"first", "second"}
+    assert len(rig.sessions) == 2 and not observer.close.called
+    async with open_database(db) as conn:
+        events = await conn.execute_fetchall(
+            "SELECT to_status FROM channel_session_events WHERE source_id=? ORDER BY rowid",
+            (rig.channel.source_id,),
+        )
+    assert [event[0] for event in events] == ([RECONNECT, ONLINE, ONLINE] if manual_recovery else [RECONNECT, ONLINE])
+
+
+@pytest.mark.parametrize("replace_page", [True, False])
+async def test_open_chat_retries_target_closed_or_replaced_frame(rig, monkeypatch, replace_page):
+    home = "https://tenant.feishu.cn/next/messenger/"
+    parser = protocol.PlaywrightFeishuPageProtocol(home)
+
+    def page():
+        value = Mock(spec=async_api.Page, url=home, goto=AsyncMock(return_value=Mock(status=200)),
+                     is_closed=Mock(return_value=False))
+        value.wait_for_load_state = AsyncMock()
+        value.locator.return_value.is_visible = AsyncMock(return_value=False)
+        shell = value.locator.return_value.filter.return_value
+        shell.count = AsyncMock(return_value=1)
+        shell.or_.return_value.first.wait_for = AsyncMock()
+        return value
+
+    first = page()
+    latest = page() if replace_page else first
+    context = Mock(pages=[first])
+    first.context = latest.context = context
+    initial_wait = first.locator.return_value.filter.return_value.or_.return_value.first.wait_for
+
+    async def transition(*args, **kwargs):
+        initial_wait.side_effect = None
+        if replace_page:
+            first.is_closed.return_value = True
+            context.pages = [latest]
+            raise TargetClosedError("Locator.wait_for: Target page, context or browser has been closed")
+        raise async_api.Error("Execution context was destroyed, most likely because of a navigation")
+
+    initial_wait.side_effect = transition
+    select = AsyncMock()
+    monkeypatch.setattr(protocol, "select_chat", select)
+    monkeypatch.setattr(protocol, "inspect_chat", AsyncMock(return_value={"login": False, "account": "123", "scroll": False}))
+    rig.parser.open_chat = parser.open_chat
+    rig.channel = replace(rig.channel, target_endpoint="1" * 19)
+    rig.page = first
+    fixture_observe = rig.parser.observe
+    rig.parser.observe = AsyncMock(side_effect=fixture_observe)
+    await rig.start()
+    select.assert_awaited_once_with(latest, "1" * 19)
+    rig.parser.observe.assert_awaited_once_with(latest)
+    latest.wait_for_load_state.assert_awaited_once_with("domcontentloaded")
+    first.goto.assert_awaited_once()
+    assert len(rig.sessions) == 1 and rig.statuses == [ONLINE]
+
+
+async def test_messenger_redirect_reuses_only_a_trusted_landing(monkeypatch):
+    original = "https://old.feishu.cn/next/messenger/"
+    actual = "https://new.feishu.cn/next/messenger/"
+    parser = protocol.PlaywrightFeishuPageProtocol(original)
+    page = Mock(url=actual + "?from=login", goto=AsyncMock(return_value=Mock(status=200)))
+    page.locator.return_value.is_visible = AsyncMock(return_value=False)
+    shell = page.locator.return_value.filter.return_value
+    shell.count = AsyncMock(return_value=1)
+    shell.or_.return_value.first.wait_for = AsyncMock()
+    monkeypatch.setattr(protocol, "select_chat", AsyncMock())
+    monkeypatch.setattr(protocol, "inspect_chat", AsyncMock(return_value={
+        "login": False, "account": "123", "scroll": False,
+    }))
+    for url in (original, actual):
+        await parser.open_chat(page, "1" * 19)
+        page.goto.assert_awaited_with(url, wait_until="domcontentloaded")
+    page.url = "https://example.org/next/messenger/"
+    with pytest.raises(web.SourceError, match="invalid_feishu_redirect"):
+        await parser.open_chat(page, "1" * 19)
+    page.url = actual
+    shell.count.return_value = 0
+    page.get_by_text.return_value.filter.return_value.count = AsyncMock(return_value=1)
+    with pytest.raises(web.SourceError, match="feishu_page_not_found"):
+        await parser.open_chat(page, "1" * 19)
+    page.goto.return_value = Mock(status=404)
+    with pytest.raises(web.SourceError, match="feishu_page_not_found"):
+        await parser.open_chat(page, "1" * 19)
 
 
 class Gone(Exception):
@@ -603,6 +878,9 @@ class Process:
 
     def is_running(self):
         return True
+
+    def status(self):
+        return "running"
 
 
 async def test_default_driver_root_and_rss(rig, monkeypatch, tmp_path):
@@ -686,6 +964,71 @@ async def test_default_probe_ambiguous_root_and_permissions(monkeypatch, tmp_pat
         await web.PsutilMemoryProbe().rss(web.RootProcess(1, 1))
     assert exc.value.__cause__ is exc.value.__context__ is None
     assert SECRET not in repr(exc.value)
+
+
+async def test_linux_memory_probe_counts_shared_pages_proportionally(monkeypatch):
+    root = Process(10, [], 600_000_000)
+    child = Process(11, [], 400_000_000)
+    root.descendants = [child, child]
+    root.memory_full_info = lambda: SimpleNamespace(pss=450_000_000)
+    child.memory_full_info = lambda: SimpleNamespace(pss=250_000_000)
+    monkeypatch.setattr(web, "sys", SimpleNamespace(platform="linux"))
+    monkeypatch.setattr(web, "_psutil", SimpleNamespace(Process=lambda _: root, NoSuchProcess=Gone))
+    assert await web.PsutilMemoryProbe().rss(web.RootProcess(10, 10)) == 700_000_000
+    child.memory_full_info = lambda: SimpleNamespace()
+    assert await web.PsutilMemoryProbe().rss(web.RootProcess(10, 10)) == 1_000_000_000
+
+
+async def test_driver_stop_drains_eof_and_waits_for_remaining_chromium_child(monkeypatch, tmp_path):
+    stopped, retrieved = asyncio.Event(), asyncio.Event()
+
+    class DriverError(asyncio.Future):
+        def exception(self):
+            retrieved.set()
+            return super().exception()
+
+    failure = DriverError()
+    root, child = Process(10, [], 10), Process(11, [], 10)
+    root.descendants = [child]
+    processes = {10: root, 11: child}
+
+    def process(pid):
+        if pid not in processes:
+            raise Gone()
+        return processes[pid]
+
+    async def close_context():
+        processes.pop(10)
+
+    async def stop_driver():
+        failure.set_exception(Exception("Connection closed while reading from the driver"))
+        stopped.set()
+
+    context = SimpleNamespace(close=close_context)
+    driver = SimpleNamespace(
+        chromium=SimpleNamespace(launch_persistent_context=AsyncMock(return_value=context)),
+        stop=stop_driver,
+    )
+    manager = SimpleNamespace(
+        start=AsyncMock(return_value=driver),
+        _client=SimpleNamespace(_transport=SimpleNamespace(on_error_future=failure)),
+    )
+    monkeypatch.setattr(async_api, "async_playwright", lambda: manager)
+    monkeypatch.setattr(web, "_psutil", SimpleNamespace(Process=process, NoSuchProcess=Gone))
+    monkeypatch.setattr(web, "_find_root", lambda *_: web.RootProcess(10, 10))
+    session = web.PlaywrightSession(tmp_path)
+    await session.start()
+    close = asyncio.create_task(session.close())
+    try:
+        await stopped.wait()
+        await retrieved.wait()
+        assert not close.done()
+        processes.pop(11)
+        assert await asyncio.wait_for(close, 2)
+    finally:
+        if not close.done():
+            close.cancel()
+            await asyncio.gather(close, return_exceptions=True)
 
 
 def png():
