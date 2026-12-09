@@ -142,6 +142,67 @@ def save_cold(page, version):
     expect(page.locator("#cold-version")).to_have_text(f"配置版本 {version}")
 
 
+def test_cold_console_can_save_an_empty_configuration(tmp_path, port, page):
+    (tmp_path / ".env").write_text(
+        "FEISHU_DELIVERY_TARGET_ID=reserved\n"
+        "FEISHU_DELIVERY_WEBHOOK_URL=https://example.test/reserved\n",
+        encoding="utf-8",
+    )
+    with serve(tmp_path, port, cold=True) as (url, _):
+        page.goto(url)
+        save_cold(page, 1)
+
+    assert yaml.safe_load((tmp_path / "rules.yaml").read_bytes()) == {
+        "customers": [], "sources": [], "rules": [],
+    }
+    snapshot = applied_rules(tmp_path / "forwarder.db")
+    assert (snapshot.customers, snapshot.sources, snapshot.rules) == ((), (), ())
+
+
+def test_cold_console_deletes_only_unreferenced_customers_and_shows_one_error(tmp_path, port, page):
+    seed_rules(tmp_path)
+    path = tmp_path / "rules.yaml"
+    rules = yaml.safe_load(path.read_bytes())
+    rules["customers"].append({"customer_id": "idle", "customer_name": "闲置客户", "status": "ENABLED"})
+    path.write_text(yaml.safe_dump(rules), encoding="utf-8")
+    original = path.read_bytes()
+
+    with serve(tmp_path, port, cold=True) as (url, _):
+        page.goto(url)
+        page.get_by_text("客户、采集源与账号高级管理", exact=True).click()
+        referenced = page.get_by_role("button", name="删除客户 Fixture")
+        referenced.click()
+        expect(page.locator("#config-error")).to_contain_text("请先删除该客户的关联线路")
+        expect(referenced).to_be_visible()
+
+        idle = page.get_by_role("button", name="删除客户 闲置客户")
+        idle.click()
+        expect(idle).to_have_count(0)
+        assert path.read_bytes() == original
+
+        line = page.locator(".cold-line")
+        line.get_by_role("button", name="编辑").click()
+        wizard = page.get_by_role("dialog", name="编辑线路")
+        wizard_next(wizard)
+        wizard.get_by_label("目标别名").fill("unbound")
+        wizard_next(wizard)
+        wizard.get_by_role("button", name="完成编辑").click()
+        page.get_by_role("button", name="保存并生效").click()
+        expect(page.locator("#config-error")).to_contain_text("Missing webhook target binding")
+        expect(page.get_by_role("alert")).to_have_count(1)
+        expect(page.locator("#config-toast")).to_be_hidden()
+        assert path.read_bytes() == original
+
+        line.get_by_role("button", name="编辑").click()
+        wizard_next(wizard)
+        wizard.get_by_label("目标别名").fill("hook")
+        wizard_next(wizard)
+        wizard.get_by_role("button", name="完成编辑").click()
+        save_cold(page, 1)
+
+    assert [customer["customer_id"] for customer in yaml.safe_load(path.read_bytes())["customers"]] == ["demo"]
+
+
 def test_cold_console_bulk_create_reuses_source_and_cleans_up_only_idle_sources(tmp_path, port, page):
     seed_rules(tmp_path)
     path = tmp_path / "rules.yaml"

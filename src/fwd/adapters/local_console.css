@@ -56,7 +56,7 @@ main.wrap { padding-bottom: 40px; }
 .neutral { color: #445364; background: #edf0f4; }
 .good { color: #206046; background: #e6f3ec; }
 .caution { color: #7b4b08; background: #fff1d7; }
-.bad, .config-toast.is-error, .config-alert { color: #8b2428; background: #fff0f0; }
+.bad, .config-alert { color: #8b2428; background: #fff0f0; }
 .bad-ink, .failure, .error, .critical { color: var(--danger); }
 .action-btn, .config-add, .config-delete {
   background: white; border: 1px solid #b7c2d0; border-radius: 4px; padding: 5px 12px; min-height: 32px; font-weight: 550;
@@ -71,7 +71,7 @@ main.wrap { padding-bottom: 40px; }
 .action-btn[aria-busy="true"], .action-btn.is-loading { cursor: wait; }
 .action-btn[aria-busy="true"]::after { content: "…"; }
 .notice, .config-toast { margin-top: 12px; padding: 9px 14px; border: 1px solid var(--line); border-radius: 4px; background: var(--accent-bg); }
-.config-alert, .config-toast.is-error { background: #fff0f0; border-color: #dca6a8; }
+.config-alert { background: #fff0f0; border-color: #dca6a8; }
 .config-alert strong { margin-right: 8px; }
 .config-toast { background: #e9f5ed; color: #205c3d; }
 input:not([type="checkbox"]), textarea, select { color: var(--ink); border: 1px solid #acb9c8; border-radius: 4px; background: white; padding: 5px 8px; min-height: 32px; max-width: 100%; }

@@ -368,24 +368,23 @@ function configError(message = "", title = "保存失败") {
   alert.replaceChildren();
   alert.hidden = !message;
   if (!message) return;
+  clearTimeout(configState.toast);
+  byId("config-toast").hidden = true;
   alert.append(element("strong", title), element("span", message));
   alert.scrollIntoView({block: "nearest"});
 }
 
-function configToast(message, tone = "good") {
+function configToast(message) {
   const toast = byId("config-toast");
   clearTimeout(configState.toast);
   toast.textContent = message;
-  toast.classList.toggle("is-error", tone === "error");
-  toast.setAttribute("role", tone === "error" ? "alert" : "status");
   toast.hidden = false;
-  configState.toast = setTimeout(() => { toast.hidden = true; }, tone === "error" ? 6500 : 3600);
+  configState.toast = setTimeout(() => { toast.hidden = true; }, 3600);
 }
 
 function failConfig(error) {
   const title = errorTitles[error.code] || "操作失败";
   configError(error.message, title);
-  configToast(title + "：" + error.message, "error");
 }
 
 async function configRequest(path, body, token, timeout = 12000) {
@@ -502,6 +501,8 @@ const coldDraft = () => configState.drafts.rules;
 const deployment = () => configState.model.deployment.data || {};
 const coldEditable = () => Boolean(inColdMode() && configState.model.rules.editable &&
   !configState.model.cold_locked && !configState.busy && !chatPicker.loading);
+const canSaveCold = () => coldEditable() &&
+  (configState.dirty.has("rules") || coldDraft().rules?.length === 0);
 const isEnabled = row => Boolean(row && row.status !== "DISABLED");
 
 function rememberChatNames(chats) {
@@ -600,7 +601,7 @@ function updateColdControls() {
   const save = byId("cold-save");
   const dirty = configState.dirty.has("rules");
   save.classList.toggle("primary-btn", dirty);
-  save.disabled = !coldEditable() || !dirty;
+  save.disabled = !canSaveCold();
   markBusy(save, configState.pending === "save");
   byId("cold-new").disabled = !coldEditable();
   byId("cold-dirty").hidden = !dirty;
@@ -673,18 +674,32 @@ function coldManagement(draft) {
     return node;
   };
   const used = new Set(draft.rules.map(rule => rule.source_id));
-  const customers = draft.customers.map(customer => row(customer.customer_name, customer.customer_id,
-    coldSwitch(isEnabled(customer), isEnabled(customer) ? "已启用" : "已停用", customer.customer_name + " 客户启用", on => {
-      if (!on && !window.confirm("停用此客户及其所有线路？重新启用客户后，可按需启用线路。")) {
-        renderCold();
+  const customers = draft.customers.map(customer => {
+    const controls = element("div", undefined, "actions");
+    const remove = coldButton("删除", () => {
+      if (!coldEditable()) return;
+      if (draft.rules.some(rule => rule.customer_id === customer.customer_id)) {
+        configError("请先删除该客户的关联线路。", "无法删除客户");
         return;
       }
-      customer.status = on ? "ENABLED" : "DISABLED";
-      if (!on) for (const rule of draft.rules) {
-        if (rule.customer_id === customer.customer_id) rule.status = "DISABLED";
-      }
+      draft.customers = draft.customers.filter(item => item !== customer);
       coldChanged();
-    })));
+    }, "danger");
+    remove.setAttribute("aria-label", "删除客户 " + customer.customer_name);
+    controls.append(coldSwitch(isEnabled(customer), isEnabled(customer) ? "已启用" : "已停用",
+      customer.customer_name + " 客户启用", on => {
+        if (!on && !window.confirm("停用此客户及其所有线路？重新启用客户后，可按需启用线路。")) {
+          renderCold();
+          return;
+        }
+        customer.status = on ? "ENABLED" : "DISABLED";
+        if (!on) for (const rule of draft.rules) {
+          if (rule.customer_id === customer.customer_id) rule.status = "DISABLED";
+        }
+        coldChanged();
+      }), remove);
+    return row(customer.customer_name, customer.customer_id, controls);
+  });
   const sources = draft.sources.map(source => {
     const active = used.has(source.source_id);
     const remove = !active && coldButton("移除", () => {
@@ -1726,7 +1741,7 @@ async function changeConfig(action) {
   if (configState.busy || !configState.model) return;
   const {model, tab} = configState;
   const cold = inColdMode();
-  if (cold && (action !== "save" || !coldEditable() || !configState.dirty.has("rules"))) return;
+  if (cold && (action !== "save" || !canSaveCold())) return;
   const restarting = action === "restart" || action === "save-restart";
   const saving = action === "save" || action === "save-restart";
   if (restarting && !window.confirm(action === "save-restart"
@@ -1737,7 +1752,6 @@ async function changeConfig(action) {
     const problem = precheck(tab);
     if (problem) {
       configError(problem.message, "表单预检未通过，尚未提交");
-      configToast("请先修正：" + problem.message, "error");
       highlightInvalid(problem.path);
       return;
     }
@@ -1745,7 +1759,6 @@ async function changeConfig(action) {
       payload = configData(tab);
     } catch (error) {
       configError(error.message, "表单预检未通过，尚未提交");
-      configToast("请先修正：" + error.message, "error");
       return;
     }
   }
