@@ -376,17 +376,24 @@ function configError(message = "", title = "保存失败") {
   alert.scrollIntoView({block: "nearest"});
 }
 
-function configToast(message) {
+function configToast(message, tone = "good") {
   const toast = byId("config-toast");
+  const isError = tone === "error";
   clearTimeout(configState.toast);
   toast.textContent = message;
+  toast.classList.toggle("is-error", isError);
+  toast.setAttribute("role", isError ? "alert" : "status");
   toast.hidden = false;
-  configState.toast = setTimeout(() => { toast.hidden = true; }, 3600);
+  configState.toast = setTimeout(() => { toast.hidden = true; }, isError ? 6500 : 3600);
 }
 
 function failConfig(error) {
   const title = errorTitles[error.code] || "操作失败";
-  configError(error.message, title);
+  if (inColdMode() || error.code) {
+    configError(error.message, title);
+  } else {
+    configToast(title + "：" + error.message, "error");
+  }
 }
 
 async function configRequest(path, body, token, timeout = 12000) {
@@ -1087,7 +1094,7 @@ function webhookFields(target) {
     const alias = wizardInput("目标别名", target.alias, value => { target.alias = value; wizardError(); },
       {placeholder: "例如 webhook_demo"});
     const url = wizardInput("Webhook 地址", target.url, value => { target.url = value; wizardError(); },
-      {placeholder: "https://open.feishu.cn/open-apis/bot/v2/hook/…", secret: true});
+      {placeholder: "从飞书群自定义机器人设置中复制", secret: true});
     const chat = wizardInput("目标群会话 ID", target.conversationId, value => {
       target.conversationId = value;
       if (select) select.value = value;

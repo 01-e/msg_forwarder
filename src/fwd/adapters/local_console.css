@@ -74,6 +74,7 @@ main.wrap { padding-bottom: 40px; }
 .config-alert { background: #fff0f0; border-color: #dca6a8; }
 .config-alert strong { margin-right: 8px; }
 .config-toast { background: #e9f5ed; color: #205c3d; }
+.config-toast.is-error { background: #fff0f0; border-color: #dca6a8; color: #8b2428; }
 input:not([type="checkbox"]), textarea, select { color: var(--ink); border: 1px solid #acb9c8; border-radius: 4px; background: white; padding: 5px 8px; min-height: 32px; max-width: 100%; }
 input::placeholder, textarea::placeholder { color: #637080; }
 textarea { resize: vertical; min-height: 56px; }

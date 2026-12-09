@@ -473,6 +473,35 @@ def test_empty_console_layout_optional_environment_and_rule_application(tmp_path
         assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
 
 
+@pytest.mark.parametrize("cold", [False, True], ids=["standalone", "cold"])
+def test_config_reload_reports_one_error_and_recovers(tmp_path, port, page, cold):
+    seed_rules(tmp_path)
+    with serve(tmp_path, port, cold=cold) as (url, _):
+        page.goto(url)
+        if cold:
+            page.get_by_text("客户、采集源与账号高级管理", exact=True).click()
+        reload_button = page.locator("#cold-reload" if cold else "#config-reload")
+        expect(reload_button).to_be_enabled()
+        page.route("**/api/config", lambda route: route.fulfill(
+            status=503, json={"error": "暂时无法读取配置"},
+        ))
+        reload_button.click()
+
+        alert = page.locator("#config-error")
+        toast = page.locator("#config-toast")
+        expect(page.get_by_role("alert")).to_have_count(1)
+        expect(alert if cold else toast).to_contain_text("暂时无法读取配置")
+        expect(toast if cold else alert).to_be_hidden()
+        if not cold:
+            expect(toast).to_have_class("config-toast is-error")
+
+        page.unroute("**/api/config")
+        reload_button.click()
+        expect(toast).to_contain_text("已重新读取磁盘配置")
+        expect(toast).to_have_attribute("role", "status")
+        expect(toast).to_have_class("config-toast")
+
+
 def test_rule_crud_and_stale_file_keep_the_draft(tmp_path, port, page):
     seed_rules(tmp_path)
     path = tmp_path / "rules.yaml"
