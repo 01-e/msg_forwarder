@@ -2,8 +2,8 @@
 
 import os
 import sys
-from collections.abc import Iterator
-from contextlib import contextmanager
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from stat import S_ISREG
 from tempfile import NamedTemporaryFile
@@ -109,3 +109,35 @@ def replace_config(
                 return
             _atomic_replace(backup, previous)
         _atomic_replace(path, content)
+
+
+def apply_config_files(
+    updates: Sequence[tuple[Path, bytes | None, bytes]], apply: Callable[[], int]
+) -> int:
+    """Publish validated files, then restore them if activation fails."""
+    with ExitStack() as locks:
+        for path, _, _ in sorted(updates, key=lambda item: item[0]):
+            locks.enter_context(file_lock(path.with_name(path.name + ".lock")))
+        for path, before, _ in updates:
+            if private_bytes(path) != before:
+                raise FileChanged("Configuration changed after validation")
+            backup = path.with_name(path.name + ".bak")
+            if backup.is_symlink() or (backup.exists() and not backup.is_file()):
+                raise OSError("Expected a regular backup file")
+        written: list[tuple[Path, bytes | None]] = []
+        try:
+            for path, before, after in updates:
+                if before == after:
+                    continue
+                if before is not None:
+                    _atomic_replace(path.with_name(path.name + ".bak"), before)
+                _atomic_replace(path, after)
+                written.append((path, before))
+            return apply()
+        except BaseException:
+            for path, before in reversed(written):
+                if before is None:
+                    path.unlink()
+                else:
+                    _atomic_replace(path, before)
+            raise

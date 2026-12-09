@@ -5,8 +5,10 @@ import hmac
 import re
 import secrets
 import sqlite3
-from collections.abc import Callable, Mapping
-from contextlib import AbstractContextManager, ExitStack
+import subprocess
+import sys
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import AbstractContextManager, ExitStack, contextmanager
 from dataclasses import dataclass
 from http import HTTPStatus
 from importlib import import_module
@@ -17,6 +19,7 @@ from urllib.parse import unquote, urlsplit
 from fwd.adapters.config_files import (
     FileChanged,
     LockUnavailable,
+    apply_config_files,
     engine_lock,
     file_lock,
     private_bytes,
@@ -24,7 +27,9 @@ from fwd.adapters.config_files import (
 )
 from fwd.adapters.console_snapshot import _redactor, applied_rules
 from fwd.adapters.db.sqlite_repos import SQLiteRepositoryStore
+from fwd.adapters.feishu_dom import native_id
 from fwd.application.config_service import ConfigError, ConfigService, ConfigSnapshot
+from fwd.cli import feishu_chats
 from fwd.cli.console_env import (
     ENV_FIELDS,
     FIXED_FIELDS,
@@ -53,6 +58,7 @@ _LIMIT = 1024 * 1024
 _URL = re.compile(r"(?:https?|wss?)://", re.I)
 _SECTIONS = ("deployment", "rules", "env")
 _WEBHOOK_FIELDS = ("webhook_url", "secret")
+_COLD_LOCK_MESSAGE = "运行中（只读锁定）。请先在终端执行 sudo systemctl stop fwd。"
 _PROCESS_SECRET = re.compile(
     r"secret|token|password|passwd|cookie|webhook|(?:^|_)key", re.I
 )
@@ -83,6 +89,20 @@ def _bad_request() -> ConsoleConfigError:
     return ConsoleConfigError(
         HTTPStatus.BAD_REQUEST, "bad_request", "Unexpected request fields"
     )
+
+
+def _service_active() -> bool:
+    if not sys.platform.startswith("linux"):
+        return False
+    try:
+        result = subprocess.run(
+            ["systemctl", "is-active", "fwd.service"], capture_output=True, timeout=2, check=False,
+        )
+    except FileNotFoundError:
+        return False
+    except (OSError, subprocess.TimeoutExpired):
+        return True
+    return result.stdout.strip() in {b"active", b"reloading", b"activating", b"deactivating", b"refreshing"}
 
 
 def _text(data: bytes | None) -> str:
@@ -195,6 +215,7 @@ class ConsoleConfiguration:
         overrides: Mapping[str, str],
         build: _Build,
         restart: Callable[[RestartPlan], None] | None = None,
+        cold: bool = False,
     ) -> None:
         self.origin = origin
         self.token = secrets.token_urlsafe(24)
@@ -215,6 +236,7 @@ class ConsoleConfiguration:
         self._overrides = dict(overrides)
         self._build = build
         self._restart = restart
+        self._cold = cold
         self._busy = False
         self._restart_error = False
         self._parser = ConfigService(SQLiteRepositoryStore(db), parse_config_yaml)
@@ -324,29 +346,31 @@ class ConsoleConfiguration:
                 "secret": secret or unsafe,
                 **(_mask_field(value) if secret or unsafe else {"value": value}),
             }
+        locked = self._cold and self._cold_locked()
         return {
             "token": self.token,
-            "mode": "companion" if self._restart else "standalone",
+            "mode": "cold" if self._cold else "companion" if self._restart else "standalone",
+            **({"cold_locked": locked} if self._cold else {}),
             "restart_available": self._restart is not None and not self._legacy,
             "restart_error": "Configuration apply failed after shutdown; the preceding engine was restored."
             if self._restart_error
             else None,
             "deployment": {
-                "editable": deployment_issue is None,
+                "editable": deployment_issue is None and not locked,
                 "revision": revisions["deployment"],
                 "data": deployment if deployment_issue is None else None,
                 "protected": protected_hooks if deployment_issue is None else [],
                 "error": deployment_issue,
             },
             "rules": {
-                "editable": rules_issue is None,
+                "editable": rules_issue is None and not locked,
                 "revision": revisions["rules"],
                 "data": rules if rules_issue is None else None,
                 "protected": protected_endpoints if rules_issue is None else [],
                 "error": rules_issue,
             },
             "env": {
-                "editable": env_issue is None,
+                "editable": env_issue is None and not locked,
                 "revision": revisions["env"],
                 "fields": fields,
                 "error": env_issue,
@@ -388,6 +412,103 @@ class ConsoleConfiguration:
     def _scene_lock(self) -> AbstractContextManager[None]:
         # Issued only after input validation. All cooperating editors share it.
         return file_lock(self._root / ".fwd-console.lock")
+
+    @contextmanager
+    def _cold_lease(self) -> Iterator[None]:
+        with ExitStack() as custody:
+            try:
+                custody.enter_context(file_lock(engine_lock(self._db)))
+            except LockUnavailable:
+                raise _conflict("engine_running", _COLD_LOCK_MESSAGE) from None
+            if _service_active():
+                raise _conflict("engine_running", _COLD_LOCK_MESSAGE)
+            yield
+
+    def _cold_locked(self) -> bool:
+        try:
+            if not engine_lock(self._db).exists():
+                return _service_active()
+            with self._cold_lease():
+                return False
+        except (ConsoleConfigError, OSError):
+            return True
+
+    def _configured_chats(self, profile: Path, files: Mapping[str, bytes | None]) -> list[dict[str, str]]:
+        deployment = self._deployment_doc(files)
+        rules = self._rules_doc(files)
+        accounts = deployment.get("real_accounts", {})
+        env = self._environment(files)
+        redact = _redactor(env, _literal_secrets(env, deployment))
+        labels = {
+            row["target_endpoint"]: row["source_id"] for row in rules["sources"]
+            if row["source_type"] == "FEISHU_CHAT" and native_id(row["target_endpoint"])
+            and (self._root / row.get("auth_profile_path", "")).resolve() == profile
+        }
+        for row in deployment.get("conversations", []):
+            account = accounts.get(row["sender_account_id"])
+            if account and (self._root / account["user_data_dir"]).resolve() == profile:
+                labels.setdefault(row["conversation_id"], row["target_id"])
+        return [
+            {"chat_id": chat_id, "name": redact(label), "chat_type": "unknown"}
+            for chat_id, label in labels.items()
+        ]
+
+    def _cold_chats(self, body: dict[str, object], files: dict[str, bytes | None]) -> ConfigReply:
+        if set(body) != {"profile"} or not isinstance(body["profile"], str) or not body["profile"].strip():
+            raise _bad_request()
+        profile = (self._root / body["profile"]).resolve()
+        deployment = self._deployment_doc(files)
+        env = self._environment(files)
+        redact = _redactor(env, _literal_secrets(env, deployment))
+        accounts = [
+            name for name, account in deployment.get("real_accounts", {}).items()
+            if (self._root / account["user_data_dir"]).resolve() == profile and redact(name) == name
+        ]
+        try:
+            with self._cold_lease():
+                home = deployment.get("feishu_home_url") or env.get("FEISHU_WEB_HOME_URL")
+                chats = asyncio.run(feishu_chats.read_visible(profile, home))
+        except ConsoleConfigError as exc:
+            if exc.code != "engine_running":
+                raise
+            return ConfigReply(HTTPStatus.OK, {
+                "scope": "configured", "accounts": accounts, "chats": self._configured_chats(profile, files),
+            })
+        return ConfigReply(HTTPStatus.OK, {
+            "scope": "visible", "accounts": accounts,
+            "chats": [{**chat, "name": redact(chat["name"])} for chat in chats],
+        })
+
+    def _cold_save(self, body: dict[str, object], files: dict[str, bytes | None]) -> ConfigReply:
+        rules, bindings = body.get("data"), body.get("bindings", [])
+        if set(body) - {"revisions", "data", "bindings"} or not isinstance(rules, dict) or not isinstance(bindings, list):
+            raise _bad_request()
+        self._verify(body.get("revisions"), self._revisions(files))
+        with self._scene_lock(), self._cold_lease():
+            self._verify(self._files(), files)
+            _merge_source_endpoints(rules, self._rules_doc(files))
+            check_rules(rules)
+            text = _yaml(rules)
+            path = self._paths["rules"]
+            assert path is not None
+            updates = [(path, files["rules"], text.encode("utf-8"))]
+            proposed = dict(files)
+            if bindings:
+                deployment_path = self._paths["deployment"]
+                if deployment_path is None:
+                    raise FieldError("新增真人号目标群前，请先配置 deployment.yaml")
+                deployment = self._deployment_doc(files)
+                deployment["conversations"] = deployment.get("conversations", []) + bindings
+                check_deployment(deployment)
+                proposed["deployment"] = encoded = _yaml(deployment).encode("utf-8")
+                updates.append((deployment_path, files["deployment"], encoded))
+            if len({path.resolve() for path, _, _ in updates}) != len(updates):
+                raise FieldError("rules.yaml 与 deployment.yaml 必须使用不同文件")
+            if any(len(content) > _LIMIT for _, _, content in updates):
+                raise FieldError("配置超过 1 MiB")
+            candidate = self._candidate(proposed, text)
+            version = apply_config_files(updates, lambda: asyncio.run(candidate.rules.apply(text)))
+        return ConfigReply(HTTPStatus.OK, {"saved": True, "applied": True, "version": version})
 
     def _save(
         self, name: str, body: dict[str, object], files: dict[str, bytes | None]
@@ -493,6 +614,14 @@ class ConsoleConfiguration:
             raise _conflict("restart_pending", "A restart is already in progress.")
         try:
             files = self._files()
+            if self._cold:
+                if path == "/api/config/save-apply":
+                    return self._cold_save(body, files)
+                if path == "/api/config/chats":
+                    return self._cold_chats(body, files)
+                raise _bad_request()
+            if path in ("/api/config/save-apply", "/api/config/chats"):
+                raise _bad_request()
             if path == "/api/control/restart":
                 return self._apply(body, files, restart=True)
             name = path.rsplit("/", 1)[-1]
