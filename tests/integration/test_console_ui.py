@@ -159,6 +159,46 @@ def test_cold_console_can_save_an_empty_configuration(tmp_path, port, page):
     assert (snapshot.customers, snapshot.sources, snapshot.rules) == ((), (), ())
 
 
+def test_cold_console_creates_the_first_webhook_route_with_a_discovered_profile(tmp_path, port, page):
+    root = tmp_path / "config"
+    root.mkdir()
+    (tmp_path / "profiles" / "source").mkdir(parents=True)
+    (root / ".env").write_text(
+        "FWD_DEPLOYMENT=deployment.yaml\nFEISHU_WEB_HOME_URL=https://fixture.feishu.cn/next/messenger/\n",
+        encoding="utf-8",
+    )
+    (root / "deployment.yaml").write_text("{}\n", encoding="utf-8")
+    source = "1000000000000000001"
+    receiver = "1000000000000000002"
+    secret_url = "https://example.test/webhook-first-route-fixture"
+    stub_sidebar(page, {"../profiles/source": [(source, "源群")]})
+    with serve(root, port, cold=True) as (url, _):
+        page.goto(url)
+        page.get_by_role("button", name="新建转发线路").click()
+        wizard = page.get_by_role("dialog", name="新建转发线路")
+        expect(wizard.get_by_label("采集账号 Profile 路径")).to_have_value("../profiles/source")
+        wizard.get_by_role("button", name="拉取侧边栏群列表").click()
+        wizard.get_by_role("radio", name="源群 " + source).check()
+        wizard_next(wizard)
+        wizard.get_by_role("button", name="填写新 Webhook 地址").click()
+        wizard.get_by_label("目标别名").fill("webhook_01")
+        wizard.get_by_label("Webhook 地址").fill(secret_url)
+        wizard.get_by_label("目标群会话 ID").fill(receiver)
+        wizard_next(wizard)
+        wizard.get_by_role("button", name="新建客户").click()
+        wizard.get_by_label("客户名称").fill("首个客户")
+        wizard.get_by_role("button", name="添加线路").click()
+        with page.expect_request("**/api/config/save-apply") as request:
+            save_cold(page, 1)
+        assert request.value.post_data_json["webhooks"] == [{
+            "target_id": "webhook_01", "webhook_url": secret_url, "conversation_id": receiver,
+        }]
+    deployed = yaml.safe_load((root / "deployment.yaml").read_bytes())
+    assert deployed["webhooks"][0]["webhook_url"] == secret_url
+    assert deployed["target_conversations"][0]["conversation_id"] == receiver
+    assert yaml.safe_load((root / "rules.yaml").read_bytes())["rules"][0]["targets"][0]["target_id"] == "webhook_01"
+
+
 def test_cold_console_deletes_only_unreferenced_customers_and_shows_one_error(tmp_path, port, page):
     seed_rules(tmp_path)
     path = tmp_path / "rules.yaml"

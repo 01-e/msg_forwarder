@@ -322,6 +322,35 @@ real_accounts:
     assert "1000000000000000004" in deployment.read_text(encoding="utf-8")
 
 
+@pytest.mark.parametrize("deployment_exists", [True, False])
+def test_cold_first_line_applies_a_new_webhook_to_an_empty_configuration(tmp_path, deployment_exists):
+    (tmp_path / ".env").write_text(
+        "FWD_DEPLOYMENT=deployment.yaml\nFEISHU_WEB_HOME_URL=https://fixture.feishu.cn/next/messenger/\n",
+        encoding="utf-8",
+    )
+    deployment = tmp_path / "deployment.yaml"
+    if deployment_exists:
+        deployment.write_text("{}\n", encoding="utf-8")
+    configuration = editor(tmp_path, cold=True)
+    snapshot = get(configuration)
+    assert snapshot["rules"]["data"] == {"customers": [], "sources": [], "rules": []}
+    rules = yaml.safe_load(RULES)
+    rules["rules"][0]["targets"][0]["target_id"] = "webhook_01"
+    hook = {"target_id": "webhook_01", "webhook_url": "https://example.test/first-webhook-fixture",
+            "conversation_id": "1000000000000000009"}
+    status, result = send(configuration, "POST", "/api/config/save-apply",
+        {**cold_body(snapshot, rules), "webhooks": [hook]}, token=snapshot["token"])
+    assert status == 200 and result["version"] == 1
+    assert yaml.safe_load((tmp_path / "rules.yaml").read_bytes()) == rules
+    deployed = yaml.safe_load(deployment.read_bytes())
+    assert deployed["webhooks"] == [{"target_id": "webhook_01", "webhook_url": hook["webhook_url"]}]
+    assert deployed["target_conversations"] == [{"sender_type": "FEISHU_WEBHOOK",
+        "target_id": "webhook_01", "conversation_id": hook["conversation_id"]}]
+    assert applied_rules(tmp_path / "fwd.db").rules[0].targets[0].target_id == "webhook_01"
+    if os.name == "posix":
+        assert deployment.stat().st_mode & 0o777 == 0o600
+
+
 def test_cold_webhook_binding_is_applied_and_can_be_rotated_without_resupplying_identity(folder):
     configuration = editor(folder, cold=True)
     deployment = folder / "deployment.yaml"
