@@ -224,6 +224,34 @@ def test_config_ui_command_binds_only_to_loopback(folder, monkeypatch):
     assert len(served) == 1
 
 
+@pytest.mark.parametrize("problem", ["image", "loop"])
+def test_cold_batch_wizard_payload_is_rejected_as_a_unit(folder, problem):
+    configuration = editor(folder, cold=True)
+    snapshot = get(configuration)
+    path = folder / "rules.yaml"
+    original = path.read_bytes()
+    data = snapshot["rules"]["data"]
+    second_chat = "1000000000000000002" if problem == "loop" else "1000000000000000005"
+    for index, chat_id in enumerate(("1000000000000000004", second_chat)):
+        source_id = f"src_batch_{index}"
+        data["sources"].append({
+            "source_id": source_id, "source_type": "FEISHU_CHAT", "auth_profile_path": "profile",
+            "target_endpoint": chat_id,
+        })
+        data["rules"].append({
+            **data["rules"][0], "rule_id": f"rule_batch_{index}", "source_id": source_id,
+            "allow_image": problem == "image" and index == 1,
+        })
+    status, response = send(
+        configuration, "POST", "/api/config/save-apply", cold_body(snapshot, data), token=snapshot["token"]
+    )
+    assert status == 422
+    assert ("FEISHU_WEBHOOK" if problem == "image" else "环路") in response["error"]
+    assert path.read_bytes() == original
+    assert not path.with_suffix(".yaml.bak").exists()
+    assert not (folder / "fwd.db").exists()
+
+
 def test_cold_http_guards_save_and_applies_a_new_real_account_alias(folder):
     deployment = folder / "deployment.yaml"
     deployment.write_text(DEPLOYMENT + """

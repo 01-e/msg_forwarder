@@ -117,52 +117,167 @@ def field(page, path):
     return page.locator(f'[data-path="{path}"]')
 
 
-def test_cold_console_picker_applies_rules_and_respects_running_lock(tmp_path, port, page):
+def stub_sidebar(page, chats_by_profile):
+    def respond(route):
+        profile = route.request.post_data_json["profile"]
+        route.fulfill(json={
+            "scope": "visible",
+            "chats": [
+                {"chat_id": chat_id, "name": name, "chat_type": "unknown",
+                 "home_url": "https://fixture.feishu.cn/next/messenger/"}
+                for chat_id, name in chats_by_profile[profile]
+            ],
+        })
+
+    page.route("**/api/config/chats", respond)
+
+
+def wizard_next(wizard):
+    wizard.get_by_role("button", name="下一步").click()
+
+
+def save_cold(page, version):
+    page.get_by_role("button", name="保存并生效").click()
+    expect(page.locator("#config-toast")).to_contain_text("已保存并生效")
+    expect(page.locator("#cold-version")).to_have_text(f"配置版本 {version}")
+
+
+def test_cold_console_bulk_create_reuses_source_and_cleans_up_only_idle_sources(tmp_path, port, page):
+    seed_rules(tmp_path)
+    path = tmp_path / "rules.yaml"
+    baseline = path.read_bytes()
+    db = tmp_path / "forwarder.db"
+    first = "1000000000000000004"
+    second = "1000000000000000005"
+    stub_sidebar(page, {"profile": [(first, "源测试群呀"), (second, "备选测试群")]})
+    with serve(tmp_path, port, cold=True) as (url, _):
+        page.goto(url)
+        expect(page.locator("#cold-state")).to_have_text("已停服 · 可编辑")
+        expect(page.locator("#cold-advanced")).not_to_have_attribute("open", "")
+        expect(page.get_by_role("button", name="保存并生效")).to_be_disabled()
+        page.get_by_role("button", name="新建转发线路").click()
+        wizard = page.get_by_role("dialog", name="新建转发线路")
+        wizard.get_by_role("button", name="拉取侧边栏群列表").click()
+        wizard.get_by_role("checkbox", name="源测试群呀 " + first).check()
+        wizard.get_by_role("checkbox", name="备选测试群 " + second).check()
+        wizard_next(wizard)
+        wizard.get_by_label("目标别名").fill("hook")
+        expect(wizard.get_by_text("Webhook 仅支持纯文本")).to_be_visible()
+        images = wizard.get_by_role("checkbox", name="转发图片")
+        expect(images).to_be_disabled()
+        expect(images).not_to_be_checked()
+        wizard_next(wizard)
+        expect(wizard.get_by_label("归属客户")).to_have_value("demo")
+        wizard.get_by_label("包含关键词").fill("交付\n验收")
+        wizard.get_by_role("button", name="添加线路").click()
+
+        lines = page.locator(".cold-line")
+        expect(lines).to_have_count(3)
+        first_line = lines.filter(has_text="源测试群呀")
+        expect(first_line.locator("strong").first).to_have_text("源测试群呀")
+        expect(first_line.locator(".cold-id").first).to_contain_text(first)
+        expect(first_line).to_contain_text("包含 交付、验收 · 仅纯文本")
+        expect(page.locator("#cold-dirty")).to_be_visible()
+        assert path.read_bytes() == baseline
+        save_cold(page, 1)
+
+        applied = applied_rules(db)
+        source = next(source for source in applied.sources if source.target_endpoint == first)
+        assert source.source_id.startswith("src_") and source.auth_profile_path == "profile"
+        assert any(rule.source_id == source.source_id and rule.include_keywords == ("交付", "验收")
+                   and not rule.allow_image for rule in applied.rules)
+        assert path.with_suffix(".yaml.bak").read_bytes() == baseline
+        page.reload()
+        expect(first_line).to_have_count(1)
+
+        page.get_by_role("button", name="新建转发线路").click()
+        wizard.get_by_role("checkbox", name="源测试群呀 " + first).check()
+        wizard_next(wizard)
+        wizard.get_by_label("目标别名").fill("hook")
+        wizard_next(wizard)
+        wizard.get_by_role("button", name="添加线路").click()
+        save_cold(page, 2)
+        data = yaml.safe_load(path.read_bytes())
+        assert sum(rule["source_id"] == source.source_id for rule in data["rules"]) == 2
+        assert sum(row["target_endpoint"] == first for row in data["sources"]) == 1
+
+        dialogs = []
+        page.on("dialog", lambda dialog: dialogs.append(dialog.message))
+        first_line.first.get_by_role("button", name="删除").click()
+        assert len(dialogs) == 1
+        first_line.get_by_role("button", name="删除").click()
+        assert len(dialogs) == 3
+        assert "移除闲置采集源" in dialogs[-1]
+        save_cold(page, 3)
+        expect(lines).to_have_count(2)
+
+        data = yaml.safe_load(path.read_bytes())
+        assert all(row["target_endpoint"] != first for row in data["sources"])
+        assert all(rule["source_id"] != source.source_id for rule in data["rules"])
+        assert next(row for row in applied_rules(db).sources if row.source_id == source.source_id).status == "DISABLED"
+
+
+def test_cold_console_edits_mixed_destinations_and_locks_an_open_wizard(tmp_path, port, page):
     seed_rules(tmp_path)
     deployment = tmp_path / "deployment.yaml"
     deployment.write_text(DEPLOYMENT + """
 real_accounts:
   sender:
-    user_data_dir: profile
+    user_data_dir: sender-profile
     expected_account_id: "1000000000000000003"
 """, encoding="utf-8")
     db = tmp_path / "forwarder.db"
+    picked = "1000000000000000004"
+    manual = "1000000000000000006"
+    stub_sidebar(page, {"sender-profile": [(picked, "真人接收群")]})
     with serve(tmp_path, port, cold=True) as (url, _):
         with file_lock(engine_lock(db)):
             page.goto(url)
-            expect(page.get_by_text("运行中（只读锁定）", exact=True)).to_be_visible()
+            expect(page.locator("#cold-state")).to_have_text("运行中 · 只读锁定")
             expect(page.get_by_role("button", name="保存并生效")).to_be_disabled()
-            page.locator("#chat-profile").fill("profile")
-            page.get_by_role("button", name="刷新群列表").click()
-            expect(page.locator("#chat-status")).to_contain_text("仅显示已配置")
-            expect(page.get_by_text("1000000000000000001", exact=True)).to_be_visible()
+            expect(page.get_by_role("button", name="新建转发线路")).to_be_disabled()
+            expect(page.get_by_role("button", name="编辑")).to_be_disabled()
+            expect(page.get_by_role("button", name="删除")).to_be_disabled()
+            page.get_by_text("客户、采集源与账号高级管理", exact=True).click()
+            expect(page.get_by_role("switch", name="Fixture 客户启用")).to_be_disabled()
+
         page.get_by_role("button", name="重新读取配置").click()
-        expect(page.get_by_role("button", name="保存并生效")).to_be_enabled()
-        page.locator(".rule-item > summary").click()
-        page.get_by_text("发言人、图片与投递节奏", exact=True).click()
-        expect(page.get_by_text("Webhook 仅支持纯文本", exact=True)).to_be_visible()
-        expect(field(page, "rules.0.allow_image")).to_be_disabled()
-        expect(field(page, "rules.0.allow_image")).not_to_be_checked()
-        chat_id = "1000000000000000004"
-        page.route("**/api/config/chats", lambda route: route.fulfill(json={
-            "scope": "visible", "accounts": ["sender"], "chats": [
-                {"chat_id": chat_id, "name": "试验群", "chat_type": "unknown",
-                 "home_url": "https://fixture.feishu.cn/next/messenger/"},
-            ],
-        }))
-        page.get_by_role("button", name="刷新群列表").click()
-        pick = page.get_by_role("checkbox", name="选择 试验群 " + chat_id)
-        pick.check()
-        page.get_by_role("button", name="将选中会话添加为源群").click()
-        pick.check()
-        page.locator("#chat-rule").select_option(label="forward")
-        page.get_by_role("button", name="添加为真人号目标群").click()
-        page.get_by_role("button", name="保存并生效").click()
-        expect(page.locator("#config-toast")).to_contain_text("已保存并生效")
-    config = applied_rules(db)
-    assert any(source.target_endpoint == chat_id and source.auth_profile_path == "profile" for source in config.sources)
-    assert any(target.sender_account_id == "sender" for target in config.rules[0].targets)
-    assert chat_id in deployment.read_text(encoding="utf-8")
+        expect(page.locator("#cold-state")).to_have_text("已停服 · 可编辑")
+        page.get_by_role("button", name="编辑").click()
+        wizard = page.get_by_role("dialog", name="编辑线路")
+        with file_lock(engine_lock(db)):
+            expect(wizard.get_by_role("button", name="下一步")).to_be_disabled(timeout=8000)
+            expect(wizard.get_by_label("采集账号 Profile 路径")).to_be_disabled()
+        expect(wizard.get_by_role("button", name="下一步")).to_be_enabled(timeout=8000)
+        wizard_next(wizard)
+        wizard.get_by_role("button", name="增加另一个目标").click()
+        wizard.get_by_role("button", name="真人小号代发").last.click()
+        wizard.get_by_label("真人发送账号 Profile").select_option("sender")
+        wizard.get_by_role("button", name="拉取目标群列表").click()
+        wizard.get_by_role("checkbox", name="真人接收群 " + picked).check()
+        wizard.get_by_label("手动输入目标群 ID").fill(manual)
+        wizard.get_by_role("checkbox", name="转发图片").check()
+        wizard_next(wizard)
+        wizard.get_by_role("button", name="新建客户").click()
+        wizard.get_by_label("客户名称").fill("渠道客户")
+        wizard.get_by_label("发言人白名单").fill("speaker")
+        wizard.get_by_role("button", name="完成编辑").click()
+        save_cold(page, 1)
+        line = page.locator(".cold-line")
+        expect(line).to_contain_text("真人接收群")
+        expect(line).to_contain_text("图文")
+        expect(line).to_contain_text("渠道客户")
+        page.set_viewport_size({"width": 390, "height": 844})
+        assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+
+    applied = applied_rules(db)
+    rule = applied.rules[0]
+    assert len(applied.sources) == 1 and rule.rule_id == "forward" and rule.source_id == "s"
+    assert rule.allow_image and rule.speaker_whitelist == ("speaker",)
+    assert [target.sender_account_id for target in rule.targets] == ["", "sender", "sender"]
+    bindings = yaml.safe_load(deployment.read_bytes())["conversations"]
+    assert {binding["conversation_id"] for binding in bindings} == {picked, manual}
+
 
 
 def test_empty_console_layout_optional_environment_and_rule_application(tmp_path, port, page):
