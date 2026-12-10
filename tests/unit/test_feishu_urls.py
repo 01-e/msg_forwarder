@@ -1,15 +1,15 @@
 """Trusted Feishu and Lark URLs for messaging and QR login."""
 
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from playwright.async_api import Error as PlaywrightError
 from playwright.async_api import Page
 
-from fwd.adapters.feishu_dom import feishu_origin, messenger_url
+from fwd.adapters.feishu_dom import LOGIN, feishu_origin, messenger_url
 from fwd.application.config_service import ConfigError
 from fwd.cli.deployment_config import parse_deployment
-from fwd.cli.feishu_login import _browser_failure, _scan, _sso_transit
+from fwd.cli.feishu_login import _QR, _browser_failure, _scan, _sso_transit
 
 
 @pytest.mark.parametrize("host", [
@@ -93,3 +93,47 @@ def test_browser_errors_have_safe_specific_diagnostics(detail, message):
     result = _browser_failure(PlaywrightError(detail))
     assert message in result
     assert "fixture" not in result
+
+
+@pytest.mark.parametrize(("detail", "retry"), [
+    ("ElementHandle.screenshot: Protocol error (DOM.scrollIntoViewIfNeeded): Cannot find context with specified id", True),
+    ("ElementHandle.screenshot: Execution context was destroyed", True),
+    ("ElementHandle.screenshot: Element is not attached to the DOM", True),
+    ("ElementHandle.screenshot: Node is detached from document", True),
+    ("ElementHandle.screenshot: Frame was detached", True),
+    ("ElementHandle.screenshot: Failed most likely because of a navigation", True),
+    ("Target page, context or browser has been closed", False),
+    ("Executable doesn't exist at fixture", False),
+    ("Permission denied\nCall log: label was most likely because of a navigation", False),
+])
+async def test_scan_retries_only_transient_screenshot_errors(detail, retry):
+    auth = "https://accounts.feishu.cn/accounts/page/login"
+    signed_in = "https://tenant.feishu.cn/next/messenger/"
+    page = Mock(spec=Page, url=auth)
+    page.is_closed.return_value = False
+    failure = PlaywrightError(detail)
+    stale = Mock(evaluate=AsyncMock(return_value=auth), dispose=AsyncMock(), screenshot=AsyncMock(side_effect=failure))
+    fresh = Mock(evaluate=AsyncMock(return_value=auth), dispose=AsyncMock(), screenshot=AsyncMock(return_value=b"png"))
+    canvases = Mock(
+        is_visible=AsyncMock(side_effect=lambda: page.url == auth),
+        element_handle=AsyncMock(side_effect=[stale, fresh]),
+    )
+    login = Mock(is_visible=AsyncMock(return_value=False))
+    messenger = Mock(first=Mock(is_visible=AsyncMock(return_value=True)))
+    page.locator.side_effect = lambda selector: {_QR: canvases, LOGIN: login}.get(selector, messenger)
+
+    def signed_in_after_qr(_image):
+        page.url = signed_in
+
+    publish = Mock(side_effect=signed_in_after_qr)
+    if retry:
+        assert await _scan(page, None, Mock(), publish=publish) == signed_in
+        assert canvases.element_handle.await_count == 2
+        publish.assert_called_once_with(b"png")
+    else:
+        with pytest.raises(PlaywrightError) as raised:
+            await _scan(page, None, Mock(), publish=publish)
+        assert raised.value is failure
+        fresh.screenshot.assert_not_awaited()
+        publish.assert_not_called()
+    stale.dispose.assert_awaited_once()

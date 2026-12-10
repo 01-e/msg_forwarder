@@ -14,7 +14,8 @@ from urllib.request import urlopen
 
 import pytest
 import yaml
-from playwright.async_api import BrowserType
+from playwright.async_api import BrowserType, ElementHandle
+from playwright.async_api import Error as PlaywrightError
 from playwright.sync_api import expect, sync_playwright
 from test_console_configuration import DEPLOYMENT, RULES
 
@@ -149,6 +150,7 @@ def save_cold(page, version):
 @pytest.mark.parametrize(("configured_home", "auth_host", "sso"), [
     ("https://tenant.feishu.cn/next/messenger/", "accounts.feishu.cn", None),
     ("https://tenant.feishu.cn/next/messenger/", "accounts.feishu.cn", "returns"),
+    ("https://tenant.feishu.cn/next/messenger/", "accounts.feishu.cn", "screenshot-race"),
     ("https://tenant.feishu.cn/next/messenger/", "accounts.feishu.cn", "stalls"),
     ("", "passport.feishu.cn", None),
     ("https://tenant.larksuite.com/next/messenger/", "accounts.larksuite.com", None),
@@ -197,13 +199,16 @@ def test_cold_console_displays_qr_after_auth_redirect(
         </script>
     """
     visited = []
+    screenshot_urls = []
     scanned = False
 
     async def site(route):
         url = route.request.url
         if route.request.is_navigation_request():
             visited.append(url)
-        if url in redirects:
+        if url == auth and sso == "screenshot-race":
+            await route.fulfill(content_type="text/html", body=qr_markup)
+        elif url in redirects:
             destination, delay = redirects[url]
             markup = qr_markup if urlsplit(url).hostname == "accounts.doubao.com" else ""
             await route.fulfill(
@@ -236,6 +241,22 @@ def test_cold_console_displays_qr_after_auth_redirect(
         return context
 
     monkeypatch.setattr(BrowserType, "launch_persistent_context", launch_fixture)
+    if sso == "screenshot-race":
+        screenshot = ElementHandle.screenshot
+
+        async def screenshot_with_redirect(element, **kwargs):
+            frame = await element.owner_frame()
+            assert frame is not None
+            screenshot_urls.append(frame.url)
+            if frame.url == auth:
+                await frame.goto(redirects[auth][0], wait_until="commit")
+                raise PlaywrightError(
+                    "ElementHandle.screenshot: Protocol error (DOM.scrollIntoViewIfNeeded): "
+                    "Cannot find context with specified id"
+                )
+            return await screenshot(element, **kwargs)
+
+        monkeypatch.setattr(ElementHandle, "screenshot", screenshot_with_redirect)
     monkeypatch.setattr(console_configuration, "_service_active", lambda: False)
     monkeypatch.chdir(root)
     url = f"http://127.0.0.1:{port}"
@@ -263,6 +284,9 @@ def test_cold_console_displays_qr_after_auth_redirect(
             expect(image).to_be_visible(timeout=10_000)
             assert image.evaluate("image => image.decode().then(() => image.naturalWidth)") > 0
             assert visited == [*redirects, login_url]
+            if sso == "screenshot-race":
+                assert screenshot_urls[:2] == [auth, login_url]
+                assert set(screenshot_urls[1:]) == {login_url}
             assert "FEISHU_WEB_HOME_URL" not in env_path.read_text(encoding="utf-8")
 
             scanned = True

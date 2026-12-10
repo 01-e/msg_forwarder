@@ -28,6 +28,15 @@ from fwd.cli.console_env import edit_env
 
 _QR = LOGIN + " .new-scan-qrcode-container .newLogin_scan-QR-code > canvas"
 _SSO_RETURN_TIMEOUT = 10.0
+_NAVIGATION_ERRORS = (
+    "cannot find context with specified id",
+    "execution context was destroyed",
+    "element is not attached to the dom",
+    "node is detached from document",
+    "frame was detached",
+    "frame has been detached",
+    "most likely because of a navigation",
+)
 
 
 def _sso_transit(url: str) -> bool:
@@ -82,8 +91,8 @@ async def _scan(
             except ValueError:
                 raise ConfigError("登录页跳转到了非飞书地址") from None
             sso_deadline = None
-            qr = page.locator(_QR)
             try:
+                qr = page.locator(_QR)
                 if await qr.is_visible():
                     canvas = await qr.element_handle(timeout=3000)
                     try:
@@ -122,7 +131,9 @@ async def _scan(
                 # Frames and canvases are replaced during QR rotation and login redirects.
                 pass
             except PlaywrightError as exc:
-                if not page.is_closed() and "execution context was destroyed" not in str(exc).lower():
+                # Playwright appends call logs after the error. Match only the diagnostic line.
+                message = str(exc).partition("\n")[0].lower()
+                if not page.is_closed() and not any(mark in message for mark in _NAVIGATION_ERRORS):
                     raise
             await asyncio.sleep(1)
         raise ConfigError("登录窗口已关闭")
