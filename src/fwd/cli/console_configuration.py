@@ -27,9 +27,9 @@ from fwd.adapters.config_files import (
 )
 from fwd.adapters.console_snapshot import _redactor, applied_rules
 from fwd.adapters.db.sqlite_repos import SQLiteRepositoryStore
-from fwd.adapters.feishu_dom import native_id
+from fwd.adapters.feishu_dom import DEFAULT_MESSENGER, landed_messenger, native_id
 from fwd.application.config_service import ConfigError, ConfigService, ConfigSnapshot
-from fwd.cli import console_profiles, feishu_chats, feishu_login
+from fwd.cli import console_profiles, feishu_chats
 from fwd.cli.console_env import (
     ENV_FIELDS,
     FIXED_FIELDS,
@@ -59,7 +59,6 @@ _URL = re.compile(r"(?:https?|wss?)://", re.I)
 _SECTIONS = ("deployment", "rules", "env")
 _WEBHOOK_FIELDS = ("webhook_url", "secret")
 _COLD_LOCK_MESSAGE = "运行中（只读锁定）。请先在终端执行 sudo systemctl stop fwd。"
-_DEFAULT_LOGIN_HOME = "https://www.feishu.cn/next/messenger/"
 _PROCESS_SECRET = re.compile(
     r"secret|token|password|passwd|cookie|webhook|(?:^|_)key", re.I
 )
@@ -276,7 +275,7 @@ class ConsoleConfiguration:
         self._paths: dict[str, Path | None] = {
             "deployment": root / Path(reference)
             if reference and not self._legacy
-            else None,
+            else root / "deployment.yaml" if cold and not reference else None,
             "rules": root / "rules.yaml",
             "env": root / ".env",
         }
@@ -448,11 +447,11 @@ class ConsoleConfiguration:
                 "Use fwd-cli apply with the trusted legacy Python deployment.",
             )
         path = self._paths["deployment"]
-        if path is not None and files["deployment"] is None:
+        if path is not None and files["deployment"] is None and self._reference is not None:
             raise ConfigError("Selected deployment YAML is missing")
         values = (
             parse_deployment(_text(files["deployment"]), path)
-            if path is not None
+            if path is not None and files["deployment"] is not None
             else None
         )
         previous = applied_rules(self._db)
@@ -494,15 +493,35 @@ class ConsoleConfiguration:
 
     def _cold_profiles(self, files: dict[str, bytes | None]) -> ConfigReply:
         deployment = self._deployment_doc(files)
+        rules = self._rules_doc(files)
         env = self._environment(files)
         credentials = _literal_secrets(env, deployment)
         sources = {
             (self._root / row["auth_profile_path"]).resolve(): row["source_id"]
-            for row in self._rules_doc(files)["sources"]
+            for row in rules["sources"]
             if row["source_type"] == "FEISHU_CHAT" and row.get("auth_profile_path")
         }
         senders = self._sender_profiles(deployment)
-        profiles = console_profiles.discover_profiles(self._root, sources, {path: name for name, path in senders.items()})
+        active_customers = {row["customer_id"] for row in rules["customers"] if row.get("status", "ENABLED") == "ENABLED"}
+        enabled_sources = {row["source_id"] for row in rules["sources"] if row.get("status", "ENABLED") == "ENABLED"}
+        active_rules = [rule for rule in rules["rules"] if rule.get("status", "ENABLED") == "ENABLED"
+                        and rule["customer_id"] in active_customers and rule["source_id"] in enabled_sources]
+        active_source_ids = {rule["source_id"] for rule in active_rules}
+        active_sources = {
+            (self._root / row["auth_profile_path"]).resolve() for row in rules["sources"]
+            if row["source_id"] in active_source_ids and row.get("status", "ENABLED") == "ENABLED"
+            and row["source_type"] == "FEISHU_CHAT" and row.get("auth_profile_path")
+        }
+        active_senders = {
+            senders[target["sender_account_id"]] for rule in active_rules for target in rule["targets"]
+            if target["sender_type"] == "FEISHU_REAL_ACCOUNT"
+            and target.get("sender_account_id") in senders
+        }
+        path = self._paths["deployment"]
+        owners = console_profiles.profile_owners(self._root, path.parent if path else self._root, deployment, rules)
+        profiles = console_profiles.discover_profiles(
+            self._root, sources, {path: name for name, path in senders.items()}, owners, active_sources, active_senders,
+        )
         return ConfigReply(HTTPStatus.OK, {
             "profiles": [row for row in profiles if not _contains_secret(row, credentials)],
             "sender_paths": {name: console_profiles.relative_profile(path, self._root)
@@ -512,23 +531,111 @@ class ConsoleConfiguration:
 
     def _cold_login(self, body: dict[str, object], files: dict[str, bytes | None]) -> ConfigReply:
         name, entry = body.get("name"), body.get("home")
-        if set(body) - {"name", "home"} or not isinstance(name, str) or entry is not None and not isinstance(entry, str):
+        customer, new_customer = body.get("customer_id"), body.get("new_customer")
+        if (set(body) - {"name", "home", "customer_id", "new_customer"}
+                or not isinstance(name, str) or entry is not None and not isinstance(entry, str)
+                or (customer is None) == (new_customer is None)):
             raise _bad_request()
         if self._cold_locked():
             raise _conflict("engine_running", _COLD_LOCK_MESSAGE)
         env = self._environment(files)
-        configured = self._deployment_doc(files).get("feishu_home_url") or env.get("FEISHU_WEB_HOME_URL")
-        if not configured and "FEISHU_WEB_HOME_URL" in self._overrides:
-            raise FieldError("请先设置进程环境中的 FEISHU_WEB_HOME_URL")
+        deployment, rules = self._deployment_doc(files), self._rules_doc(files)
+        deployment_path = self._paths["deployment"]
+        if deployment_path is None:
+            raise FieldError("扫码前请将部署配置迁移到 YAML")
+        if new_customer is not None:
+            if not isinstance(new_customer, str) or not new_customer.strip():
+                raise FieldError("请填写新客户名称")
+            customer = "customer_" + secrets.token_hex(12)
+            rules["customers"].append({
+                "customer_id": customer, "customer_name": new_customer.strip(), "status": "ENABLED",
+            })
+            check_rules(rules)
+        if not isinstance(customer, str) or not any(row["customer_id"] == customer for row in rules["customers"]):
+            raise FieldError("请选择有效的归属客户")
+        selected = (self._root.parent / "profiles" / name).resolve()
+        owners = console_profiles.profile_owners(self._root, deployment_path.parent, deployment, rules)
+        if selected in owners and owners[selected] != customer:
+            raise FieldError("此 Profile 已归属其他客户")
+        configured = deployment.get("feishu_home_url") or env.get("FEISHU_WEB_HOME_URL")
         env_path = self._paths["env"]
         assert env_path is not None
 
-        def save_initial_home(actual: str) -> None:
-            if not configured:
-                feishu_login.save_home(env_path, actual, files["env"])
+        def save_profile(directory: Path, actual: str, account: str | None) -> None:
+            with self._scene_lock():
+                self._verify(self._files(), files)
+                assert isinstance(customer, str)
+                actual = landed_messenger(actual)
+                self._assign_cold_profile(deployment, rules, directory, customer)["home_url"] = actual
+                accounts = deployment.setdefault("real_accounts", {})
+                sender = next((alias for alias, path in self._sender_profiles(deployment).items()
+                               if path == directory.resolve()), None)
+                if sender is not None and account is not None and accounts[sender]["expected_account_id"] != account:
+                    raise FieldError("已登记 Profile 的实际登录账号与原账号不一致")
+                if sender is None and account is not None:
+                    alias = name if name not in accounts else name + "-" + secrets.token_hex(6)
+                    accounts[alias] = {
+                        "user_data_dir": console_profiles.relative_profile(directory, deployment_path.parent),
+                        "expected_account_id": account,
+                    }
+                encoded = _yaml(deployment).encode("utf-8")
+                parse_deployment(encoded.decode("utf-8"), deployment_path)
+                updates = [(deployment_path, files["deployment"], encoded)]
+                if not configured and "FEISHU_WEB_HOME_URL" not in self._overrides:
+                    env_text = edit_env(_text(files["env"]), {"FEISHU_WEB_HOME_URL": actual}, {})
+                    updates.append((env_path, files["env"], env_text.encode("utf-8")))
+                if new_customer is not None:
+                    updates.append((self._root / "rules.yaml", files["rules"], _yaml(rules).encode("utf-8")))
 
-        job = self._profile_logins.start(name, configured or entry or _DEFAULT_LOGIN_HOME, save_initial_home)
-        return ConfigReply(HTTPStatus.ACCEPTED, {"job": job})
+                def record() -> int:
+                    console_profiles.record_login(directory, actual, account)
+                    return 0
+
+                apply_config_files(updates, record)
+
+        job = self._profile_logins.start(name, entry or DEFAULT_MESSENGER, save_profile)
+        return ConfigReply(HTTPStatus.ACCEPTED, {"job": job, "customer_id": customer})
+
+    def _assign_cold_profile(
+        self, deployment: dict[str, Any], rules: dict[str, Any], directory: Path, customer: str,
+    ) -> dict[str, Any]:
+        path = self._paths["deployment"]
+        assert path is not None
+        directory = directory.resolve()
+        known = console_profiles.profile_owners(self._root, path.parent, deployment, rules).get(directory)
+        if known is not None and known != customer:
+            raise FieldError("此 Profile 已归属其他客户")
+        profiles: dict[str, dict[str, Any]] = deployment.setdefault("feishu_profiles", {})
+        for profile in profiles.values():
+            if (path.parent / profile["user_data_dir"]).resolve() == directory:
+                return profile
+        name = directory.name
+        key = name if name not in profiles else name + "-" + secrets.token_hex(6)
+        profiles[key] = {
+            "user_data_dir": console_profiles.relative_profile(directory, path.parent),
+            "customer_id": customer,
+        }
+        return profiles[key]
+
+    def _cold_claim(self, body: dict[str, object], files: dict[str, bytes | None]) -> ConfigReply:
+        profile, customer = body.get("profile"), body.get("customer_id")
+        if set(body) != {"profile", "customer_id"} or not isinstance(profile, str) or not isinstance(customer, str):
+            raise _bad_request()
+        path = self._paths["deployment"]
+        if path is None:
+            raise FieldError("认领前请将部署配置迁移到 YAML")
+        directory = (self._root / profile).resolve()
+        with self._scene_lock(), self._cold_lease():
+            self._verify(self._files(), files)
+            discovered = self._cold_profiles(files).data["profiles"]
+            if not isinstance(discovered, list) or not any(row["path"] == profile for row in discovered):
+                raise FieldError("请选择已发现的 Profile")
+            deployment, rules = self._deployment_doc(files), self._rules_doc(files)
+            if not any(row["customer_id"] == customer for row in rules["customers"]):
+                raise FieldError("请选择有效的归属客户")
+            self._assign_cold_profile(deployment, rules, directory, customer)
+            replace_config(path, _yaml(deployment).encode("utf-8"), expected=(files["deployment"],))
+        return ConfigReply(HTTPStatus.OK, {"saved": True, "customer_id": customer})
 
     def _merge_cold_conversations(self, deployment: dict[str, Any], bindings: list[object]) -> None:
         accounts = deployment.setdefault("real_accounts", {})
@@ -553,11 +660,98 @@ class ConsoleConfiguration:
                     verified = console_profiles.verified_profile(directory)
                     if not verified or not verified.account:
                         raise FieldError("请先扫码登录并验证真人发送账号身份")
+                    if directory in self._sender_profiles(deployment).values():
+                        raise FieldError("此 Profile 已登记，请选择已有发送账号")
                     accounts[alias] = {
                         "user_data_dir": console_profiles.relative_profile(directory, deployment_path.parent),
                         "expected_account_id": verified.account,
                     }
             conversations.append(binding)
+
+    @staticmethod
+    def _reconcile_conversations(
+        deployment: dict[str, Any], rules: dict[str, Any], old_rows: list[dict[str, Any]],
+    ) -> None:
+        rows = deployment.get("conversations", [])
+        by_route = {(row["target_id"], row["sender_account_id"]): row for row in rows}
+        identities = {
+            (row["sender_type"], row["target_id"]): row["conversation_id"]
+            for row in deployment.get("target_conversations", [])
+        }
+        real = "FEISHU_REAL_ACCOUNT"
+        for row in rows:
+            key, chat = (real, row["target_id"]), row["conversation_id"]
+            if identities.setdefault(key, chat) != chat:
+                raise FieldError("目标别名已绑定其他会话，请使用新别名")
+        by_chat = {(row["sender_account_id"], row["conversation_id"]): row for row in rows}
+        retained: dict[str, dict[str, Any]] = {}
+        uses: dict[str, list[tuple[str, str]]] = {}
+        for rule in rules["rules"]:
+            for target in rule["targets"]:
+                if target["sender_type"] != real:
+                    continue
+                alias, account = target["target_id"], target.get("sender_account_id", "")
+                entry = by_route.get((alias, account)) or by_chat.get((account, identities.get((real, alias))))
+                if entry is None:
+                    continue  # Binding validation reports the missing target with its route.
+                chat = entry["conversation_id"]
+                retained.setdefault(chat, entry)
+                uses.setdefault(chat, []).append((rule["rule_id"], account))
+        for references in uses.values():
+            if len({account for _, account in references}) > 1:
+                labels = "、".join(dict.fromkeys(label for label, _ in references))
+                raise FieldError("同一目标会话使用了不同发送账号，涉及线路 " + labels)
+
+        active = {(row["sender_account_id"], chat) for chat, row in retained.items()}
+        retired = {
+            (row["sender_account_id"], row["conversation_id"]): row
+            for row in deployment.get("retired_conversations", [])
+        }
+        for row in old_rows:
+            key = row["sender_account_id"], row["conversation_id"]
+            if key not in active:
+                retired.setdefault(key, row)
+        deployment["conversations"] = list(retained.values())
+        deployment["retired_conversations"] = list(retired.values())
+        deployment["target_conversations"] = [
+            {"sender_type": kind, "target_id": alias, "conversation_id": chat}
+            for (kind, alias), chat in identities.items()
+        ]
+
+    def _validate_cold_ownership(
+        self, old: dict[str, Any], rules: dict[str, Any],
+        deployment: dict[str, Any], owners: Mapping[Path, str],
+    ) -> None:
+        previous = {row["rule_id"]: row for row in old["rules"]}
+        previous_sources = {row["source_id"]: row for row in old["sources"]}
+        sources = {row["source_id"]: row for row in rules["sources"]}
+        senders = self._sender_profiles(deployment)
+        customer_ids = {row["customer_id"] for row in rules["customers"]}
+        if any(row["customer_id"] not in customer_ids for row in deployment.get("feishu_profiles", {}).values()):
+            raise FieldError("请先处理客户名下的飞书账号，再删除客户")
+        for rule in rules["rules"]:
+            source = sources.get(rule["source_id"])
+            if rule == previous.get(rule["rule_id"]) and source == previous_sources.get(rule["source_id"]):
+                continue
+            directories: list[Path | None] = []
+            if source and source["source_type"] == "FEISHU_CHAT":
+                profile = source.get("auth_profile_path")
+                directories.append((self._root / profile).resolve() if profile else None)
+            directories.extend(
+                senders.get(target.get("sender_account_id", "")) for target in rule["targets"]
+                if target["sender_type"] == "FEISHU_REAL_ACCOUNT"
+            )
+            for directory in directories:
+                if (directory is None or owners.get(directory) != rule["customer_id"]
+                        or console_profiles.verified_profile(directory) is None):
+                    raise FieldError("线路 " + rule["rule_id"] + " 须选择归属该客户且已验证登录的飞书账号")
+            for target in rule["targets"]:
+                if target["sender_type"] != "FEISHU_REAL_ACCOUNT":
+                    continue
+                alias = target.get("sender_account_id", "")
+                verified = console_profiles.verified_profile(senders[alias])
+                if not verified or verified.account != deployment["real_accounts"][alias]["expected_account_id"]:
+                    raise FieldError("线路 " + rule["rule_id"] + " 的真人发送账号身份未验证或已变化")
 
     def _configured_chats(self, profile: Path, files: Mapping[str, bytes | None]) -> list[dict[str, str]]:
         deployment = self._deployment_doc(files)
@@ -580,10 +774,19 @@ class ConsoleConfiguration:
         ]
 
     def _cold_chats(self, body: dict[str, object], files: dict[str, bytes | None]) -> ConfigReply:
-        if set(body) != {"profile"} or not isinstance(body["profile"], str) or not body["profile"].strip():
+        profile_input, owner = body.get("profile"), body.get("customer_id")
+        if (set(body) - {"profile", "customer_id"} or not isinstance(profile_input, str) or not profile_input.strip()
+                or (owner is not None and not isinstance(owner, str))):
             raise _bad_request()
-        profile = (self._root / body["profile"]).resolve()
+        profile = (self._root / profile_input).resolve()
         deployment = self._deployment_doc(files)
+        if owner is not None:
+            path = self._paths["deployment"]
+            owners = console_profiles.profile_owners(
+                self._root, path.parent if path else self._root, deployment, self._rules_doc(files),
+            )
+            if owners.get(profile) != owner or console_profiles.verified_profile(profile) is None:
+                raise FieldError("请选择归属该客户且已验证登录的飞书账号")
         env = self._environment(files)
         redact = _redactor(env, _literal_secrets(env, deployment))
         accounts = [
@@ -593,8 +796,12 @@ class ConsoleConfiguration:
         try:
             with self._cold_lease():
                 verified = console_profiles.verified_profile(profile)
-                home = ((verified.home if verified else None) or deployment.get("feishu_home_url")
-                        or env.get("FEISHU_WEB_HOME_URL"))
+                base = self._paths["deployment"]
+                pinned = next((row.get("home_url") for row in deployment.get("feishu_profiles", {}).values()
+                               if base and (base.parent / row["user_data_dir"]).resolve() == profile), None)
+                home = console_profiles.profile_home(
+                    pinned, verified, deployment.get("feishu_home_url") or env.get("FEISHU_WEB_HOME_URL"),
+                )
                 try:
                     chats = asyncio.run(feishu_chats.read_visible(
                         profile, home,
@@ -625,11 +832,19 @@ class ConsoleConfiguration:
             self._verify(self._files(), files)
             updates = []
             proposed = dict(files)
-            if bindings or hooks:
-                deployment_path = self._paths["deployment"]
-                if deployment_path is None:
-                    raise FieldError("新增投递绑定前，请先配置 deployment.yaml")
-                deployment = self._deployment_doc(files)
+            old = self._rules_doc(files)
+            _merge_source_endpoints(rules, old)
+            check_rules(rules)
+            deployment_path = self._paths["deployment"]
+            if (bindings or hooks) and deployment_path is None:
+                raise FieldError("新增投递绑定前，请先配置 deployment.yaml")
+            deployment = self._deployment_doc(files)
+            owners = console_profiles.profile_owners(
+                self._root, deployment_path.parent if deployment_path else self._root, deployment, old,
+            )
+            if deployment_path is not None:
+                previous_deployment = _yaml(deployment)
+                old_conversations = list(deployment.get("conversations", []))
                 if bindings:
                     self._merge_cold_conversations(deployment, bindings)
                 if hooks:
@@ -640,11 +855,19 @@ class ConsoleConfiguration:
                     ]}
                     if _contains_secret(rules, credentials) or _contains_secret(public_deployment, credentials):
                         raise FieldError("请仅在 Webhook 地址字段填写投递凭据")
-                check_deployment(deployment)
-                proposed["deployment"] = encoded = _yaml(deployment).encode("utf-8")
-                updates.append((deployment_path, files["deployment"], encoded))
-            _merge_source_endpoints(rules, self._rules_doc(files))
-            check_rules(rules)
+                if deployment.get("conversations"):
+                    self._reconcile_conversations(deployment, rules, old_conversations)
+                future_owners = console_profiles.profile_owners(self._root, deployment_path.parent, deployment, rules)
+                live_customers = {row["customer_id"] for row in rules["customers"]}
+                for directory, customer in owners.items():
+                    if customer in live_customers and future_owners.get(directory) != customer:
+                        self._assign_cold_profile(deployment, old, directory, customer)
+                encoded = _yaml(deployment)
+                if encoded != previous_deployment:
+                    check_deployment(deployment)
+                    deployment_bytes = encoded.encode("utf-8")
+                    proposed["deployment"] = deployment_bytes
+                    updates.append((deployment_path, files["deployment"], deployment_bytes))
             text = _yaml(rules)
             path = self._paths["rules"]
             assert path is not None
@@ -654,6 +877,7 @@ class ConsoleConfiguration:
             if any(len(content) > _LIMIT for _, _, content in updates):
                 raise FieldError("配置超过 1 MiB")
             candidate = self._candidate(proposed, text)
+            self._validate_cold_ownership(old, rules, deployment, owners)
             version = apply_config_files(updates, lambda: asyncio.run(candidate.rules.apply(text)))
         return ConfigReply(HTTPStatus.OK, {"saved": True, "applied": True, "version": version})
 
@@ -770,6 +994,8 @@ class ConsoleConfiguration:
                     return self._cold_profiles(files)
                 if path == "/api/config/profile-login":
                     return self._cold_login(body, files)
+                if path == "/api/config/profile-claim":
+                    return self._cold_claim(body, files)
                 if path in {"/api/config/profile-login/status", "/api/config/profile-login/cancel"}:
                     if set(body) != {"job"} or not isinstance(body["job"], str):
                         raise _bad_request()

@@ -3,16 +3,16 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from dataclasses import replace
 from typing import TYPE_CHECKING, Literal, TypedDict, cast
-from urllib.parse import urlsplit
 
 import structlog
 from playwright.async_api import Error as PlaywrightError
 from playwright.async_api import TimeoutError as PlaywrightTimeoutError
 
 from fwd.adapters.feishu_dom import (
+    GENERIC_ORIGINS,
     LOGIN,
     MESSENGER,
     SCROLLER,
@@ -20,6 +20,7 @@ from fwd.adapters.feishu_dom import (
     RowEvidence,
     feishu_origin,
     inspect_chat,
+    landed_messenger,
     messenger_url,
     native_id,
     script,
@@ -286,10 +287,12 @@ class PlaywrightFeishuPageProtocol:
     """Resolve a configured numeric Web chat ID in a persistent Feishu profile."""
 
     def __init__(
-        self, home_url: str | None = None, *, media: BrowserMedia | None = None
+        self, home_url: str | None = None, *, media: BrowserMedia | None = None,
+        remember_tenant: Callable[[str, str], None] | None = None,
     ) -> None:
         self._media = media
         self._home_url = messenger_url(home_url) if home_url else None
+        self._remember_tenant = remember_tenant
         self._target = ""
         self._account: str | None = None
         self._origin: str | None = None
@@ -334,7 +337,7 @@ class PlaywrightFeishuPageProtocol:
                     raise SourceError("feishu_page_not_found" if response.status == 404 else "feishu_navigation_failed")
         else:
             try:
-                self._origin = feishu_origin(messenger_url(page.url))
+                self._origin = feishu_origin(landed_messenger(page.url))
             except ValueError:
                 raise SourceError("feishu_web_home_url_required") from None
         if not navigate:
@@ -342,7 +345,7 @@ class PlaywrightFeishuPageProtocol:
                 await page.wait_for_url(lambda url: url != "about:blank", wait_until="domcontentloaded")
             await page.wait_for_load_state("domcontentloaded")
         try:
-            current = feishu_origin(page.url)
+            feishu_origin(page.url)
         except ValueError:
             raise SourceError("invalid_feishu_redirect") from None
         if self._home_url:
@@ -351,29 +354,30 @@ class PlaywrightFeishuPageProtocol:
             missing = page.get_by_text("This page isn't available", exact=True).filter(visible=True)
             await shell.or_(missing).first.wait_for(state="visible")
             try:
-                current = feishu_origin(page.url)
+                feishu_origin(page.url)
             except ValueError:
                 raise SourceError("invalid_feishu_redirect") from None
             if not await shell.count() and await missing.count():
                 raise SourceError("feishu_page_not_found")
             if await page.locator(LOGIN).is_visible():
                 return False
-        if current != self._origin:
-            if urlsplit(page.url).path.rstrip("/") != MESSENGER.rstrip("/"):
-                raise SourceError("invalid_feishu_redirect")
+        try:
+            landing = landed_messenger(page.url)
+        except ValueError:
+            raise SourceError("invalid_feishu_redirect") from None
+        current = feishu_origin(landing)
+        if current != self._origin and current not in GENERIC_ORIGINS and self._origin not in GENERIC_ORIGINS:
             structlog.get_logger().warning(
                 "Feishu messenger redirected to another tenant",
-                configured_origin=self._origin, landed_origin=current,
             )
-            self._home_url, self._origin = current + MESSENGER, current
+            raise SourceError("feishu_tenant_mismatch")
+        self._origin = current
         return True
 
     async def list_visible_chats(self, page: Page) -> list[VisibleChat]:
         """Read verified entries from the currently rendered sidebar."""
         if not await self._land_messenger(page, navigate=True):
             raise SourceError("login_required")
-        if urlsplit(page.url).path.rstrip("/") != MESSENGER.rstrip("/"):
-            raise SourceError("invalid_feishu_redirect")
         origin = feishu_origin(page.url)
         cards = page.locator("[data-feed-id] .a11y_feed_card_item").filter(visible=True)
         identifiers = await cards.evaluate_all(
@@ -415,9 +419,23 @@ class PlaywrightFeishuPageProtocol:
         status = await inspect_chat(page)
         if status["login"]:
             return page
+        if feishu_origin(page.url) != self._origin:
+            raise SourceError("invalid_feishu_redirect")
         self._account = status["account"]
         if not self._account:
             raise SourceError("feishu_account_identity_unavailable")
+        if (
+            self._home_url and feishu_origin(self._home_url) in GENERIC_ORIGINS
+            and self._origin and self._origin not in GENERIC_ORIGINS
+        ):
+            if (
+                not status["online"] or status["chat"] != target_endpoint or not native_id(self._account)
+            ):
+                raise SourceError("feishu_chat_not_ready")
+            home = self._origin + MESSENGER
+            if self._remember_tenant is not None:
+                self._remember_tenant(home, self._account)
+            self._home_url = home
         if status["scroll"]:
             await (
                 page.locator(SCROLLER)

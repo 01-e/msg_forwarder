@@ -620,7 +620,9 @@ def shared_pool(rig):
         session = rig.create(directory)
 
         def tab():
-            return Mock(spec=async_api.Page, url=URL)
+            page = Mock(spec=async_api.Page, url=URL)
+            page.is_closed.return_value = False
+            return page
 
         session.page.side_effect = tab
         session.new_page = AsyncMock(side_effect=tab)
@@ -628,6 +630,38 @@ def shared_pool(rig):
 
     rig.factory.create.side_effect = create
     return web.FeishuBrowserPool(rig.factory)
+
+
+async def test_capture_and_sender_tabs_share_context_and_filter_own_messages(rig, tmp_path, monkeypatch):
+    pool = shared_pool(rig)
+    monkeypatch.setattr(web, "_default_pool", pool)
+    directory = tmp_path / "alias" / ".." / "profile"
+    source = await rig.start(sessions=None, pool=pool, own_account_ids=frozenset({"own"}))
+    first = web.FeishuBrowserTab(directory)
+    second = web.FeishuBrowserTab(directory)
+    try:
+        first_page = await first.start(1)
+        waiting = asyncio.create_task(second.start(1))
+        await asyncio.sleep(0)
+        assert first_page is not source._page and not waiting.done()
+        assert len(rig.sessions) == 1
+        await rig.parser.feed(
+            row("own", sender_id="own", quoted_text="Quoted external text"),
+            row("external", sender_id="external", quoted_text="Quoted own text"),
+        )
+        assert rig.callbacks.on_message.await_count == 1
+        assert rig.callbacks.on_message.await_args.args[0].sender_id == "external"
+        await first.close(1)
+        first_page.close.assert_awaited_once()
+        second_page = await asyncio.wait_for(waiting, 1)
+        assert second_page is not first_page and second_page is not source._page
+        assert not rig.sessions[0].close.called
+        await source.stop()
+        assert not rig.sessions[0].close.called
+    finally:
+        await first.close(1)
+        await second.close(1)
+    rig.sessions[0].close.assert_awaited_once()
 
 
 @pytest.mark.parametrize("trigger", ["pressure", "disconnect"])
@@ -941,34 +975,51 @@ async def test_open_chat_retries_target_closed_or_replaced_frame(rig, monkeypatc
     assert len(rig.sessions) == 1 and rig.statuses == [ONLINE]
 
 
-async def test_messenger_redirect_reuses_only_a_trusted_landing(monkeypatch):
-    original = "https://old.feishu.cn/next/messenger/"
+async def test_messenger_redirect_reuses_only_a_trusted_landing(monkeypatch, tmp_path, rig):
+    from fwd.cli import console_profiles, main
+
+    original = "https://www.feishu.cn/next/messenger/"
     actual = "https://new.feishu.cn/next/messenger/"
-    parser = protocol.PlaywrightFeishuPageProtocol(original)
+    account, chat = "2" * 19, "1" * 19
+    channel = replace(rig.channel, target_endpoint=chat, auth_profile_path=str(tmp_path))
+    deployment = main.Deployment(feishu_home_url=original)
+    source = deployment.source(channel, Mock())
+    parser = source._parser
     page = Mock(url=actual + "?from=login", goto=AsyncMock(return_value=Mock(status=200)))
     page.context.pages = [page]
     page.locator.return_value.is_visible = AsyncMock(return_value=False)
     shell = page.locator.return_value.filter.return_value
     shell.count = AsyncMock(return_value=1)
     shell.or_.return_value.first.wait_for = AsyncMock()
-    monkeypatch.setattr(protocol, "select_chat", AsyncMock())
+    select = AsyncMock()
+    monkeypatch.setattr(protocol, "select_chat", select)
     monkeypatch.setattr(protocol, "inspect_chat", AsyncMock(return_value={
-        "login": False, "account": "123", "scroll": False,
+        "login": False, "account": account, "scroll": False, "online": True, "chat": chat,
     }))
-    for url in (original, actual):
-        await parser.open_chat(page, "1" * 19)
-        page.goto.assert_awaited_with(url, wait_until="domcontentloaded")
+    await parser.open_chat(page, chat)
+    page.goto.assert_awaited_once_with(original, wait_until="domcontentloaded")
+    assert console_profiles.verified_profile(tmp_path) == (actual, account)
+    # A newly constructed adapter reads the persisted landing, even with the old global URL.
+    parser = deployment.source(channel, Mock())._parser
+    await parser.open_chat(page, chat)
+    page.goto.assert_awaited_with(actual, wait_until="domcontentloaded")
+    select.reset_mock()
+    page.url = "https://other.feishu.cn/next/messenger/"
+    with pytest.raises(web.SourceError, match="feishu_tenant_mismatch"):
+        await parser.open_chat(page, chat)
+    select.assert_not_awaited()
+    assert console_profiles.verified_profile(tmp_path) == (actual, account)
     page.url = "https://example.org/next/messenger/"
     with pytest.raises(web.SourceError, match="invalid_feishu_redirect"):
-        await parser.open_chat(page, "1" * 19)
+        await parser.open_chat(page, chat)
     page.url = actual
     shell.count.return_value = 0
     page.get_by_text.return_value.filter.return_value.count = AsyncMock(return_value=1)
     with pytest.raises(web.SourceError, match="feishu_page_not_found"):
-        await parser.open_chat(page, "1" * 19)
+        await parser.open_chat(page, chat)
     page.goto.return_value = Mock(status=404)
     with pytest.raises(web.SourceError, match="feishu_page_not_found"):
-        await parser.open_chat(page, "1" * 19)
+        await parser.open_chat(page, chat)
 
 
 class Gone(Exception):

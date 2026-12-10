@@ -48,6 +48,13 @@
       <div id="config-toast" class="config-toast" role="status" hidden>
       </div>
       <section id="cold-ops" aria-labelledby="cold-title" hidden>
+        <section class="profile-management" aria-labelledby="profile-management-title">
+          <header class="section-head cold-heading">
+            <h2 id="profile-management-title">客户与飞书账号管理</h2>
+            <button id="cold-login" class="action-btn" type="button" disabled>+ 扫码登录新账号</button>
+          </header>
+          <div id="customer-profiles"></div>
+        </section>
         <header class="section-head cold-heading">
           <div class="title-line"><h2 id="cold-title">转发线路</h2><span id="cold-count" class="muted"></span></div>
           <span id="cold-dirty" class="pill caution" role="status" hidden>有未保存的修改</span>
@@ -59,7 +66,6 @@
           <div class="detail-body">
             <div id="cold-entities" class="columns"></div>
             <div class="actions cold-reload-row">
-              <button id="cold-login" class="action-btn" type="button" disabled>+ 扫码登录新账号</button>
               <button id="cold-reload" class="action-btn" type="button">重新读取配置</button>
             </div>
           </div>
@@ -70,7 +76,7 @@
             <button id="wizard-close" class="action-btn" type="button" aria-label="关闭向导">×</button>
           </header>
           <ol id="wizard-steps" aria-label="步骤">
-            <li>从哪收</li><li>发到哪</li><li>过滤与客户归属</li>
+            <li>归属客户</li><li>从哪收</li><li>发到哪</li><li>过滤规则</li>
           </ol>
           <div id="wizard-fields"></div>
           <p id="wizard-error" class="notice config-alert" role="alert" hidden></p>
@@ -82,12 +88,21 @@
         <dialog id="profile-login" aria-labelledby="profile-login-title">
           <header class="wizard-head"><h2 id="profile-login-title">飞书扫码登录</h2></header>
           <div class="profile-login-fields">
+            <label class="config-field"><span>归属客户</span>
+              <select id="profile-login-customer"></select>
+            </label>
+            <label id="profile-login-customer-name-row" class="config-field" hidden><span>新客户名称</span>
+              <input id="profile-login-customer-name" type="text" autocomplete="off">
+            </label>
             <label class="config-field"><span>账号标识</span>
               <input id="profile-login-name" type="text" maxlength="64" placeholder="例如 feishu_source" autocomplete="off">
             </label>
-            <label id="profile-login-home-row" class="config-field" hidden><span>飞书消息页入口</span>
-              <input id="profile-login-home" type="url" placeholder="https://租户.feishu.cn/next/messenger/" autocomplete="off">
-            </label>
+            <details id="profile-login-advanced">
+              <summary>高级设置（可选）</summary>
+              <label class="config-field"><span>飞书消息页入口</span>
+                <input id="profile-login-home" type="url" placeholder="https://租户.feishu.cn/next/messenger/" autocomplete="off">
+              </label>
+            </details>
             <p id="profile-login-status" role="status" class="field-help"></p>
             <img id="profile-login-qr" alt="飞书登录二维码" hidden>
           </div>

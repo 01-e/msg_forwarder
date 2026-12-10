@@ -21,7 +21,7 @@ from urllib.parse import urlsplit
 
 import structlog
 
-from fwd.domain.masking import mask_text
+from fwd.domain.masking import mask_secret, mask_text
 from fwd.domain.models import (
     ForwardTarget,
     SenderCapabilities,
@@ -327,9 +327,26 @@ class PlaywrightSessionFactory:
         return PlaywrightSession(profile, ui)
 
 
+class _SharedTab(Protocol):
+    async def start(self, timeout: float) -> Page: ...
+    async def release(self, timeout: float) -> None: ...
+    async def root_identity(self) -> tuple[int, float]: ...
+    async def rotate(self, timeout: float) -> None: ...
+    async def close(self, timeout: float) -> bool: ...
+
+
+def _safe_browser_error(exc: Exception) -> str:
+    headline = str(exc).partition("\n")[0]
+    headline = re.sub(r"https?://\S+|<[^>]+>.*|(?:[A-Za-z]:[\\/]|/)[^\s]+", "[private]", headline)
+    if re.fullmatch(r"[\w.+/-]+", headline):
+        headline = mask_secret(headline)
+    return f"{type(exc).__name__}: {mask_text(headline)[:400]}"
+
+
 class _PersistentBrowser:
-    def __init__(self, profile: AccountProfile) -> None:
+    def __init__(self, profile: AccountProfile, *, shared_tab: _SharedTab | None = None) -> None:
         self.profile = profile
+        self.shared_tab = shared_tab
         self.driver: Playwright | None = None
         self.context: BrowserContext | None = None
         self.page: Page
@@ -339,6 +356,9 @@ class _PersistentBrowser:
         self._launching = False
 
     async def start(self) -> None:
+        if self.shared_tab is not None:
+            self.page = await self.shared_tab.start(30.0)
+            return
         from playwright.async_api import async_playwright
 
         # Retain ownership if cancellation arrives during the driver handshake.
@@ -351,6 +371,8 @@ class _PersistentBrowser:
         self.page = await self.context.new_page()
 
     async def root_process(self) -> RootProcess:
+        if self.shared_tab is not None:
+            return RootProcess(*(await self.shared_tab.root_identity()))
         if self.root is None:
             self.root = await asyncio.to_thread(
                 _find_root, self.profile.user_data_dir, self._launch_tag
@@ -360,6 +382,8 @@ class _PersistentBrowser:
         return self.root
 
     async def close(self) -> bool:
+        if self.shared_tab is not None:
+            return await self.shared_tab.close(30.0)
         if self.driver is None and self._driver_start is not None:
             try:
                 self.driver = await asyncio.shield(self._driver_start)
@@ -619,6 +643,7 @@ class FeishuRealAccountSender:
         *,
         accounts: Mapping[str, AccountProfile],
         targets: Mapping[tuple[str, str], ConversationTarget],
+        retired_targets: Mapping[tuple[str, str], ConversationTarget] | None = None,
         ui: _WebUIConfig,
         media_root: Path,
         factory: BrowserSessionFactory | None = None,
@@ -649,6 +674,7 @@ class FeishuRealAccountSender:
                 raise ValueError("invalid or overlapping account configuration")
             self._accounts[key] = _Account(profile)
         self._targets = dict(targets)
+        self._retired_targets = dict(retired_targets or {})
         for (tid, key), dest in self._targets.items():
             if key not in self._accounts or not _id(tid):
                 raise ValueError("invalid route")
@@ -705,7 +731,14 @@ class FeishuRealAccountSender:
                 raise
             if self._watcher is None and not self._closed:
                 self._watcher = asyncio.create_task(self._watch())
+        elif isinstance(account.session, _PersistentBrowser) and account.session.shared_tab is not None:
+            await account.session.start()
         return account.session
+
+    async def _release(self, account: _Account) -> None:
+        session = account.session
+        if isinstance(session, _PersistentBrowser) and session.shared_tab is not None:
+            await session.shared_tab.release(self._timeout)
 
     async def _sample(self, account: _Account) -> None:
         session = account.session
@@ -724,6 +757,11 @@ class FeishuRealAccountSender:
             async with asyncio.timeout(budget):
                 await self._sample(account)
                 if account.restart and not account.isolated and not self._closed:
+                    session = account.session
+                    if isinstance(session, _PersistentBrowser) and session.shared_tab is not None:
+                        await session.shared_tab.rotate(self._timeout)
+                        account.restart = False
+                        return
                     await self._stop(account)
                     session = await self._open(account)
                     try:
@@ -819,11 +857,15 @@ class FeishuRealAccountSender:
                 elif isinstance(exc, LoginRequired):
                     failure = SendAccountOffline(op.stage + ": authentication required")
                 else:
+                    _LOG.warning("Feishu Web send unavailable", stage=mask_text(op.stage),
+                                 error=_safe_browser_error(exc))
                     failure = SendRetryable(op.stage + ": unavailable")
             else:
                 if account.session is not None:
                     await self._maintain(account, max(0, deadline - self._clock()))
                 return result
+            finally:
+                await self._release(account)
             raise failure
 
     async def _payload(self, message: SourceMessage) -> Bubble:
@@ -896,9 +938,9 @@ class FeishuRealAccountSender:
     ) -> tuple[ConversationTarget, list[str]]:
         try:
             chat, ids = _decode(self._ui.receipt_key, target, receipt)
-            dest = ConversationTarget(
-                url=self._ui.history_url(chat), conversation_id=chat
-            )
+            dest = self._retired_targets.get((target.sender_account_id, chat))
+            if dest is None:
+                dest = ConversationTarget(url=self._ui.history_url(chat), conversation_id=chat)
             self._ui.trust(dest.url)
             return dest, ids
         except Exception:
@@ -969,3 +1011,5 @@ class FeishuRealAccountSender:
                     return True
             except Exception:
                 return False
+            finally:
+                await self._release(account)

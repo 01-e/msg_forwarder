@@ -51,6 +51,7 @@ _POST_ROUTES = {
     "/api/config/chats",
     "/api/config/profiles",
     "/api/config/profile-login",
+    "/api/config/profile-claim",
     "/api/config/profile-login/status",
     "/api/config/profile-login/cancel",
     "/api/config/save-apply",

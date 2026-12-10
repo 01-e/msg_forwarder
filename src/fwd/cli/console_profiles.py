@@ -13,7 +13,7 @@ from http import HTTPStatus
 from pathlib import Path
 from shutil import rmtree
 from threading import Event, Lock, Thread
-from typing import NamedTuple
+from typing import Any, NamedTuple
 
 from fwd.adapters.config_files import (
     LockUnavailable,
@@ -21,7 +21,12 @@ from fwd.adapters.config_files import (
     private_bytes,
     replace_config,
 )
-from fwd.adapters.feishu_dom import messenger_url, native_id
+from fwd.adapters.feishu_dom import (
+    GENERIC_ORIGINS,
+    feishu_origin,
+    messenger_url,
+    native_id,
+)
 from fwd.application.config_service import ConfigError
 from fwd.cli import feishu_chats, feishu_login
 from fwd.ports.console_config import ConsoleConfigError
@@ -55,6 +60,14 @@ def record_login(directory: Path, home: str, account: str | None) -> None:
     }).encode())
 
 
+def profile_home(pinned: str | None, verified: VerifiedProfile | None, fallback: str | None) -> str | None:
+    if pinned and feishu_origin(pinned) not in GENERIC_ORIGINS:
+        return pinned
+    if verified and feishu_origin(verified.home) not in GENERIC_ORIGINS:
+        return verified.home
+    return pinned or fallback or (verified.home if verified else None)
+
+
 def forget_login(directory: Path) -> None:
     (directory / _MARKER).unlink(missing_ok=True)
 
@@ -79,9 +92,44 @@ def _remove_new_profile(directory: Path, parent: Path, created: os.stat_result) 
         raise ConfigError("无法清理本次新建的 Profile，请检查目录权限或 Chromium 是否已退出") from None
 
 
-def discover_profiles(root: Path, sources: Mapping[Path, str], accounts: Mapping[Path, str]) -> list[dict[str, object]]:
+def profile_owners(
+    root: Path, base: Path, deployment: Mapping[str, Any], rules: Mapping[str, Any],
+) -> dict[Path, str]:
+    sources = {
+        row["source_id"]: (root / row["auth_profile_path"]).resolve()
+        for row in rules["sources"] if row["source_type"] == "FEISHU_CHAT" and row.get("auth_profile_path")
+    }
+    accounts = {
+        alias: (base / account["user_data_dir"]).resolve()
+        for alias, account in deployment.get("real_accounts", {}).items()
+    }
+    references: dict[Path, set[str]] = {}
+    for rule in rules["rules"]:
+        directories = {sources.get(rule["source_id"])} | {
+            accounts.get(target.get("sender_account_id")) for target in rule["targets"]
+            if target["sender_type"] == "FEISHU_REAL_ACCOUNT"
+        }
+        for directory in directories - {None}:
+            assert directory is not None
+            references.setdefault(directory, set()).add(rule["customer_id"])
+    inferred = {path: next(iter(ids)) for path, ids in references.items() if len(ids) == 1}
+    explicit = {
+        (base / profile["user_data_dir"]).resolve(): profile["customer_id"]
+        for profile in deployment.get("feishu_profiles", {}).values()
+    }
+    return inferred | explicit
+
+
+def discover_profiles(
+    root: Path,
+    sources: Mapping[Path, str],
+    accounts: Mapping[Path, str],
+    owners: Mapping[Path, str],
+    active_sources: set[Path],
+    active_senders: set[Path],
+) -> list[dict[str, object]]:
     profiles_dir = root.parent / "profiles"
-    directories = set(sources) | set(accounts)
+    directories = set(sources) | set(accounts) | set(owners)
     if profiles_dir.is_dir() and not profiles_dir.is_symlink():
         directories.update(child.resolve() for child in profiles_dir.iterdir()
                            if not child.is_symlink() and child.is_dir())
@@ -93,6 +141,10 @@ def discover_profiles(root: Path, sources: Mapping[Path, str], accounts: Mapping
             "path": relative_profile(path, root),
             "logged_in": verified is not None,
             "sender_verified": bool(verified and verified.account),
+            "home_url": verified.home if verified else None,
+            "customer_id": owners.get(path),
+            "collecting": path in active_sources,
+            "sending": path in active_senders,
         })
     return result
 
@@ -115,7 +167,7 @@ class ProfileLogins:
         self._job: _Job | None = None
         self._thread: Thread | None = None
 
-    def start(self, name: str, home: str, on_verified: Callable[[str], None]) -> str:
+    def start(self, name: str, home: str, on_verified: Callable[[Path, str, str | None], None]) -> str:
         if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}", name) or Path(name).is_reserved():
             raise ConfigError("账号标识请使用 1–64 位字母、数字、下划线或连字符")
         try:
@@ -175,7 +227,7 @@ class ProfileLogins:
             await asyncio.wait({task}, timeout=0.2)
         return await task
 
-    def _run(self, job: _Job, home: str, on_verified: Callable[[str], None]) -> None:
+    def _run(self, job: _Job, home: str, on_verified: Callable[[Path, str, str | None], None]) -> None:
         state, message = "failed", "扫码登录未完成，请重试"
         try:
             with self._lease(), ExitStack() as cleanup:
@@ -204,8 +256,7 @@ class ProfileLogins:
                     actual, account = asyncio.run(self._scan(job, home))
                     if job.cancelled.is_set():
                         raise asyncio.CancelledError
-                    record_login(directory, actual, account)
-                    on_verified(actual)
+                    on_verified(directory, actual, account)
                 cleanup.pop_all()
             state, message = "succeeded", ""
         except asyncio.CancelledError:

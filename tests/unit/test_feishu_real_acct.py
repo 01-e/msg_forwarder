@@ -711,6 +711,16 @@ async def test_probe_failure_redaction(w, capsys, caplog):
     assert w.a.events.count("launch") == 2
 
 
+async def test_retryable_send_logs_stage_and_safe_summary(w, monkeypatch, capsys, caplog):
+    private = "synthetic-secret-in-error"
+    monkeypatch.setattr(w.sender, "_open", AsyncMock(side_effect=RuntimeError("token=" + private + " at " + BASE)))
+    with pytest.raises(SendRetryable, match="navigation: unavailable"):
+        await w.sender.send(A, message())
+    logs = capsys.readouterr().out + caplog.text
+    assert "navigation" in logs and "RuntimeError" in logs and "****" in logs
+    assert private not in logs and BASE not in logs
+
+
 def test_psutil_process_tree(tmp_path, monkeypatch):
     def process(pid, born, args, rss):
         return Mock(

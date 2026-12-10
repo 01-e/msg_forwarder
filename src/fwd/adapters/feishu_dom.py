@@ -10,6 +10,12 @@ if TYPE_CHECKING:
     from playwright.async_api import Page
 
 MESSENGER = "/next/messenger/"
+DEFAULT_MESSENGER = "https://www.feishu.cn" + MESSENGER
+GENERIC_ORIGINS = frozenset(
+    f"https://{prefix}{domain}"
+    for domain in ("feishu.cn", "larksuite.com")
+    for prefix in ("", "www.")
+)
 LOGIN = ".passport-layout-web-login .login-content-container"
 TITLE = ".chatContainer__headerWrapper .chatWindow_header_title > .chatWindow_chatName"
 CHAT = ".chatContainer_contentWrapper"
@@ -48,6 +54,14 @@ def messenger_url(url: str) -> str:
     origin = feishu_origin(url)
     parts = urlsplit(url)
     if parts.path != MESSENGER or parts.query or parts.fragment:
+        raise ValueError("invalid Feishu messenger URL")
+    return origin + MESSENGER
+
+
+def landed_messenger(url: str) -> str:
+    """Normalize a trusted messenger landing, dropping navigation parameters."""
+    origin = feishu_origin(url)
+    if urlsplit(url).path.rstrip("/") != MESSENGER.rstrip("/"):
         raise ValueError("invalid Feishu messenger URL")
     return origin + MESSENGER
 
