@@ -226,6 +226,7 @@ class _Draft:
     button: Locator
     expected_text: str
     prior: RowEvidence | None = None
+    image_scope: Locator | None = None
 
 
 @dataclass(slots=True, repr=False)
@@ -467,13 +468,18 @@ class PlaywrightFeishuSession(_PersistentBrowser):
                             state="attached", timeout=1000
                         )
             raise
-        self._draft = _Draft(bubble, button, text)
+        image_scope = (upload_modal if standalone_upload else draft) if bubble.files else None
+        self._draft = _Draft(bubble, button, text, image_scope=image_scope)
 
     async def ticket(self) -> str:
         await self._bound()
         if self._draft is None or self._confirmation is not None:
             raise WebDenied()
         draft = self._draft
+        if draft.image_scope is not None:
+            await self._wait_images(draft.image_scope, len(draft.bubble.files))
+        if not await draft.button.is_enabled():
+            raise WebDenied()
         prior = draft.prior
         token = secrets.token_hex(24)
         handle = await draft.button.evaluate_handle(
@@ -660,7 +666,7 @@ class PlaywrightFeishuSession(_PersistentBrowser):
                     await cancel.click(timeout=1000)
                     await panel.wait_for(state="hidden", timeout=1000)
             raise
-        self._draft = _Draft(bubble, save, text, prior)
+        self._draft = _Draft(bubble, save, text, prior, draft if bubble.files else None)
 
     async def save_edit(self) -> None:
         await self._publish(edit=True)

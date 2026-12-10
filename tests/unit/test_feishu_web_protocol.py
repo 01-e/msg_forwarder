@@ -1334,7 +1334,17 @@ async def test_filechooser_paths_with_pure_and_mixed_uploads(site, tmp_path, cap
         caption, ({"name": "sample.png", "mimeType": "image/png", "buffer": png},)
     )
     await session.prepare(bubble)
+    scope = f"{EDITOR} .editor-kit-container" if caption else ".file-upload-reconfirm-modal"
+    preview = page.locator(scope).locator("img")
+    await preview.evaluate(
+        """image => {
+            const parent = image.parentElement;
+            image.remove();
+            setTimeout(() => parent.append(image), 250);
+        }"""
+    )
     ticket = await session.ticket()
+    assert await preview.count() == 1
     await session.publish(bubble)
     assert await session.confirm(ticket, ME, GROUP) == mid(1)
 
