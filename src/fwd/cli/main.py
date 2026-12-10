@@ -461,9 +461,11 @@ class Deployment:
     ) = None
     webhooks: dict[tuple[str, str], WebhookEndpoint] = field(default_factory=dict)
     real_accounts: dict[str, AccountProfile] = field(default_factory=dict)
+    feishu_profiles: dict[Path, str] = field(default_factory=dict)
     conversations: dict[tuple[str, str], ConversationTarget] = field(
         default_factory=dict
     )
+    retired_conversations: dict[tuple[str, str], ConversationTarget] = field(default_factory=dict)
     web_ui: Callable[[bytes], FeishuWebUI] | None = None
     api_sites: dict[
         str, tuple[Literal["http", "ws"], SiteProtocol, CredentialProvider]
@@ -570,6 +572,10 @@ class Deployment:
                 parser=parser,
                 media=bindings.media,
                 recovery=bindings,
+                own_account_ids=frozenset(
+                    account.expected_account_id for account in self.real_accounts.values()
+                    if account.user_data_dir == Path(channel.auth_profile_path).resolve()
+                ),
                 memory_limit_bytes=memory_limit_bytes,
             )
         raise ConfigError(f"Missing source factory for {channel.source_type.value}")
@@ -661,6 +667,8 @@ class Settings:
                     raise ValueError("invalid or conflicting conversation binding")
             if any(not native_id(profile.expected_account_id) for profile in deployment.real_accounts.values()):
                 raise ValueError("invalid account binding")
+            for target in deployment.retired_conversations.values():
+                history.setdefault(target.conversation_id, messenger_url(target.url))
             if not history:
                 raise ValueError("missing conversation binding")
         except ValueError:
@@ -672,7 +680,11 @@ class Settings:
             return replace(self.deployment.web_ui(key), receipt_key=key)
         history = self._real_history()
         return PlaywrightFeishuWebUI(
-            trusted_origins=frozenset(feishu_origin(url) for url in history.values()),
+            trusted_origins=frozenset(
+                feishu_origin(url) for url in (
+                    *history.values(), *(row.url for row in self.deployment.retired_conversations.values())
+                )
+            ),
             home_url=next(iter(history.values())),
             history_url=history.__getitem__,
             receipt_key=key,
@@ -749,6 +761,8 @@ def _settings(db: Path | None) -> Settings:
     env = _runtime_env()
     _set_browser_path(env)
     reference = env.get("FWD_DEPLOYMENT")
+    if reference is None and Path("deployment.yaml").is_file():
+        reference = "deployment.yaml"
     if not reference:
         deployment = Deployment()
     elif Path(reference).suffix.lower() in YAML_SUFFIXES:
@@ -867,6 +881,19 @@ class Routes:
         self.shared: dict[SenderType, SenderAdapter] = {}
         self.routes: dict[ForwardTarget, SenderAdapter] = {}
 
+    def _real_sender(self) -> SenderAdapter:
+        kind = SenderType.FEISHU_REAL_ACCOUNT
+        if kind not in self.shared:
+            deployment = self.settings.deployment
+            real = FeishuRealAccountSender(
+                accounts=deployment.real_accounts, targets=deployment.conversations,
+                retired_targets=deployment.retired_conversations, ui=self.settings.real_ui(self.key),
+                media_root=self.root, memory_limit_bytes=self.settings.memory_limit_bytes,
+            )
+            self.resources.push_async_callback(real.close)
+            self.shared[kind] = real
+        return self.shared[kind]
+
     def prepare(self, target: ForwardTarget) -> None:
         if target in self.routes:
             return
@@ -884,18 +911,7 @@ class Routes:
             sender = self.shared[kind]
         elif kind == SenderType.FEISHU_REAL_ACCOUNT:
             self.settings.require_real_route(target)
-            if kind not in self.shared:
-                ui = self.settings.real_ui(self.key)
-                real = FeishuRealAccountSender(
-                    accounts=deployment.real_accounts,
-                    targets=deployment.conversations,
-                    ui=ui,
-                    media_root=self.root,
-                    memory_limit_bytes=self.settings.memory_limit_bytes,
-                )
-                self.resources.push_async_callback(real.close)
-                self.shared[kind] = real
-            sender = self.shared[kind]
+            sender = self._real_sender()
         elif kind == SenderType.FEISHU_WEBHOOK:
             endpoint = self.settings.webhook(target)
             sender = FeishuWebhookSender(
@@ -916,6 +932,14 @@ class Routes:
     def resolve(self, target: ForwardTarget) -> SenderAdapter:
         self.prepare(target)
         return self.routes[target]
+
+    def resolve_mutation(self, target: ForwardTarget) -> SenderAdapter:
+        deployment = self.settings.deployment
+        if (target.sender_type == SenderType.FEISHU_REAL_ACCOUNT
+                and target.sender_type not in deployment.senders
+                and target.sender_account_id in deployment.real_accounts):
+            return self._real_sender()
+        return self.resolve(target)
 
 
 class Callbacks:
@@ -1133,7 +1157,7 @@ async def build_runtime(
             identify_destination=identify_destination,
         )
         mutations = MutationService(
-            store, resolve_sender=routes.resolve, alerts=alerts,
+            store, resolve_sender=routes.resolve_mutation, alerts=alerts,
             identify_destination=identify_destination,
         )
         ingestion = IngestionService(

@@ -63,6 +63,11 @@ class _Account(_StrictModel):
     expected_account_id: _Identity
 
 
+class _Profile(_StrictModel):
+    user_data_dir: _Nonempty
+    customer_id: _Identity
+
+
 class _Conversation(_StrictModel):
     target_id: _Identity
     sender_account_id: _Identity
@@ -80,7 +85,9 @@ class DeploymentValues(TypedDict):
     webhooks: dict[tuple[str, str], WebhookEndpoint]
     app_bot_destinations: dict[str, AppBotDestination]
     real_accounts: dict[str, AccountProfile]
+    feishu_profiles: dict[Path, str]
     conversations: dict[tuple[str, str], ConversationTarget]
+    retired_conversations: dict[tuple[str, str], ConversationTarget]
     feishu_home_url: str | None
     source_conversations: dict[str, str]
     target_conversations: dict[tuple[SenderType, str], str]
@@ -90,7 +97,9 @@ class _Document(_StrictModel):
     webhooks: list[_Webhook] = Field(default_factory=list)
     app_bot_destinations: dict[_Identity, _AppBot] = Field(default_factory=dict)
     real_accounts: dict[_Identity, _Account] = Field(default_factory=dict)
+    feishu_profiles: dict[_Identity, _Profile] = Field(default_factory=dict)
     conversations: list[_Conversation] = Field(default_factory=list)
+    retired_conversations: list[_Conversation] = Field(default_factory=list)
     feishu_home_url: _Nonempty | None = None
     source_conversations: dict[_Identity, _Identity] = Field(default_factory=dict)
     target_conversations: list[_TargetIdentity] = Field(default_factory=list)
@@ -143,6 +152,13 @@ class _Document(_StrictModel):
                 raise ConfigError("Duplicate target_conversations binding")
             targets[target_key] = target.conversation_id
 
+        profiles: dict[Path, str] = {}
+        for profile in self.feishu_profiles.values():
+            directory = (base / profile.user_data_dir).resolve()
+            if Path(profile.user_data_dir) == Path(".") or directory in profiles:
+                raise ConfigError("Invalid or duplicate Feishu profile directory")
+            profiles[directory] = profile.customer_id
+
         conversations: dict[tuple[str, str], ConversationTarget] = {}
         chat_urls: dict[str, str] = {}
         real_identities = {
@@ -176,6 +192,27 @@ class _Document(_StrictModel):
             ):
                 raise ConfigError("Conflicting conversations binding")
 
+        retired: dict[tuple[str, str], ConversationTarget] = {}
+        for archived in self.retired_conversations:
+            key = archived.sender_account_id, archived.conversation_id
+            if key in retired or archived.sender_account_id not in accounts or not native_id(archived.conversation_id):
+                raise ConfigError("Invalid retired Feishu conversation binding")
+            try:
+                retired[key] = ConversationTarget(
+                    url=messenger_url(archived.url), conversation_id=archived.conversation_id
+                )
+            except ValueError:
+                raise ConfigError("Invalid retired Feishu conversation URL") from None
+
+        by_chat: dict[str, list[tuple[str, ConversationTarget]]] = {}
+        for (_, sender), dest in conversations.items():
+            by_chat.setdefault(dest.conversation_id, []).append((sender, dest))
+        for (kind, alias), chat in targets.items():
+            matches = by_chat.get(chat, [])
+            if kind == SenderType.FEISHU_REAL_ACCOUNT and len(matches) == 1:
+                sender, dest = matches[0]
+                conversations.setdefault((alias, sender), dest)
+
         if self.feishu_home_url is not None:
             try:
                 messenger_url(self.feishu_home_url)
@@ -185,7 +222,9 @@ class _Document(_StrictModel):
             webhooks=webhooks,
             app_bot_destinations=app_bots,
             real_accounts=accounts,
+            feishu_profiles=profiles,
             conversations=conversations,
+            retired_conversations=retired,
             feishu_home_url=self.feishu_home_url,
             source_conversations=self.source_conversations,
             target_conversations=targets,
@@ -286,6 +325,10 @@ def deployment_yaml(deployment: "Deployment") -> str:
             }
             for alias, row in deployment.real_accounts.items()
         },
+        "feishu_profiles": {
+            str(index): {"user_data_dir": str(path), "customer_id": customer}
+            for index, (path, customer) in enumerate(deployment.feishu_profiles.items(), 1)
+        },
         "conversations": [
             {
                 "target_id": alias,
@@ -294,6 +337,15 @@ def deployment_yaml(deployment: "Deployment") -> str:
                 "conversation_id": row.conversation_id,
             }
             for (alias, account), row in deployment.conversations.items()
+        ],
+        "retired_conversations": [
+            {
+                "target_id": chat,
+                "sender_account_id": account,
+                "url": row.url,
+                "conversation_id": chat,
+            }
+            for (account, chat), row in deployment.retired_conversations.items()
         ],
         "feishu_home_url": deployment.feishu_home_url,
         "source_conversations": deployment.source_conversations,
