@@ -122,6 +122,7 @@ class ForwardRule:
     include_keywords: tuple[str, ...] = ()
     exclude_keywords: tuple[str, ...] = ()
     allow_image: bool = True
+    mark_edit_fallback: bool = False
     serial_interval_ms: int = 1500
     status: EnableStatus = EnableStatus.ENABLED
 
@@ -169,6 +170,7 @@ class DeliveryTask:
     downstream_msg_id: str | None = None
     force_replay_flag: bool = False
     error_reason: str = ""
+    mark_edit_fallback: bool = False
     delivered_at_ms: int | None = None
     # A legacy SENDING row with no phase has an unknown remote outcome.
     send_phase: SendPhase | None = None

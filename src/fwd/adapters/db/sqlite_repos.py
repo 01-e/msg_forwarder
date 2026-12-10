@@ -116,6 +116,7 @@ def _rule(row: aiosqlite.Row) -> ForwardRule:
     fields["status"] = EnableStatus(row["status"])
     fields["dispatch_mode"] = DispatchMode(row["dispatch_mode"])
     fields["allow_image"] = bool(row["allow_image"])
+    fields["mark_edit_fallback"] = bool(row["mark_edit_fallback"])
     fields["targets"] = tuple(
         ForwardTarget(
             target_id=item["target_id"],
@@ -154,6 +155,7 @@ def _task(row: aiosqlite.Row) -> DeliveryTask:
     fields["dispatch_mode"] = DispatchMode(row["dispatch_mode"])
     fields["status"] = DeliveryStatus(row["status"])
     fields["force_replay_flag"] = bool(row["force_replay_flag"])
+    fields["mark_edit_fallback"] = bool(row["mark_edit_fallback"])
     return DeliveryTask(**fields)
 
 
@@ -249,16 +251,18 @@ class SQLiteRepositories(Repositories):
             """INSERT INTO forward_rules (
                    rule_id, customer_id, source_id, target_list_json, speaker_whitelist_json,
                    speaker_blacklist_json, include_keywords_json, exclude_keywords_json, allow_image,
-                   dispatch_mode, serial_interval_ms, effective_start_time_ms, rule_updated_at_ms, status
+                   mark_edit_fallback, dispatch_mode, serial_interval_ms, effective_start_time_ms, rule_updated_at_ms, status
                ) VALUES (
                    :rule_id, :customer_id, :source_id, :target_list_json, :speaker_whitelist_json,
                    :speaker_blacklist_json, :include_keywords_json, :exclude_keywords_json, :allow_image,
-                   :dispatch_mode, :serial_interval_ms, :effective_start_time_ms, :rule_updated_at_ms, :status
+                   :mark_edit_fallback, :dispatch_mode, :serial_interval_ms, :effective_start_time_ms,
+                   :rule_updated_at_ms, :status
                ) ON CONFLICT(rule_id) DO UPDATE SET
                    customer_id=excluded.customer_id, source_id=excluded.source_id,
                    target_list_json=excluded.target_list_json, speaker_whitelist_json=excluded.speaker_whitelist_json,
                    speaker_blacklist_json=excluded.speaker_blacklist_json, include_keywords_json=excluded.include_keywords_json,
                    exclude_keywords_json=excluded.exclude_keywords_json, allow_image=excluded.allow_image,
+                   mark_edit_fallback=excluded.mark_edit_fallback,
                    dispatch_mode=excluded.dispatch_mode, serial_interval_ms=excluded.serial_interval_ms,
                    effective_start_time_ms=excluded.effective_start_time_ms, rule_updated_at_ms=excluded.rule_updated_at_ms,
                    status=excluded.status""",
@@ -316,12 +320,12 @@ class SQLiteRepositories(Repositories):
             """INSERT INTO delivery_tasks (
                    idempotency_key, msg_uid, rule_id, target_id, customer_id, sender_type,
                    sender_account_id, dispatch_mode, status, retry_count, next_retry_at_ms,
-                   locked_at_ms, downstream_msg_id, force_replay_flag, error_reason,
+                   locked_at_ms, downstream_msg_id, force_replay_flag, error_reason, mark_edit_fallback,
                    created_at_ms, delivered_at_ms, updated_at_ms, send_phase, claim_token, lease_renewed_at_ms
                ) VALUES (
                    :idempotency_key, :msg_uid, :rule_id, :target_id, :customer_id, :sender_type,
                    :sender_account_id, :dispatch_mode, :status, :retry_count, :next_retry_at_ms,
-                   :locked_at_ms, :downstream_msg_id, :force_replay_flag, :error_reason,
+                   :locked_at_ms, :downstream_msg_id, :force_replay_flag, :error_reason, :mark_edit_fallback,
                    :created_at_ms, :delivered_at_ms, :updated_at_ms, :send_phase, :claim_token, :lease_renewed_at_ms
                ) ON CONFLICT(idempotency_key) DO NOTHING""",
             fields,

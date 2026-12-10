@@ -44,6 +44,7 @@ CREATE TABLE IF NOT EXISTS forward_rules (
     include_keywords_json TEXT NOT NULL DEFAULT '[]',
     exclude_keywords_json TEXT NOT NULL DEFAULT '[]',
     allow_image INTEGER NOT NULL DEFAULT 1 CHECK (allow_image IN (0, 1)),
+    mark_edit_fallback INTEGER NOT NULL DEFAULT 0 CHECK (mark_edit_fallback IN (0, 1)),
     dispatch_mode TEXT NOT NULL CHECK (dispatch_mode IN ('PARALLEL', 'SERIAL_SAFE')),
     serial_interval_ms INTEGER NOT NULL DEFAULT 1500,
     effective_start_time_ms INTEGER NOT NULL,
@@ -87,6 +88,7 @@ CREATE TABLE IF NOT EXISTS delivery_tasks (
     downstream_msg_id TEXT,
     force_replay_flag INTEGER NOT NULL DEFAULT 0,
     error_reason TEXT NOT NULL DEFAULT '',
+    mark_edit_fallback INTEGER NOT NULL DEFAULT 0 CHECK (mark_edit_fallback IN (0, 1)),
     created_at_ms INTEGER NOT NULL,
     delivered_at_ms INTEGER,
     updated_at_ms INTEGER NOT NULL
@@ -171,11 +173,20 @@ async def open_database(path: str | Path) -> AsyncIterator[aiosqlite.Connection]
              "CHECK (send_phase IN ('CLAIMED', 'STARTED'))"),
             ("claim_token", "ALTER TABLE delivery_tasks ADD COLUMN claim_token TEXT"),
             ("lease_renewed_at_ms", "ALTER TABLE delivery_tasks ADD COLUMN lease_renewed_at_ms INTEGER"),
+            ("mark_edit_fallback", "ALTER TABLE delivery_tasks ADD COLUMN mark_edit_fallback INTEGER "
+             "NOT NULL DEFAULT 0 CHECK (mark_edit_fallback IN (0, 1))"),
         )
         for name, statement in migrations:
             if name not in columns:
                 async with connection.execute(statement):
                     pass
+        rule_columns = {row[1] for row in await connection.execute_fetchall("PRAGMA table_info(forward_rules)")}
+        if "mark_edit_fallback" not in rule_columns:
+            async with connection.execute(
+                "ALTER TABLE forward_rules ADD COLUMN mark_edit_fallback INTEGER "
+                "NOT NULL DEFAULT 0 CHECK (mark_edit_fallback IN (0, 1))"
+            ):
+                pass
         async with connection.executemany(
             "INSERT INTO system_meta (key, value, updated_at_ms) VALUES (?, ?, ?) "
             "ON CONFLICT(key) DO NOTHING",
