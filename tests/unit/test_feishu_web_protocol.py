@@ -6,6 +6,7 @@ import base64
 import io
 import mimetypes
 from contextlib import AsyncExitStack
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
@@ -749,7 +750,8 @@ async def test_native_send_requires_correlated_replacement(site, tmp_path, mode)
                 await sender.send(TARGET, payload)
         else:
             receipt = await sender.send(TARGET, payload)
-            assert _decode(KEY, TARGET, receipt) == (OTHER_GROUP, [mid(1)])
+            decoded = _decode(KEY, TARGET, receipt)
+            assert (decoded.chat, decoded.ids) == (OTHER_GROUP, [mid(1)])
             with pytest.raises(WebDenied):
                 _decode(b"x" * 32, TARGET, receipt)
     finally:
@@ -1455,7 +1457,12 @@ async def test_compact_editor_splits_text_and_photo(site, tmp_path):
     )
     try:
         receipt = await sender.send(TARGET, payload)
-        assert _decode(KEY, TARGET, receipt) == (GROUP, [mid(1), mid(2)])
+        decoded = _decode(KEY, TARGET, receipt)
+        assert (decoded.chat, decoded.ids) == (GROUP, [mid(1), mid(2)])
+        await sender.edit(TARGET, receipt, replace(payload, raw_text="Edited text"))
+        assert await page.locator(f'[data-id="{mid(1)}"] .text-only').inner_text() == "Edited text"
+        assert await page.locator(f'[data-id="{mid(2)}"] .chat-image__wrapper img').count() == 1
+        assert await page.locator(".list_items .messageItem-wrapper").count() == 2
     finally:
         await sender.close()
 

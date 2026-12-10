@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import hmac
 import json
 import math
@@ -592,22 +593,39 @@ def _read_files(root: Path, message: SourceMessage) -> Bubble:
     return Bubble(message.raw_text, tuple(files))
 
 
-def _receipt(key: bytes, target: ForwardTarget, chat: str, ids: list[str]) -> str:
+def _image_digests(bubble: Bubble) -> tuple[str, ...]:
+    return tuple(hashlib.sha256(file["buffer"]).hexdigest() for file in bubble.files)
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class _Receipt:
+    chat: str
+    ids: list[str]
+    split_images: tuple[str, ...] = ()
+
+
+def _receipt(key: bytes, target: ForwardTarget, receipt: _Receipt) -> str:
+    fields: list[object] = [target.sender_account_id, target.target_id, receipt.chat, receipt.ids]
+    if receipt.split_images:
+        fields.append(receipt.split_images)
     body = json.dumps(
-        [target.sender_account_id, target.target_id, chat, ids],
+        fields,
         separators=(",", ":"),
         ensure_ascii=True,
     )
-    payload = "v1." + body
+    payload = ("v2." if receipt.split_images else "v1.") + body
     return hmac.digest(key, payload.encode(), "sha256").hex() + "." + payload
 
 
-def _decode(key: bytes, target: ForwardTarget, receipt: str) -> tuple[str, list[str]]:
+def _decode(key: bytes, target: ForwardTarget, receipt: str) -> _Receipt:
     signature, version, body = receipt.split(".", 2)
     expected = hmac.digest(key, (version + "." + body).encode(), "sha256").hex()
-    if version != "v1" or not hmac.compare_digest(expected, signature):
+    if version not in ("v1", "v2") or not hmac.compare_digest(expected, signature):
         raise WebDenied()
-    account, tid, chat, ids = json.loads(body)
+    fields = json.loads(body)
+    if not isinstance(fields, list) or len(fields) != (5 if version == "v2" else 4):
+        raise WebDenied()
+    account, tid, chat, ids = fields[:4]
     if (
         account != target.sender_account_id
         or tid != target.target_id
@@ -618,7 +636,15 @@ def _decode(key: bytes, target: ForwardTarget, receipt: str) -> tuple[str, list[
         or len(set(ids)) != len(ids)
     ):
         raise WebDenied()
-    return chat, ids
+    images = fields[4] if version == "v2" else []
+    if version == "v2" and (
+        not isinstance(images, list)
+        or not images
+        or len(ids) != len(images) + 1
+        or not all(isinstance(digest, str) and re.fullmatch(r"[0-9a-f]{64}", digest) for digest in images)
+    ):
+        raise WebDenied()
+    return _Receipt(chat, ids, tuple(images))
 
 
 @dataclass(slots=True, repr=False)
@@ -908,9 +934,12 @@ class FeishuRealAccountSender:
             payload = await self._payload(message)
             session = await self._visit(op, dest)
             bubbles = [payload]
+            split_images: tuple[str, ...] = ()
             if payload.files and await session.separate_bubbles():
                 bubbles = [Bubble(payload.text, ())] if payload.text else []
                 bubbles.extend(Bubble("", (file,)) for file in payload.files)
+                if payload.text:
+                    split_images = await asyncio.to_thread(_image_digests, payload)
             ids: list[str] = []
             for bubble in bubbles:
                 if ids:
@@ -929,20 +958,21 @@ class FeishuRealAccountSender:
                 if not _id(mid) or mid in ids:
                     raise RuntimeError("ambiguous receipt")
                 ids.append(mid)
-            return _receipt(self._ui.receipt_key, target, dest.conversation_id, ids)
+            return _receipt(self._ui.receipt_key, target, _Receipt(dest.conversation_id, ids, split_images))
 
         return await self._operation(target, receipt, mutation=False)
 
     def _history(
         self, target: ForwardTarget, receipt: str
-    ) -> tuple[ConversationTarget, list[str]]:
+    ) -> tuple[ConversationTarget, _Receipt]:
         try:
-            chat, ids = _decode(self._ui.receipt_key, target, receipt)
+            decoded = _decode(self._ui.receipt_key, target, receipt)
+            chat = decoded.chat
             dest = self._retired_targets.get((target.sender_account_id, chat))
             if dest is None:
                 dest = ConversationTarget(url=self._ui.history_url(chat), conversation_id=chat)
             self._ui.trust(dest.url)
-            return dest, ids
+            return dest, decoded
         except Exception:
             pass
         raise WebDenied()
@@ -951,10 +981,15 @@ class FeishuRealAccountSender:
         self, target: ForwardTarget, downstream_msg_id: str, message: SourceMessage
     ) -> None:
         async def apply(op: _Operation) -> None:
-            dest, ids = self._history(target, downstream_msg_id)
-            if len(ids) != 1:
-                raise WebDenied()
+            dest, receipt = self._history(target, downstream_msg_id)
             payload = await self._payload(message)
+            if len(receipt.ids) != 1:
+                if (
+                    not receipt.split_images or not payload.text
+                    or await asyncio.to_thread(_image_digests, payload) != receipt.split_images
+                ):
+                    raise WebDenied()
+                payload = Bubble(payload.text, ())
             session = await self._visit(op, dest)
             op.stage = "edit"
             if (
@@ -963,7 +998,8 @@ class FeishuRealAccountSender:
                 and await session.separate_bubbles()
             ):
                 raise WebDenied()
-            await session.prepare_edit(ids[0], payload)
+            mid = receipt.ids[0]
+            await session.prepare_edit(mid, payload)
             ticket = await session.ticket()
             await self._verify(session, op.account, dest.conversation_id)
             op.possible = True
@@ -972,7 +1008,7 @@ class FeishuRealAccountSender:
                 await session.confirm(
                     ticket, op.account.profile.expected_account_id, dest.conversation_id
                 )
-                != ids[0]
+                != mid
             ):
                 raise RuntimeError("unconfirmed edit")
 
@@ -980,10 +1016,10 @@ class FeishuRealAccountSender:
 
     async def recall(self, target: ForwardTarget, downstream_msg_id: str) -> None:
         async def withdraw(op: _Operation) -> None:
-            dest, ids = self._history(target, downstream_msg_id)
+            dest, receipt = self._history(target, downstream_msg_id)
             session = await self._visit(op, dest)
             op.stage = "recall"
-            for mid in ids:
+            for mid in receipt.ids:
                 await self._verify(session, op.account, dest.conversation_id)
                 if await session.is_recalled(mid):
                     op.possible = True

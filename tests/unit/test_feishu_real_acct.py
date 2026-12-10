@@ -422,13 +422,18 @@ async def test_bubbles_and_receipts(w, split, body, expected):
     assert w.a.posts == expected
     assert w.intervals == [1.5] * (len(expected) - 1)
     assert "click:clear" in w.a.events
-    assert json.loads(receipt.split(".", 2)[-1]) == [
+    assert json.loads(receipt.split(".", 2)[-1])[:4] == [
         "a",
         "group",
         "chat-a",
         list(w.a.rows),
     ]
-    assert ".v1." in receipt and BASE not in receipt
+    assert (".v2." if split and body else ".v1.") in receipt and BASE not in receipt
+    if split and body:
+        changed = message("edited", (w.image("different.png", b"changed"), msg.image_assets[1]))
+        with pytest.raises(MutationRejected):
+            await w.sender.edit(A, receipt, changed)
+        assert not w.a.edits
     second = await w.sender.send(A, msg)
     assert second != receipt and w.a.posts == expected * 2
 
@@ -934,10 +939,8 @@ async def test_dispatch_result(db, w, case):
         assert task.status == (
             DeliveryStatus.DEGRADED if case == "degraded" else DeliveryStatus.SUCCESS
         )
-        assert web._decode(w.ui.receipt_key, A, task.downstream_msg_id) == (
-            "chat-a",
-            ["msg-1"],
-        )
+        decoded = web._decode(w.ui.receipt_key, A, task.downstream_msg_id)
+        assert (decoded.chat, decoded.ids) == ("chat-a", ["msg-1"])
         assert w.a.posts == [(BODY, [b"one"] if case == "degraded" else [])]
         assert len(db.alerts) == int(case == "degraded")
 
@@ -1029,7 +1032,7 @@ async def test_mutation_service(db, w, case):
     dispatch = db.dispatcher()
     await dispatch.dispatch_due()
     [original] = await db.tasks()
-    ids = web._decode(w.ui.receipt_key, A, original.downstream_msg_id)[1]
+    ids = web._decode(w.ui.receipt_key, A, original.downstream_msg_id).ids
     if case == "historical":
         await w.sender.close()
         w.sender = w.make(targets={})
@@ -1127,7 +1130,7 @@ async def test_shutdown_waits_for_receipt(w):
     release.set()
     receipt = await work
     await closing
-    assert web._decode(w.ui.receipt_key, A, receipt)[1] == ["msg-1"]
+    assert web._decode(w.ui.receipt_key, A, receipt).ids == ["msg-1"]
     assert w.a.events[-2:] == ["close", "stop"]
 
 
@@ -1147,7 +1150,7 @@ async def test_after_last_remote_confirmation(w, cancel):
             await sender.send(A, message())
     else:
         receipt = await sender.send(A, message())
-        assert web._decode(w.ui.receipt_key, A, receipt)[1] == ["msg-1"]
+        assert web._decode(w.ui.receipt_key, A, receipt).ids == ["msg-1"]
         assert not await sender.check_account_online("a")
     assert len(w.a.posts) == 1
 
