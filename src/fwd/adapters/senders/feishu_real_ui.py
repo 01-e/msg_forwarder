@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 import secrets
-from asyncio import CancelledError
-from collections.abc import Callable
-from contextlib import suppress
+from asyncio import CancelledError, sleep, timeout
+from collections.abc import AsyncIterator, Callable
+from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, cast
 
@@ -59,6 +59,8 @@ _UPLOAD_MODAL = ".file-upload-reconfirm-modal"
 _PLACEHOLDER = ".editor__custom--placeholder"
 _REEDIT = ".lark__editor--reedit"
 _MENU = ".message-menu-item[role='menuitem']"
+_DRAFT_CONTROL_S = 5.0
+_IMAGE_PREVIEW_S = 8.0
 _INLINE_CAPTION = r"""editor => {
     const lines = [...editor.querySelectorAll(":scope > .ace-line")];
     const image = lines.findIndex(line => line.querySelector("img"));
@@ -181,6 +183,15 @@ def _normalize_newlines(text: str) -> str:
 def _publication_text(text: str) -> str:
     # Feishu drops leading empty lines when it publishes the draft.
     return _normalize_newlines(text).lstrip("\n")
+
+
+@asynccontextmanager
+async def _draft_step(name: str, seconds: float = _DRAFT_CONTROL_S) -> AsyncIterator[None]:
+    try:
+        async with timeout(seconds):
+            yield
+    except (TimeoutError, PlaywrightTimeoutError):
+        raise PlaywrightTimeoutError(f"Feishu draft timed out during {name}") from None
 
 
 @dataclass(frozen=True, slots=True, kw_only=True, repr=False)
@@ -317,13 +328,14 @@ class PlaywrightFeishuSession(_PersistentBrowser):
     async def separate_bubbles(self) -> bool:
         await self._bound()
         editor = self._root().locator(EDITOR)
-        if (
-            await editor.locator(_POST).count()
-            or await editor.filter(has=self.page.locator(_EXPAND)).count() == 1
+        expand = editor.locator(_EXPAND).filter(visible=True)
+        if await self._root().locator(EDITOR + _POST).count() == 1 or (
+            await expand.count() == 1 and await expand.is_enabled()
         ):
             return False
         # A compact editor can still upload a standalone image via its menu.
-        if await editor.locator(_MORE).count() != 1:
+        more = editor.locator(_MORE).filter(visible=True)
+        if await more.count() != 1 or not await more.is_enabled():
             raise WebDenied()
         return True
 
@@ -350,29 +362,31 @@ class PlaywrightFeishuSession(_PersistentBrowser):
 
     async def _upload(self, opener: Locator, bubble: Bubble) -> None:
         await self._bound()
-        async with self.page.expect_file_chooser() as event:
-            await opener.click()
-        chooser = await event.value
+        async with _draft_step("opening the image file chooser"):
+            if self.shared_tab is not None:
+                await self.page.bring_to_front()
+            async with self.page.expect_file_chooser() as event:
+                await opener.filter(visible=True).click()
+            chooser = await event.value
         if await chooser.element.get_attribute("type") != "file":
             raise WebDenied()
         await self._bound()
-        await chooser.set_files(list(bubble.files))
+        async with _draft_step("staging image files"):
+            await chooser.set_files(list(bubble.files))
 
     async def _wait_images(self, editor: Locator, count: int) -> None:
-        handle = await editor.element_handle()
-        if handle is None:
-            raise WebDenied()
-        try:
-            await self.page.wait_for_function(
-                """({root, count}) => {
+        async with _draft_step("waiting for image previews", _IMAGE_PREVIEW_S):
+            # The upload dialog and the inline editor may remount as previews
+            # render. Resolve the locator again instead of polling a stale node.
+            while not await editor.evaluate(
+                """(root, count) => {
                     const images = [...root.querySelectorAll("img")];
-                    return root.isConnected && images.length === count &&
+                    return images.length === count &&
                         images.every(image => image.complete && image.naturalWidth > 0);
                 }""",
-                arg={"root": handle, "count": count},
-            )
-        finally:
-            await handle.dispose()
+                count,
+            ):
+                await sleep(0.05)
 
     async def _upload_inline(
         self, draft: Locator, opener: Locator, bubble: Bubble, *, expected: str
@@ -394,11 +408,12 @@ class PlaywrightFeishuSession(_PersistentBrowser):
         text = _publication_text(bubble.text)
         if not text and not bubble.files:
             raise WebDenied("empty message after removing leading line breaks")
-        await (
-            self._root()
-            .locator(SCROLLER)
-            .evaluate("el => { el.scrollTop = el.scrollHeight; }")
-        )
+        async with _draft_step("locating the active message list"):
+            await (
+                self._root()
+                .locator(SCROLLER)
+                .evaluate("el => { el.scrollTop = el.scrollHeight; }")
+            )
         editor = self._root().locator(EDITOR)
         draft = editor.locator(DRAFT)
         upload_modal = self.page.locator(_UPLOAD_MODAL).filter(visible=True)
@@ -412,19 +427,21 @@ class PlaywrightFeishuSession(_PersistentBrowser):
         use_post = bool(bubble.files and (text or len(bubble.files) > 1))
         standalone_upload = bool(bubble.files) and not use_post
         if use_post and not await self._root().locator(EDITOR + _POST).count():
-            await editor.locator(_EXPAND).click()
-            await self._root().locator(EDITOR + _POST).locator(DRAFT).wait_for()
+            async with _draft_step("opening the rich text composer"):
+                await editor.locator(_EXPAND).filter(visible=True).click()
+                await self._root().locator(EDITOR + _POST).locator(DRAFT).wait_for()
         post_open = await self._root().locator(EDITOR + _POST).count() == 1
         if standalone_upload and post_open:
-            await editor.locator(
-                'button:has(svg[data-icon="MinimizeOutlined"])'
-            ).click()
-            await (
-                self._root()
-                .locator(EDITOR + ".lark__editor-container--simple")
-                .locator(DRAFT)
-                .wait_for()
-            )
+            async with _draft_step("opening the compact image composer"):
+                await editor.locator(
+                    'button:has(svg[data-icon="MinimizeOutlined"])'
+                ).click()
+                await (
+                    self._root()
+                    .locator(EDITOR + ".lark__editor-container--simple")
+                    .locator(DRAFT)
+                    .wait_for()
+                )
         draft_touched = False
         try:
             if text:
@@ -439,16 +456,19 @@ class PlaywrightFeishuSession(_PersistentBrowser):
                 )
                 button = editor.locator(SEND)
             else:
-                await editor.locator(_MORE).click()
+                async with _draft_step("opening the image tools menu"):
+                    await editor.locator(_MORE).filter(visible=True).click()
                 await self._upload(
                     self.page.locator(_MORE_IMAGE).filter(visible=True), bubble
                 )
-                await upload_modal.wait_for()
+                async with _draft_step("opening the image confirmation dialog"):
+                    await upload_modal.wait_for()
                 await self._wait_images(upload_modal, 1)
                 button = upload_modal.locator(".ud__modal__footer__btns").get_by_role(
                     "button", name="发送", exact=True
                 )
-            await button.wait_for()
+            async with _draft_step("locating the submit control"):
+                await button.wait_for()
             if await button.count() != 1 or not await button.is_enabled():
                 raise WebDenied()
         except (Exception, CancelledError):
@@ -469,6 +489,10 @@ class PlaywrightFeishuSession(_PersistentBrowser):
                         await draft.locator(_PLACEHOLDER).wait_for(
                             state="attached", timeout=1000
                         )
+            elif standalone_upload:
+                with suppress(PlaywrightError, CancelledError):
+                    if await self.page.locator(_MORE_IMAGE).filter(visible=True).count() == 1:
+                        await self.page.keyboard.press("Escape")
             raise
         image_scope = (upload_modal if standalone_upload else draft) if bubble.files else None
         self._draft = _Draft(bubble, button, text, image_scope=image_scope)

@@ -1363,6 +1363,25 @@ async def test_filechooser_paths_with_pure_and_mixed_uploads(site, tmp_path, cap
     assert await session.confirm(ticket, ME, GROUP) == mid(1)
 
 
+async def test_wait_for_previews_tracks_a_replaced_upload_dialog(site, tmp_path):
+    page, png = site
+    session = PlaywrightFeishuSession(profile(tmp_path), ui())
+    session.page = page
+    await page.evaluate("""url => {
+        const dialog = document.createElement("div");
+        dialog.className = "file-upload-reconfirm-modal";
+        document.body.append(dialog);
+        setTimeout(() => {
+            const ready = dialog.cloneNode();
+            const img = new Image();
+            img.src = url;
+            ready.append(img);
+            dialog.replaceWith(ready);
+        }, 250);
+    }""", f"data:image/png;base64,{base64.b64encode(png).decode()}")
+    await session._wait_images(page.locator(".file-upload-reconfirm-modal"), 1)
+
+
 @pytest.mark.parametrize(
     ("suffix", "guessed", "expected"),
     [
@@ -1429,7 +1448,7 @@ async def test_prepare_dismisses_upload_modal_after_timeout(site, tmp_path, miss
         "", ({"name": "sample.png", "mimeType": "image/png", "buffer": png},)
     )
     page.set_default_timeout(1000)
-    with pytest.raises(PlaywrightTimeoutError):
+    with pytest.raises(PlaywrightTimeoutError, match="image previews|submit control"):
         await session.prepare(bubble)
     assert await page.evaluate("window.uploadFaultApplied")
     assert (
@@ -1447,7 +1466,7 @@ async def test_prepare_dismisses_upload_modal_after_timeout(site, tmp_path, miss
 async def test_compact_editor_splits_text_and_photo(site, tmp_path):
     page, png = site
     await page.locator(".open-inner-editor button").evaluate(
-        "button => button.remove()"
+        "button => button.hidden = true"
     )
     acct = profile(tmp_path)
     session = PlaywrightFeishuSession(acct, ui(), confirmation_ms=900)
