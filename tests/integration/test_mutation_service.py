@@ -12,6 +12,7 @@ from test_dispatcher import failed_event
 
 from fwd.adapters.db.sqlite_repos import SQLiteRepositoryStore
 from fwd.application.alert_service import AlertCategory, AlertService
+from fwd.application.dispatcher import _authorized_message
 from fwd.application.ingestion_service import IngestionService
 from fwd.application.mutation_service import MutationService
 from fwd.domain.models import (
@@ -293,6 +294,8 @@ async def test_definitive_fallback_uses_original_receipt_once(scenario, mode, re
         customer_id="other",
         targets=(replace(TARGET, sender_account_id=account),),
         include_keywords=("new",),
+        exclude_keywords=("[已编辑]",),
+        mark_edit_fallback=mode == "rejected",
     )
     await scenario.seed(RULE, next_rule)
     await scenario.transition(DeliveryStatus.SUCCESS)
@@ -310,13 +313,19 @@ async def test_definitive_fallback_uses_original_receipt_once(scenario, mode, re
     assert scenario.sender.calls == ([("edit", TARGET, RECEIPT)] if mode == "rejected" else []) + [
         ("recall", TARGET, RECEIPT)
     ]
-    _, sync, (original, new) = await scenario.state()
+    message, sync, (original, new) = await scenario.state()
     assert original.status == DeliveryStatus.SUCCESS and original.rule_id == RULE.rule_id
     assert original.sender_account_id == "A" and original.downstream_msg_id == RECEIPT
     assert new.idempotency_key == "uid:next:room:1" and new.status == DeliveryStatus.PENDING
     assert new.sender_account_id == account and new.customer_id == "other"
     assert not sync.pending and sync.delivery_task_id == new.task_id
     assert len(scenario.alerts) == int(recall_fails) and "must-never-appear" not in str(scenario.alerts)
+    assert message.raw_text == "new" and not original.mark_edit_fallback
+    assert new.mark_edit_fallback == (mode == "rejected")
+    async with scenario.store.transaction() as repo:
+        rule = await repo.get_rule("next")
+        outgoing, _ = await _authorized_message(repo, new, rule, next_rule.targets[0])
+    assert outgoing.raw_text == ("[已编辑]\nnew" if mode == "rejected" else "new")
 
 
 @pytest.mark.parametrize(

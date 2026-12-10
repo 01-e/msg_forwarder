@@ -115,6 +115,10 @@ async def _authorized_message(
     if source is None or source.status == EnableStatus.DISABLED:
         return None, ""
     filtered = filter_message(rule, message, source)
+    if filtered is not None and task.mark_edit_fallback:
+        kind = MessageType.MIXED if filtered.msg_type == MessageType.IMAGE else filtered.msg_type
+        text = "[已编辑]\n" + filtered.raw_text if filtered.raw_text else "[已编辑]"
+        filtered = replace(filtered, raw_text=text, msg_type=kind)
     reason = "RULE_IMAGE_DISABLED" if message.msg_type == MessageType.IMAGE and not rule.allow_image else ""
     return filtered, reason
 

@@ -149,7 +149,7 @@ async def _current_match(
 
 async def _enqueue(
     repo: Repositories, match: _Match, history: Sequence[DeliveryTask], now: int,
-    identify: DestinationIdentity,
+    identify: DestinationIdentity, *, replacement: bool = False,
 ) -> int:
     prefix = f"{match.message.msg_uid}:{match.rule.rule_id}:{match.target.target_id}:"
     destination = identify(match.target.sender_type, match.target.target_id)
@@ -171,6 +171,7 @@ async def _enqueue(
         idempotency_key=key,
         created_at_ms=now,
         updated_at_ms=now,
+        mark_edit_fallback=replacement and match.rule.mark_edit_fallback,
     )
     if not await repo.insert_task(task):
         raise RuntimeError("Mutation delivery key already exists")
@@ -354,12 +355,14 @@ class MutationService:
 
     async def _replace_delivery(
         self, repo: Repositories, sync: TargetSync, match: _Match | None,
-        history: Sequence[DeliveryTask], previous_id: int | None,
+        history: Sequence[DeliveryTask], previous_id: int | None, *, replacement: bool = False,
     ) -> None:
         if match is None:
             await _finish(repo, sync, previous_id)
             return
-        task_id = await _enqueue(repo, match, history, self._now(), self._identify_destination)
+        task_id = await _enqueue(
+            repo, match, history, self._now(), self._identify_destination, replacement=replacement,
+        )
         await _finish_replacement(repo, sync, match, task_id)
 
     async def _remote(self, sync: TargetSync, delivery: DeliveryTask, match: _Match | None) -> None:
@@ -414,7 +417,9 @@ class MutationService:
             await _update_task(repo, delivery, replace(delivery, error_reason=reason, updated_at_ms=now))
             history = await repo.tasks_for_message(sync.msg_uid)
             sync, match = await _current_match(repo, sync, self._identify_destination, history)
-            await self._replace_delivery(repo, sync, match, history, delivery.task_id if failed else None)
+            await self._replace_delivery(
+                repo, sync, match, history, delivery.task_id if failed else None, replacement=True,
+            )
             if not failed:
                 return
             event = AlertEvent(
