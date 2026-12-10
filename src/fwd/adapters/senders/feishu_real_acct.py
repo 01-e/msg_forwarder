@@ -604,16 +604,18 @@ class _Receipt:
     split_images: tuple[str, ...] = ()
 
 
-def _receipt(key: bytes, target: ForwardTarget, receipt: _Receipt) -> str:
-    fields: list[object] = [target.sender_account_id, target.target_id, receipt.chat, receipt.ids]
-    if receipt.split_images:
-        fields.append(receipt.split_images)
+def _receipt(
+    key: bytes, target: ForwardTarget, chat: str, ids: list[str], *, split_images: tuple[str, ...] = (),
+) -> str:
+    fields: list[object] = [target.sender_account_id, target.target_id, chat, ids]
+    if split_images:
+        fields.append(split_images)
     body = json.dumps(
         fields,
         separators=(",", ":"),
         ensure_ascii=True,
     )
-    payload = ("v2." if receipt.split_images else "v1.") + body
+    payload = ("v2." if split_images else "v1.") + body
     return hmac.digest(key, payload.encode(), "sha256").hex() + "." + payload
 
 
@@ -958,7 +960,7 @@ class FeishuRealAccountSender:
                 if not _id(mid) or mid in ids:
                     raise RuntimeError("ambiguous receipt")
                 ids.append(mid)
-            return _receipt(self._ui.receipt_key, target, _Receipt(dest.conversation_id, ids, split_images))
+            return _receipt(self._ui.receipt_key, target, dest.conversation_id, ids, split_images=split_images)
 
         return await self._operation(target, receipt, mutation=False)
 

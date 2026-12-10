@@ -258,8 +258,9 @@ def test_conversation_switch_is_canonical_and_refuses_other_rule_conflicts(tmp_p
                     routes.resolve(old)
                 adapter = routes.resolve_mutation(old)
                 assert isinstance(adapter, feishu_real_acct.FeishuRealAccountSender)
-                target, ids = adapter._history(old, receipt)
-                assert (target.conversation_id, target.url, ids) == (first_chat, HOME, ["1000000000000000044"])
+                target, decoded = adapter._history(old, receipt)
+                assert (target.conversation_id, target.url, decoded.ids) == (first_chat, HOME, ["1000000000000000044"])
+                assert ".v1." in receipt and not decoded.split_images
                 assert adapter._accounts[old.sender_account_id].profile.expected_account_id == ACCOUNT
 
         asyncio.run(resolve_old_receipt())
