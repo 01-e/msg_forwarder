@@ -19,7 +19,9 @@ Python 两种写法继续可用，启动时给出弃用提示，提醒纯数据�
 | `webhooks` | 列表。每项含必填 `target_id`、`webhook_url`，可选 `sender_account_id`（默认空字符串）、`secret`（默认 `null`，非空时为字符串）。由 `(target_id, sender_account_id)` 唯一标识。沿用 Webhook 适配器地址校验。 |
 | `app_bot_destinations` | 映射，键为目标别名。每项含必填 `receive_id`、可选 `receive_id_type`（唯一允许值 `chat_id`，也是默认值）。 |
 | `real_accounts` | 映射，键为发送账号别名。每项含必填 `user_data_dir` 与 `expected_account_id`。相对 Profile 路径以部署 YAML 所在目录为基准。使用内置飞书适配器时，账号 ID 为 19 位原生 ID。 |
+| `feishu_profiles` | 已登记 Profile 的映射。每项必填 `user_data_dir` 与 `customer_id`，同一规范化目录只能登记一次。只做采集的账号也可登记。 |
 | `conversations` | 列表。每项含必填 `target_id`、`sender_account_id`、`url`、`conversation_id`。由 `(target_id, sender_account_id)` 唯一标识。账号须在 `real_accounts` 中声明，URL 须为飞书 `/next/messenger/` 页面，目标会话须为 19 位原生 ID。同一实际会话的 URL 及同一目标别名的实际会话身份必须一致。 |
+| `retired_conversations` | 冷保存归档的真人会话入口，字段同 `conversations`，由发送账号和实际会话唯一标识。仅供原账号使用已签名的历史回执编辑或撤回。 |
 | `feishu_home_url` | 飞书网页源首页字符串，须为飞书或 Lark 的 HTTPS `/next/messenger/` 页面。省略、`null` 或空字符串时沿用 `FEISHU_WEB_HOME_URL`。 |
 | `source_conversations` | 源 ID 到实际会话身份的字符串映射。 |
 | `target_conversations` | 列表。每项含必填 `sender_type`、`target_id`、`conversation_id`。由 `(sender_type, target_id)` 唯一标识。通道为 `FEISHU_WEBHOOK`、`FEISHU_APP_BOT` 或 `FEISHU_REAL_ACCOUNT`。真人显式声明须与同别名的会话配置一致。 |
@@ -122,7 +124,7 @@ Ubuntu 使用安装入口 `fwd` 或兼容入口 `fwd-cli`。服务用户为 `fwd
 
 单目标业务 Webhook 的两个环境字段均为空时禁用后备绑定。提交含线路的快照时，若配置了后备绑定，须同时提供目标 ID 和有效 URL，且快照须含相同 ID 的 Webhook 目标。无线路的快照可直接保存和应用，允许预留绑定，原有线路按停用处理。目标到真实会话的映射继续用于防环。CLI 和总台共用预检，校验失败保持运行库原版本。
 
-同一标准化 Chromium Profile 路径下的飞书采集源共享一个持久化上下文，各源使用独立标签页和水位线。内存探测、稳定期与轮换冷却按上下文执行。上下文重建等待各源完成正在处理的事件；热同步移除单个源时关闭其标签页，最后一个源释放 Profile。
+同一标准化 Chromium Profile 路径下的内置飞书采集和真人代发共享一个持久化上下文，各端使用独立标签页，代发按 Profile 串行。采集按原生账号 ID 排除同 Profile 代发账号发出的消息。内存探测、稳定期与轮换冷却按上下文执行。上下文重建等待各源和发送端释放当前操作，关闭标签页后仅最后一个使用方释放 Profile。
 
 仅含 `FEISHU_WEBHOOK` 目标的规则省略 `allow_image` 时按 `false` 处理。显式开启会在保存或应用前收到校验错误。混合通道按每个目标的运行时能力投递；不支持图片的目标跳过纯图并留下取消原因，图文仅发送正文。此前入库的任务也执行这项能力校验。
 
@@ -138,8 +140,10 @@ Ubuntu 使用安装入口 `fwd` 或兼容入口 `fwd-cli`。服务用户为 `fwd
 
 `POST /api/config/save-apply` 可附带 `webhooks` 数组，每项提供 `target_id` 和 HTTPS `webhook_url`。可用 `conversation_id` 补齐目标会话映射。已有映射时可省略，全新别名必须填写会话 ID 才能应用线路，变更实际会话须使用新别名。会话 ID 可手填，也可从当前页面已拉取的源账号或发送账号会话中选取。URL 仅从写请求进入私有 YAML，配置读取沿用掩码。候选绑定与规则共同通过校验后才进入备份、原子替换和入库流程。
 
-冷配置台通过同源、启动级 Token 保护的 `POST /api/config/profiles` 列出配置目录上级 `profiles/` 的直接子目录及已登记 Profile。登录状态为本地最近一次可信消息页验证结果，未经验证的目录仍可选择或使用自定义路径。发送账号的相对路径按部署 YAML 所在目录解析。
+冷配置台通过同源、启动级 Token 保护的 `POST /api/config/profiles` 按客户列出已发现 Profile、登录验证结果与线路占用角色。旧 Profile 从唯一引用它的客户推断归属，无法唯一确定的可通过 `/api/config/profile-claim` 认领。新建或修改线路仅可选择该客户名下的已验证 Profile。未选择已验证账号时，向导禁用拉群和手工填写会话 ID。未显式选择部署路径时，冷配置台可在成功登记后创建运行配置目录中的 `deployment.yaml`，命令行启动自动读取该默认文件。
 
-`POST /api/config/profile-login` 使用账号标识在私有 `profiles/` 中启动扫码，`/status` 和 `/cancel` 使用返回的会话标识轮询或取消。扫码期间持有同库锁和同 Profile 锁，二维码只在回环会话内提供，完成、取消或失败后清除。失败或取消后，在同库锁释放前清理本次新建且仍归该会话使用的 Profile，保留会话开始前已有的 Profile。弹窗展示安全的中文错误，区分浏览器缺失、目录权限、非飞书跳转及等待超时。
+`POST /api/config/profile-login` 要求传入 `customer_id` 或 `new_customer`，使用账号标识在私有 `profiles/` 中启动扫码，返回 `customer_id` 及会话标识。`/status` 和 `/cancel` 使用会话标识轮询或取消。扫码期间持有同库锁和同 Profile 锁，二维码只在回环会话内提供，完成、取消或失败后清除。成功时原子登记归属、实际验证到的真人账号和新建客户，供页面重载直接使用。失败或取消时清理本次新建且仍归该会话使用的 Profile，保留已有 Profile。
 
-入口依次使用部署配置、`FEISHU_WEB_HOME_URL`、操作员填写的地址及默认的 `https://www.feishu.cn/next/messenger/`。`https://accounts.doubao.com/flow-account/oauth/…` 只用于静默 SSO 中转，单次停留最多 10 秒。提取二维码及确认登录仍要求 `feishu.cn`、`larksuite.com` 或其子域的可信 HTTPS 页面，允许与入口域名不同。首次缺少飞书入口时，登录成功后以确认的消息页原子补齐 `.env`。真人代发从可信会话读取当前账号 ID，在首次保存线路时将经验证的账号与投递目标一起登记到部署 YAML。
+入口依次使用部署配置、`FEISHU_WEB_HOME_URL`、操作员填写的地址及默认的 `https://www.feishu.cn/next/messenger/`。`https://accounts.doubao.com/flow-account/oauth/…` 只用于静默 SSO 中转，单次停留最多 10 秒。提取二维码及确认登录仍要求 `feishu.cn`、`larksuite.com` 或其子域的可信 HTTPS 页面。首次缺少飞书入口时，成功后以确认的消息页原子补齐 `.env`。
+
+冷保存按实际会话归并真人投递绑定，并以 `target_conversations` 保留线路别名。对同一会话换号时，若另有线路引用其他发送账号，拒绝保存并指出关联线路。删除目标和换号时将不再使用的发送账号及会话入口留在历史配置，活动绑定不会保留孤立记录。
