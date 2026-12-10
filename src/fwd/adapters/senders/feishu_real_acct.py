@@ -888,6 +888,12 @@ class FeishuRealAccountSender:
                     _LOG.warning("Feishu Web send unavailable", stage=mask_text(op.stage),
                                  error=_safe_browser_error(exc))
                     failure = SendRetryable(op.stage + ": unavailable")
+                if mutation:
+                    _LOG.warning(
+                        "Feishu Web mutation unavailable", stage=op.stage,
+                        outcome="rejected" if isinstance(failure, MutationRejected) else "unconfirmed",
+                        error_type=type(exc).__name__,
+                    )
             else:
                 if account.session is not None:
                     await self._maintain(account, max(0, deadline - self._clock()))
@@ -983,6 +989,7 @@ class FeishuRealAccountSender:
         self, target: ForwardTarget, downstream_msg_id: str, message: SourceMessage
     ) -> None:
         async def apply(op: _Operation) -> None:
+            op.stage = "edit receipt"
             dest, receipt = self._history(target, downstream_msg_id)
             payload = await self._payload(message)
             if len(receipt.ids) != 1:
@@ -1018,6 +1025,7 @@ class FeishuRealAccountSender:
 
     async def recall(self, target: ForwardTarget, downstream_msg_id: str) -> None:
         async def withdraw(op: _Operation) -> None:
+            op.stage = "recall receipt"
             dest, receipt = self._history(target, downstream_msg_id)
             session = await self._visit(op, dest)
             op.stage = "recall"
