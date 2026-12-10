@@ -429,6 +429,7 @@ class MutationService:
                 text=mask_text(f"同步撤回失败 customer_id={delivery.customer_id} task_id={delivery.task_id}"),
             )
             event_key = await self._alerts.record(repo, event)
+        _LOG.warning("同步撤回失败 task_id=%s", delivery.task_id)
         try:
             await self._alerts.after_commit(event_key)
         except Exception as exc:

@@ -129,7 +129,7 @@ class Locator:
     async def is_visible(self):
         if self.s == "empty":
             return not (self.p.text or self.p.files)
-        return self.s.split("/")[-1] in self.p.flags
+        return self.s in self.p.flags or self.s.split("/")[-1] in self.p.flags
 
     async def get_attribute(self, attr):
         p = self.p
@@ -1018,6 +1018,8 @@ async def test_dispatch_unknown_survives_restart(db, w, fault):
         "multi_fallback",
         "edit_unknown",
         "partial_recall",
+        "first_recall_denied",
+        "last_recall_denied",
         "denied",
         "recall",
         "exit",
@@ -1025,7 +1027,8 @@ async def test_dispatch_unknown_survives_restart(db, w, fault):
     ],
 )
 async def test_mutation_service(db, w, case):
-    multi = case in ("multi_fallback", "partial_recall")
+    partial_denial = case in ("first_recall_denied", "last_recall_denied")
+    multi = partial_denial or case in ("multi_fallback", "partial_recall")
     if multi:
         w.a.flags.add("split")
     await db.ingest(message(images=(w.image(),)) if multi else message())
@@ -1046,7 +1049,10 @@ async def test_mutation_service(db, w, case):
         w.a.flags.add("no-recall")
     if case == "partial_recall":
         w.a.hook = fail_at("wait:row/msg-2")
-    if case in ("recall", "denied", "partial_recall"):
+    denied_id = ids[0] if case == "first_recall_denied" else ids[-1]
+    if partial_denial:
+        w.a.flags.add(f"row/{denied_id}/no-recall")
+    if partial_denial or case in ("recall", "denied", "partial_recall"):
         await db.recall()
     else:
         await db.edit("退出订阅" if case == "exit" else "新版修订")
@@ -1076,10 +1082,9 @@ async def test_mutation_service(db, w, case):
         assert w.a.edits == [("新版修订", [])] and w.a.url.endswith("/history/chat-a")
     if case in ("exit", "recall", "rule_removed"):
         assert not w.a.edits
-    assert w.a.withdrawals == (
-        [] if case in ("historical", "edit_unknown", "denied") else ids
-    )
-    assert len(db.alerts) == int(case == "denied")
+    expected = [] if case in ("historical", "edit_unknown", "denied") else ids
+    assert w.a.withdrawals == [mid for mid in expected if not partial_denial or mid != denied_id]
+    assert len(db.alerts) == int(case == "denied" or partial_denial)
     if db.alerts:
         assert "同步撤回失败" in db.alerts[0] and not w.a.edits
 

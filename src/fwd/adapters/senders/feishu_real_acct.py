@@ -1019,16 +1019,23 @@ class FeishuRealAccountSender:
             dest, receipt = self._history(target, downstream_msg_id)
             session = await self._visit(op, dest)
             op.stage = "recall"
+            rejected = False
             for mid in receipt.ids:
                 await self._verify(session, op.account, dest.conversation_id)
                 if await session.is_recalled(mid):
-                    op.possible = True
                     continue
-                await session.prepare_recall(mid)
+                try:
+                    await session.prepare_recall(mid)
+                except WebDenied:
+                    rejected = True
+                    continue
                 await self._verify(session, op.account, dest.conversation_id)
                 op.possible = True
                 await session.recall(mid)
                 await session.confirm_recall(mid)
+                op.possible = False
+            if rejected:
+                raise WebDenied()
 
         await self._operation(target, withdraw, mutation=True)
 
