@@ -474,6 +474,7 @@ class PlaywrightSessionFactory(_Private):
 class _BrowserGeneration(_Private):
     def __init__(self, session: BrowserSession) -> None:
         self.session = session
+        self.started_at = asyncio.get_running_loop().time()
         self.retired: asyncio.Future[str] = asyncio.get_running_loop().create_future()
         self.closed = asyncio.Event()
         self.leases = 0
@@ -514,6 +515,7 @@ class _BrowserProfile(_Private):
         # Serialize initial tab assignment and redirect discovery. Consumption
         # runs outside this lock and each observer owns its own page.
         self.navigation = asyncio.Lock()
+        self.sending = asyncio.Lock()
         self.generation: _BrowserGeneration | None = None
         self.start_failure: tuple[int, str] = (0, "")
         self.isolated = False
@@ -578,6 +580,7 @@ class FeishuBrowserPool(_Private):
         self._entries: dict[Path, _BrowserProfile] = {}
 
     def attach(self, directory: Path) -> _BrowserProfile:
+        directory = directory.resolve()
         with _profile_lock:
             profile = self._entries.get(directory)
             if (profile is not None and
@@ -603,6 +606,88 @@ class FeishuBrowserPool(_Private):
 
 
 _default_pool = FeishuBrowserPool()
+
+
+class FeishuBrowserTab:
+    """A persistent pool member with a page leased only during send operations."""
+
+    def __init__(self, directory: Path) -> None:
+        self.directory = directory
+        self.profile: _BrowserProfile | None = None
+        self.current: _BrowserGeneration | None = None
+        self.generation: _BrowserGeneration | None = None
+        self.page: Page | None = None
+
+    async def start(self, timeout: float) -> Page:
+        if self.profile is None:
+            self.profile = _default_pool.attach(self.directory)
+        profile = self.profile
+        if self.current is not None:
+            assert self.page is not None
+            return self.page
+        await profile.sending.acquire()
+        try:
+            current = await profile.acquire(timeout)
+        except BaseException:
+            profile.sending.release()
+            raise
+        self.current = current
+        try:
+            if self.generation is not current or self.page is None or self.page.is_closed():
+                self.page = await current.page()
+                self.generation = current
+            return self.page
+        except Exception:
+            current.retire("session_interrupted")
+            await _finish(self.release(timeout))
+            raise
+        except BaseException:
+            await _finish(self.release(timeout))
+            raise
+
+    async def release(self, timeout: float) -> None:
+        profile, current = self.profile, self.current
+        if profile is None or current is None:
+            return
+        self.current = None
+        try:
+            await _finish(profile.release(current, timeout))
+        finally:
+            profile.sending.release()
+
+    async def root_identity(self) -> tuple[int, float]:
+        if self.profile is None or self.generation is None or self.profile.generation is not self.generation:
+            raise SourceError("browser_root_unavailable")
+        root = await self.generation.session.root_process()
+        return root.pid, root.create_time
+
+    async def rotate(self, timeout: float) -> None:
+        profile, generation = self.profile, self.generation
+        if profile is None or generation is None:
+            return
+        async with profile.lock:
+            now = profile.loop.time()
+            allowed_at = max(profile.next_rotation, generation.started_at + _MEMORY_WARMUP_S)
+            if profile.generation is generation and not generation.retired.done() and now >= allowed_at:
+                profile.next_rotation = now + _MEMORY_ROTATION_COOLDOWN_S
+                generation.retire("memory_restart")
+                if not generation.leases:
+                    await profile._shutdown(generation, timeout)
+
+    async def close(self, timeout: float) -> bool:
+        profile = self.profile
+        if profile is None:
+            return True
+        try:
+            if self.page is not None and not self.page.is_closed():
+                await self.page.close()
+        finally:
+            await self.release(timeout)
+            await _default_pool.detach(profile, timeout)
+            self.profile = None
+            self.page = None
+            self.generation = None
+        return not profile.isolated
 
 
 def _origin(url: str) -> tuple[str, str, int]:
@@ -715,6 +800,7 @@ class FeishuWebSource(_Private):
         recovery: RecoveryHooks,
         sessions: BrowserSessionFactory | None = None,
         pool: FeishuBrowserPool | None = None,
+        own_account_ids: frozenset[str] = frozenset(),
         memory: ContextMemoryProbe | None = None,
         media_origins: tuple[str, ...] = (),
         memory_limit_bytes: int = 800_000_000,
@@ -738,6 +824,7 @@ class FeishuWebSource(_Private):
         if any(origin[0] != "https" for origin in self._origins):
             raise ValueError("invalid_media_origin")
         self._parser, self._media, self._hooks = parser, media, recovery
+        self._own_account_ids = own_account_ids
         if pool is not None and sessions is not None:
             raise ValueError("configure either a profile pool or a session factory")
         self._pool = pool if pool is not None else (
@@ -1237,7 +1324,8 @@ class FeishuWebSource(_Private):
                 raise _Parse("invalid_message_time")
         mid = row.native_msg_id
         source = self._channel.source_id
-        if mid not in self._known and not await self._hooks.has_message(source, mid):
+        if (row.sender_id not in self._own_account_ids
+                and mid not in self._known and not await self._hooks.has_message(source, mid)):
             msg = IncomingMessage(
                 source_id=source,
                 native_msg_id=mid,
@@ -1299,6 +1387,8 @@ class FeishuWebSource(_Private):
         row = change.snapshot or await self._snapshot(page, change.reference or mid, mid)
         if row.native_msg_id != mid or not self._identity(row):
             raise _Parse("missing_message_identity")
+        if row.sender_id in self._own_account_ids:
+            return
         kind = self._kind(row)
         text = row.raw_text
         if kind == "CARD":

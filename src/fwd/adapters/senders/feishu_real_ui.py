@@ -41,8 +41,10 @@ from fwd.adapters.senders.feishu_real_acct import (
     LoginRequired,
     WebDenied,
     _PersistentBrowser,
+    _SharedTab,
     _WebUIConfig,
 )
+from fwd.adapters.sources.feishu_web_source import FeishuBrowserTab
 
 if TYPE_CHECKING:
     from playwright.async_api import JSHandle, Locator
@@ -215,7 +217,7 @@ class _ProductionSessionFactory:
     async def create(self, profile: AccountProfile, ui: _WebUIConfig) -> BrowserSession:
         if not isinstance(ui, PlaywrightFeishuWebUI):
             raise WebDenied()
-        return PlaywrightFeishuSession(profile, ui)
+        return PlaywrightFeishuSession(profile, ui, shared_tab=FeishuBrowserTab(profile.user_data_dir))
 
 
 @dataclass(slots=True, repr=False)
@@ -241,8 +243,9 @@ class PlaywrightFeishuSession(_PersistentBrowser):
         ui: PlaywrightFeishuWebUI,
         *,
         confirmation_ms: int = 12000,
+        shared_tab: _SharedTab | None = None,
     ) -> None:
-        super().__init__(profile)
+        super().__init__(profile, shared_tab=shared_tab)
         self.ui = ui
         self._chat = ""
         self._draft: _Draft | None = None
