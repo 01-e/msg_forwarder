@@ -548,6 +548,32 @@ async def test_samples_selectors_switch_parse_and_browser_media(site, tmp_path):
     assert await protocol.probe(page) == "qr_login"
 
 
+@pytest.mark.parametrize(("position", "selector"), [
+    (2, ".chat-image__wrapper"), (9, "figure.rich-text-image img"),
+])
+async def test_captures_image_after_lazy_mount(site, tmp_path, position, selector):
+    page, png = site
+    await page.evaluate("fixture.seed()")
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda _: pytest.fail("image must stay in its browser page")),
+    ) as http:
+        protocol = PlaywrightFeishuPageProtocol(media=MediaManager(cache_dir=tmp_path, client=http))
+        await protocol.open_chat(page, GROUP)
+        row = page.locator(f'[data-id="{mid(position)}"].messageItem-wrapper')
+        await row.locator(selector).evaluate(
+            """node => {
+                const parent = node.parentElement;
+                node.remove();
+                setTimeout(() => parent.append(node), 1100);
+            }"""
+        )
+        captured = await protocol.read_snapshot(page, mid(position))
+        assert len(captured.images) == 1
+        asset = captured.images[0].captured
+        assert asset is not None and asset.status == "ok"
+        assert Path(asset.local_path).read_bytes() == png
+
+
 @pytest.mark.parametrize(
     ("prefix", "with_image"),
     [("正文  BTC\n请看：", False), ("图文  BTC\n请看：", True), ("", False)],

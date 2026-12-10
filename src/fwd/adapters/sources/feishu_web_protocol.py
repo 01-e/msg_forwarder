@@ -91,14 +91,15 @@ const snapshot = (row, info) => {
     const raw = text(content);
     const links = [...(content?.querySelectorAll("a.rich-text-anchor") ?? [])]
         .filter(node => !node.closest(".message-url-preview-container"));
+    const images = media(row).map(wrapper => {
+        const img = wrapper.querySelector("img");
+        const url = img?.currentSrc || img?.getAttribute("src") || "";
+        return url.startsWith("blob:" + location.origin + "/") ||
+            url.startsWith("data:image/png;base64,") ? url : "";
+    });
     return {...info, name: row.querySelector(".message-info-name")?.textContent.trim() ?? "",
         body: raw,
-        images: media(row).map(wrapper => {
-            const img = wrapper.querySelector("img");
-            const url = img?.currentSrc || img?.getAttribute("src") || "";
-            return url.startsWith("blob:" + location.origin + "/") ||
-                url.startsWith("data:image/png;base64,") ? url : "";
-        }),
+        images: !images.length && info.itemType === "image" ? [""] : images,
         quote: preview?.querySelector(".text-only, a.rich-text-anchor") ? text(preview) : null,
         cardTitle: headline?.textContent.trim() || null, cardSummary: summary,
         cardLink: /^https?:\/\//.test(link ?? "") ? link : null,
@@ -195,7 +196,7 @@ _WAIT_IMAGE = script(
     if (records.length !== 1) return false;
     const {row, info} = records[0];
     const data = snapshot(row, info);
-    return data.images.every(Boolean) ? data : false;
+    return data.images.length >= ref.count && data.images.every(Boolean) ? data : false;
     """,
 )
 _KINDS: dict[str, MessageType | Literal["RICH", "QUOTE", "CARD", "FILE"]] = {
@@ -480,9 +481,11 @@ class PlaywrightFeishuPageProtocol:
         if row["images"] and not all(row["images"]):
             try:
                 candidate = await page.wait_for_function(
-                    _WAIT_IMAGE, arg={"chat": row["chat"], "id": row["id"]}, timeout=800
+                    _WAIT_IMAGE,
+                    arg={"chat": row["chat"], "id": row["id"], "count": len(row["images"])},
+                    timeout=2500,
                 )
-            except Exception:
+            except PlaywrightTimeoutError:
                 pass
             else:
                 try:
