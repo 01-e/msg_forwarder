@@ -620,7 +620,9 @@ def shared_pool(rig):
         session = rig.create(directory)
 
         def tab():
-            return Mock(spec=async_api.Page, url=URL)
+            page = Mock(spec=async_api.Page, url=URL)
+            page.is_closed.return_value = False
+            return page
 
         session.page.side_effect = tab
         session.new_page = AsyncMock(side_effect=tab)
@@ -628,6 +630,38 @@ def shared_pool(rig):
 
     rig.factory.create.side_effect = create
     return web.FeishuBrowserPool(rig.factory)
+
+
+async def test_capture_and_sender_tabs_share_context_and_filter_own_messages(rig, tmp_path, monkeypatch):
+    pool = shared_pool(rig)
+    monkeypatch.setattr(web, "_default_pool", pool)
+    directory = tmp_path / "alias" / ".." / "profile"
+    source = await rig.start(sessions=None, pool=pool, own_account_ids=frozenset({"own"}))
+    first = web.FeishuBrowserTab(directory)
+    second = web.FeishuBrowserTab(directory)
+    try:
+        first_page = await first.start(1)
+        waiting = asyncio.create_task(second.start(1))
+        await asyncio.sleep(0)
+        assert first_page is not source._page and not waiting.done()
+        assert len(rig.sessions) == 1
+        await rig.parser.feed(
+            row("own", sender_id="own", quoted_text="Quoted external text"),
+            row("external", sender_id="external", quoted_text="Quoted own text"),
+        )
+        assert rig.callbacks.on_message.await_count == 1
+        assert rig.callbacks.on_message.await_args.args[0].sender_id == "external"
+        await first.close(1)
+        first_page.close.assert_awaited_once()
+        second_page = await asyncio.wait_for(waiting, 1)
+        assert second_page is not first_page and second_page is not source._page
+        assert not rig.sessions[0].close.called
+        await source.stop()
+        assert not rig.sessions[0].close.called
+    finally:
+        await first.close(1)
+        await second.close(1)
+    rig.sessions[0].close.assert_awaited_once()
 
 
 @pytest.mark.parametrize("trigger", ["pressure", "disconnect"])
