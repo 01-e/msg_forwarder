@@ -322,7 +322,8 @@ const ruleGroups = [
     ["include_keywords", "包含关键词", "list", []], ["exclude_keywords", "排除关键词", "list", []],
     ["speaker_whitelist", "发言人白名单", "list", []], ["speaker_blacklist", "发言人黑名单", "list", []],
     ["serial_interval_ms", "串行间隔（毫秒）", "number", 1500],
-    ["allow_image", "转发图片", "check", true], ["status", "状态", enabledStates, "ENABLED"],
+    ["allow_image", "转发图片", "check", true], ["mark_edit_fallback", "编辑补发时加 [已编辑]", "check", false],
+    ["status", "状态", enabledStates, "ENABLED"],
   ]],
 ];
 const targetFields = [
@@ -1016,7 +1017,8 @@ function openWizard(originalRule = null, copy = false) {
     customer: originalRule?.customer_id || "",
     name: rule?.rule_name || "",
     filters: Object.fromEntries(filterFields.map(([name]) => [name, [...(originalRule?.[name] || [])]])),
-    images: originalRule ? !webhookOnly(originalRule) && (originalRule.allow_image ?? true) : false,
+    images: !originalRule || webhookOnly(originalRule) || (originalRule.allow_image ?? true),
+    markEditFallback: originalRule?.mark_edit_fallback ?? false,
   };
   byId("wizard-title").textContent = rule ? "编辑线路" : "新建转发线路";
   renderWizard();
@@ -1356,6 +1358,13 @@ function customerStep(wizard) {
 function filtersStep(wizard) {
   const grid = element("div", undefined, "config-grid");
   grid.append(wizardInput("规则名称（可选）", wizard.name, value => { wizard.name = value; }));
+  const marker = element("input");
+  marker.type = "checkbox";
+  marker.checked = wizard.markEditFallback;
+  marker.addEventListener("change", () => { wizard.markEditFallback = marker.checked; });
+  const label = element("label", undefined, "config-field config-check");
+  label.append(marker, element("span", "编辑补发时加 [已编辑]"));
+  grid.append(label);
   for (const [key, caption] of filterFields) {
     grid.append(wizardInput(caption, wizard.filters[key].join("\n"), value => {
       wizard.filters[key] = value.split(/\r?\n/).filter(line => line.length);
@@ -1440,7 +1449,7 @@ function finishWizard(wizard) {
     target_endpoint: chat.chat_id, auth_profile_path: wizard.profile.trim()};
   const rule = {...(wizard.rule || {rule_id: "rule_" + crypto.randomUUID(), status: "ENABLED", dispatch_mode: "PARALLEL"}),
     ...wizard.filters, customer_id: customer.customer_id, source_id: source.source_id, targets: [binding],
-    allow_image: binding.sender_type !== WEBHOOK && wizard.images};
+    allow_image: binding.sender_type !== WEBHOOK && wizard.images, mark_edit_fallback: wizard.markEditFallback};
   if (wizard.name.trim()) rule.rule_name = wizard.name.trim();
   else delete rule.rule_name;
   if (!isEnabled(source) || !isEnabled(customer)) rule.status = "DISABLED";

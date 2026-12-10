@@ -606,6 +606,7 @@ feishu_profiles:
         expect(wizard.get_by_role("button", name="下一步")).to_be_enabled(timeout=8000)
         wizard_next(wizard)
         wizard.get_by_role("button", name="真人小号代发").click()
+        expect(wizard.get_by_role("checkbox", name="转发图片")).to_be_checked()
         wizard.get_by_label("真人发送账号 Profile").select_option("sender")
         wizard.get_by_role("button", name="拉取目标群列表").click()
         chat = wizard.get_by_role("radio", name="真人接收群 " + picked)
@@ -628,6 +629,9 @@ feishu_profiles:
         chat.check()
         wizard.get_by_role("checkbox", name="转发图片").check()
         wizard_next(wizard)
+        marker = wizard.get_by_role("checkbox", name="编辑补发时加 [已编辑]")
+        expect(marker).not_to_be_checked()
+        marker.check()
         wizard.get_by_label("发言人白名单").fill("speaker")
         wizard.get_by_role("button", name="完成编辑").click()
         save_cold(page, 1)
@@ -641,7 +645,7 @@ feishu_profiles:
     applied = applied_rules(db)
     rule = applied.rules[0]
     assert len(applied.sources) == 1 and rule.rule_id == "forward" and rule.source_id == "s"
-    assert rule.allow_image and rule.speaker_whitelist == ("speaker",)
+    assert rule.allow_image and rule.mark_edit_fallback and rule.speaker_whitelist == ("speaker",)
     assert [target.sender_account_id for target in rule.targets] == ["sender"]
     bindings = yaml.safe_load(deployment.read_bytes())["conversations"]
     assert {binding["conversation_id"] for binding in bindings} == {picked}
