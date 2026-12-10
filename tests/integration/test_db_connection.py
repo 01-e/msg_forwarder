@@ -67,6 +67,8 @@ async def test_existing_database_gains_sync_schema_on_reopen(tmp_path: Path) -> 
         async with open_database(path) as connection:
             await connection.execute("DROP TABLE target_syncs")
             await connection.execute("DROP INDEX uq_delivery_destination_task")
+            await connection.execute("ALTER TABLE forward_rules DROP COLUMN mark_edit_fallback")
+            await connection.execute("ALTER TABLE delivery_tasks DROP COLUMN mark_edit_fallback")
             await connection.execute(
                 "INSERT INTO customers VALUES (?,?,?,?,?)", ("legacy", "Legacy", "ENABLED", 1, 2),
             )
@@ -75,6 +77,11 @@ async def test_existing_database_gains_sync_schema_on_reopen(tmp_path: Path) -> 
             async with open_database(path) as connection:
                 assert await connection.execute_fetchall("SELECT * FROM target_syncs") == []
                 assert await connection.execute_fetchall("SELECT customer_id FROM customers") == [("legacy",)]
+                for table in ("forward_rules", "delivery_tasks"):
+                    assert await connection.execute_fetchall(
+                        "SELECT dflt_value FROM pragma_table_info(?) WHERE name=?",
+                        (table, "mark_edit_fallback"),
+                    ) == [("0",)]
                 assert await connection.execute_fetchall("PRAGMA foreign_key_check") == []
     assert not list(tmp_path.iterdir())
 
