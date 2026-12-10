@@ -5,10 +5,12 @@ import base64
 import time
 from threading import Event
 
+import pytest
 import yaml
 from test_console_configuration import RULES, cold_body, editor, get, send
 
 from fwd.adapters.config_files import engine_lock, file_lock
+from fwd.application.config_service import ConfigError
 from fwd.cli import console_profiles, feishu_chats, feishu_login
 
 HOME = "https://tenant.feishu.cn/next/messenger/"
@@ -113,25 +115,46 @@ def test_qr_login_verifies_profile_and_can_register_real_sender(tmp_path, monkey
         config.close()
 
 
-def test_cancelled_qr_login_discards_qr_and_releases_lease(tmp_path, monkeypatch):
+@pytest.mark.parametrize("existing", [False, True], ids=["new", "existing"])
+@pytest.mark.parametrize("outcome", ["failed", "cancelled"])
+def test_incomplete_qr_login_cleans_only_new_profiles(tmp_path, monkeypatch, existing, outcome):
     root = tmp_path / "config"
     root.mkdir()
+    directory = tmp_path / "profiles" / "unfinished"
+    previous = directory / "previous"
+    if existing:
+        directory.mkdir(parents=True)
+        previous.write_text("keep this existing profile", encoding="utf-8")
     config = editor(root, reference=None, cold=True, overrides={"FEISHU_WEB_HOME_URL": HOME})
 
-    async def login(_directory, _home, publish):
+    message = "未找到 Playwright Chromium，请检查浏览器安装和 PLAYWRIGHT_BROWSERS_PATH"
+
+    async def login(profile, _home, publish):
+        assert profile == directory
+        (profile / "Cache").mkdir()
+        (profile / "Cache" / "fixture").write_bytes(b"partial Chromium data")
+        if outcome == "failed":
+            raise ConfigError(message)
         publish(PNG)
         await asyncio.Future()
 
     monkeypatch.setattr(feishu_login, "login_web", login)
     monkeypatch.setattr(feishu_chats, "profile_busy", lambda _: False)
     try:
-        status, response = request(config, "profile-login", {"name": "cancelled"})
+        status, response = request(config, "profile-login", {"name": directory.name})
         assert status == 202
         job = response["job"]
-        wait_for(config, job, "qr_ready")
-        assert request(config, "profile-login/cancel", {"job": job})[1]["qr"] == ""
-        assert wait_for(config, job, "cancelled")["profile"] is None
-        assert console_profiles.verified_profile(tmp_path / "profiles" / "cancelled") is None
+        if outcome == "cancelled":
+            wait_for(config, job, "qr_ready")
+            assert request(config, "profile-login/cancel", {"job": job})[1]["qr"] == ""
+        done = wait_for(config, job, outcome)
+        assert done["qr"] == "" and done["profile"] is None
+        assert done["message"] == (message if outcome == "failed" else "")
+        assert console_profiles.verified_profile(directory) is None
+        assert directory.exists() is existing
+        if existing:
+            assert previous.read_text(encoding="utf-8") == "keep this existing profile"
+        assert bool(request(config, "profiles", {})[1]["profiles"]) is existing
         with file_lock(engine_lock(root / "fwd.db")):
             pass
     finally:

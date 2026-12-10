@@ -7,14 +7,20 @@ import os
 import re
 import secrets
 from collections.abc import Callable, Mapping
-from contextlib import AbstractContextManager
+from contextlib import AbstractContextManager, ExitStack
 from dataclasses import dataclass, field
 from http import HTTPStatus
 from pathlib import Path
+from shutil import rmtree
 from threading import Event, Lock, Thread
 from typing import NamedTuple
 
-from fwd.adapters.config_files import file_lock, private_bytes, replace_config
+from fwd.adapters.config_files import (
+    LockUnavailable,
+    file_lock,
+    private_bytes,
+    replace_config,
+)
 from fwd.adapters.feishu_dom import messenger_url, native_id
 from fwd.application.config_service import ConfigError
 from fwd.cli import feishu_chats, feishu_login
@@ -58,6 +64,19 @@ def relative_profile(directory: Path, base: Path) -> str:
         return Path(os.path.relpath(directory, base)).as_posix()
     except ValueError:  # Windows drive mismatch.
         return directory.as_posix()
+
+
+def _remove_new_profile(directory: Path, parent: Path, created: os.stat_result) -> None:
+    try:
+        if (not directory.parent.is_symlink() and not directory.is_symlink()
+                and directory.resolve() == parent / directory.name
+                and os.path.samestat(directory.lstat(), created)):
+            # Chromium may have written cache files before login was cancelled.
+            rmtree(directory)
+    except FileNotFoundError:
+        pass
+    except OSError:
+        raise ConfigError("无法清理本次新建的 Profile，请检查目录权限或 Chromium 是否已退出") from None
 
 
 def discover_profiles(root: Path, sources: Mapping[Path, str], accounts: Mapping[Path, str]) -> list[dict[str, object]]:
@@ -105,7 +124,7 @@ class ProfileLogins:
             raise ConfigError("请填写有效的飞书 /next/messenger/ 消息页入口") from None
         parent = self._root.parent / "profiles"
         directory = parent / name
-        if parent.is_symlink() or directory.is_symlink() or directory.resolve().parent != parent.resolve():
+        if parent.is_symlink() or directory.is_symlink() or directory.resolve() != parent.resolve() / name:
             raise ConfigError("扫码登录目录必须在本地 profiles 目录中")
         with self._guard:
             if self._job and self._job.state in _PENDING:
@@ -159,23 +178,44 @@ class ProfileLogins:
     def _run(self, job: _Job, home: str, on_verified: Callable[[str], None]) -> None:
         state, message = "failed", "扫码登录未完成，请重试"
         try:
-            with self._lease():
-                if job.directory.is_symlink() or job.directory.parent.is_symlink():
+            with self._lease(), ExitStack() as cleanup:
+                directory = job.directory
+                parent = directory.parent
+                resolved_parent = parent.resolve()
+                if parent.is_symlink() or directory.is_symlink() or directory.resolve() != resolved_parent / directory.name:
                     raise ConfigError("扫码登录目录必须在本地 profiles 目录中")
-                job.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-                with file_lock(job.directory / ".fwd-chat-list.lock"):
-                    if feishu_chats.profile_busy(job.directory):
+                parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                try:
+                    directory.mkdir(mode=0o700)
+                except FileExistsError:
+                    if not directory.is_dir() or directory.resolve() != resolved_parent / directory.name:
+                        raise ConfigError("账号标识对应的 Profile 路径不可用") from None
+                else:
+                    cleanup.callback(_remove_new_profile, directory, resolved_parent, directory.lstat())
+                with ExitStack() as profile_lock:
+                    try:
+                        profile_lock.enter_context(file_lock(directory / ".fwd-chat-list.lock"))
+                    except LockUnavailable:
+                        cleanup.pop_all()
+                        raise
+                    if feishu_chats.profile_busy(directory):
+                        cleanup.pop_all()
                         raise ConfigError("该 Profile 正在使用，请先关闭对应浏览器")
                     actual, account = asyncio.run(self._scan(job, home))
                     if job.cancelled.is_set():
                         raise asyncio.CancelledError
-                    record_login(job.directory, actual, account)
+                    record_login(directory, actual, account)
                     on_verified(actual)
+                cleanup.pop_all()
             state, message = "succeeded", ""
         except asyncio.CancelledError:
             state, message = "cancelled", ""
         except (ConfigError, ConsoleConfigError) as error:
             message = str(error)
+        except LockUnavailable:
+            message = "该 Profile 正在使用，请先关闭对应浏览器"
+        except PermissionError:
+            message = "无法创建或写入 Profile，请检查配置目录上级的 profiles 目录权限"
         except Exception:
             message = "无法启动登录或保存 Profile，请检查目录和 Chromium 状态"
         finally:
