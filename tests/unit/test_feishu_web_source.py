@@ -640,7 +640,11 @@ async def test_capture_and_sender_tabs_share_context_and_filter_own_messages(rig
     first = web.FeishuBrowserTab(directory)
     second = web.FeishuBrowserTab(directory)
     try:
-        first_page = await first.start(1)
+        async with pool._entries[directory.resolve()].navigation:
+            opening = asyncio.create_task(first.start(1))
+            await asyncio.sleep(0)
+            assert not opening.done() and not rig.sessions[0].new_page.called
+        first_page = await asyncio.wait_for(opening, 1)
         waiting = asyncio.create_task(second.start(1))
         await asyncio.sleep(0)
         assert first_page is not source._page and not waiting.done()

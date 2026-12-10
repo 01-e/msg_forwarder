@@ -635,8 +635,13 @@ class FeishuBrowserTab:
         self.current = current
         try:
             if self.generation is not current or self.page is None or self.page.is_closed():
-                self.page = await current.page()
-                self.generation = current
+                # A source recovering from a redirect may adopt a newly opened
+                # page. Do not create a sender page during that discovery.
+                async with profile.navigation:
+                    if current.retired.done():
+                        raise SourceError("browser generation retired")
+                    self.page = await current.page()
+                    self.generation = current
             return self.page
         except Exception:
             current.retire("session_interrupted")
