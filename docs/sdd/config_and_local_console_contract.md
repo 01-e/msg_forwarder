@@ -118,7 +118,7 @@ V2 扩展阶段 2 的 GET 路由，保留只读监控。写端点只接受 JSON�
 
 ## 9. 阶段 4 · Step 3 生产部署与飞书网页登录
 
-Ubuntu 使用安装入口 `fwd` 或兼容入口 `fwd-cli`。服务用户为 `fwd`，工作目录为 `/srv/fwd_runtime/config`。脚本首次生成私有环境、空规则及空部署文件，重跑保留已有文件。在 Linux 的 CLI 启动路径中，Chromium 缓存依次取非空进程环境、文件配置、`/srv/fwd_runtime/browsers`。systemd 单元通过 `EnvironmentFile` 传入的配置项也遵循既有进程覆盖和总台字段锁定约定。
+Ubuntu 使用安装入口 `fwd` 或兼容入口 `fwd-cli`。服务用户为 `fwd`，工作目录为 `/srv/fwd_runtime/config`。脚本首次生成私有环境、空规则及空部署文件，重跑保留已有文件。命令行和冷配置台优先使用非空进程环境或 `.env` 中的 `PLAYWRIGHT_BROWSERS_PATH`，接着检查运行配置目录上级的非空 `browsers/`，最后采用 Playwright 默认缓存。systemd 单元通过 `EnvironmentFile` 传入的配置项也遵循既有进程覆盖和总台字段锁定约定。
 
 单目标业务 Webhook 的两个环境字段均为空时禁用后备绑定。提交含线路的快照时，若配置了后备绑定，须同时提供目标 ID 和有效 URL，且快照须含相同 ID 的 Webhook 目标。无线路的快照可直接保存和应用，允许预留绑定，原有线路按停用处理。目标到真实会话的映射继续用于防环。CLI 和总台共用预检，校验失败保持运行库原版本。
 
@@ -140,4 +140,6 @@ Ubuntu 使用安装入口 `fwd` 或兼容入口 `fwd-cli`。服务用户为 `fwd
 
 冷配置台通过同源、启动级 Token 保护的 `POST /api/config/profiles` 列出配置目录上级 `profiles/` 的直接子目录及已登记 Profile。登录状态为本地最近一次可信消息页验证结果，未经验证的目录仍可选择或使用自定义路径。发送账号的相对路径按部署 YAML 所在目录解析。
 
-`POST /api/config/profile-login` 使用账号标识在私有 `profiles/` 中启动扫码，`/status` 和 `/cancel` 使用返回的会话标识轮询或取消。扫码期间持有同库锁和同 Profile 锁，二维码只在回环会话内提供，完成、取消或失败后清除。入口依次使用部署配置、`FEISHU_WEB_HOME_URL`、操作员填写的地址及默认的 `https://www.feishu.cn/next/messenger/`。认证跳转须落在 `feishu.cn`、`larksuite.com` 或其子域的可信 HTTPS 页面，允许与入口域名不同。首次缺少飞书入口时，登录成功后以确认的消息页原子补齐 `.env`。真人代发从可信会话读取当前账号 ID，在首次保存线路时将经验证的账号与投递目标一起登记到部署 YAML。
+`POST /api/config/profile-login` 使用账号标识在私有 `profiles/` 中启动扫码，`/status` 和 `/cancel` 使用返回的会话标识轮询或取消。扫码期间持有同库锁和同 Profile 锁，二维码只在回环会话内提供，完成、取消或失败后清除。失败或取消后，在同库锁释放前清理本次新建且仍归该会话使用的 Profile，保留会话开始前已有的 Profile。弹窗展示安全的中文错误，区分浏览器缺失、目录权限、非飞书跳转及等待超时。
+
+入口依次使用部署配置、`FEISHU_WEB_HOME_URL`、操作员填写的地址及默认的 `https://www.feishu.cn/next/messenger/`。`https://accounts.doubao.com/flow-account/oauth/…` 只用于静默 SSO 中转，单次停留最多 10 秒。提取二维码及确认登录仍要求 `feishu.cn`、`larksuite.com` 或其子域的可信 HTTPS 页面，允许与入口域名不同。首次缺少飞书入口时，登录成功后以确认的消息页原子补齐 `.env`。真人代发从可信会话读取当前账号 ID，在首次保存线路时将经验证的账号与投递目标一起登记到部署 YAML。
