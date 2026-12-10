@@ -179,7 +179,7 @@ const inspectRow = (row, chat) => {
         editTime: timestamp(field(entity, "editTimeMs")),
         updateTime: /^[1-9][0-9]{9}$/.test(String(update)) ? Number(update) * 1000 : timestamp(update),
         local: model.isLocal?.() === true,
-        committed: ID(id) && model.isSuccess?.() === true && model.isLocal?.() === false &&
+        committed: ID(id) && (recall || model.isSuccess?.() === true) && model.isLocal?.() === false &&
             model.isSending?.() === false && model.isFail?.() === false && (!recalled || recall),
         recall, editing, itemType
     };

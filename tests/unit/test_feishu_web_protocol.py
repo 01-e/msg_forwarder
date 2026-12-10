@@ -698,7 +698,11 @@ async def test_observation_certifies_edits_recall_and_recycled_rows(site):
         assert isinstance(edit, Edit) and edit.snapshot
         assert edit.snapshot.raw_text == "DOM sample self 1127 v2"
         await page.evaluate("""() => fixture.rows().lastElementChild.replaceWith(
-            fixture.attach(fixture.template(8), 10, {recall:true})
+            fixture.attach(fixture.template(8), 10, {recall:false})
+        )""")
+        assert await observer.poll() == ()
+        await page.evaluate("""() => fixture.rows().lastElementChild.replaceWith(
+            fixture.attach(fixture.template(8), 10, {recall:true, unconfirmed:true})
         )""")
         (recall,) = await observer.poll()
         assert isinstance(recall, Recall) and recall.native_msg_id == mid(10)
