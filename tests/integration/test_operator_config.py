@@ -32,15 +32,31 @@ def test_apply_checks_webhook_bindings_in_both_directions(tmp_path, monkeypatch)
 
 
 @pytest.mark.parametrize(("process", "file", "expected"), [
-    (None, "", "/srv/fwd_runtime/browsers"), (None, "/file", "/file"), ("/manual", "/file", "/manual"),
+    (None, "", "sibling"), (None, "/file", "/file"), ("", "/file", "/file"),
+    ("/manual", "/file", "/manual"),
 ])
-def test_linux_browser_location_precedence(tmp_path, monkeypatch, process, file, expected):
-    monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr(main.sys, "platform", "linux")
+def test_browser_location_precedence(tmp_path, monkeypatch, process, file, expected):
+    config = tmp_path / "config"
+    config.mkdir()
+    browsers = tmp_path / "browsers"
+    (browsers / "chromium-fixture").mkdir(parents=True)
+    monkeypatch.chdir(config)
     monkeypatch.delenv("FWD_DEPLOYMENT", raising=False)
     monkeypatch.delenv("PLAYWRIGHT_BROWSERS_PATH", raising=False)
-    if process:
+    if process is not None:
         monkeypatch.setenv("PLAYWRIGHT_BROWSERS_PATH", process)
     Path(".env").write_text("PLAYWRIGHT_BROWSERS_PATH=" + file, encoding="utf-8")
     main._settings(None)
-    assert main.os.environ["PLAYWRIGHT_BROWSERS_PATH"] == expected
+    assert main.os.environ["PLAYWRIGHT_BROWSERS_PATH"] == (str(browsers) if expected == "sibling" else expected)
+
+
+@pytest.mark.parametrize("exists", [False, True])
+def test_browser_location_keeps_playwright_default_without_nonempty_cache(tmp_path, monkeypatch, exists):
+    config = tmp_path / "config"
+    config.mkdir()
+    if exists:
+        (tmp_path / "browsers").mkdir()
+    monkeypatch.chdir(config)
+    monkeypatch.delenv("PLAYWRIGHT_BROWSERS_PATH", raising=False)
+    main._set_browser_path({})
+    assert "PLAYWRIGHT_BROWSERS_PATH" not in main.os.environ
