@@ -14,6 +14,7 @@ from typer.testing import CliRunner
 from fwd.adapters import local_console
 from fwd.adapters.config_files import engine_lock, file_lock
 from fwd.adapters.console_snapshot import applied_rules
+from fwd.cli import console_profiles
 from fwd.cli import main as cli
 from fwd.cli.console_configuration import ConsoleConfiguration, RestartPlan
 from fwd.cli.console_env import effective_env
@@ -114,7 +115,13 @@ def folder(tmp_path):
     (tmp_path / ".env").write_bytes(ENV.replace("\n", "\r\n").encode())
     (tmp_path / "deployment.yaml").write_text(DEPLOYMENT, encoding="utf-8")
     (tmp_path / "rules.yaml").write_text(RULES, encoding="utf-8")
+    verify_profile_fixture(tmp_path / "profile")
     return tmp_path
+
+
+def verify_profile_fixture(path, account="1000000000000000003"):
+    path.mkdir(parents=True, exist_ok=True)
+    console_profiles.record_login(path, "https://fixture.feishu.cn/next/messenger/", account)
 
 
 def editor(
@@ -322,16 +329,17 @@ real_accounts:
     assert "1000000000000000004" in deployment.read_text(encoding="utf-8")
 
 
-@pytest.mark.parametrize("deployment_exists", [True, False])
-def test_cold_first_line_applies_a_new_webhook_to_an_empty_configuration(tmp_path, deployment_exists):
+@pytest.mark.parametrize("explicit_reference", [True, False])
+def test_cold_first_line_applies_a_new_webhook_with_a_registered_profile(tmp_path, explicit_reference):
     (tmp_path / ".env").write_text(
-        "FWD_DEPLOYMENT=deployment.yaml\nFEISHU_WEB_HOME_URL=https://fixture.feishu.cn/next/messenger/\n",
+        ("FWD_DEPLOYMENT=deployment.yaml\n" if explicit_reference else "")
+        + "FEISHU_WEB_HOME_URL=https://fixture.feishu.cn/next/messenger/\n",
         encoding="utf-8",
     )
     deployment = tmp_path / "deployment.yaml"
-    if deployment_exists:
-        deployment.write_text("{}\n", encoding="utf-8")
-    configuration = editor(tmp_path, cold=True)
+    deployment.write_text("feishu_profiles: {profile: {user_data_dir: profile, customer_id: demo}}\n", encoding="utf-8")
+    verify_profile_fixture(tmp_path / "profile")
+    configuration = editor(tmp_path, cold=True, reference="deployment.yaml" if explicit_reference else None)
     snapshot = get(configuration)
     assert snapshot["rules"]["data"] == {"customers": [], "sources": [], "rules": []}
     rules = yaml.safe_load(RULES)

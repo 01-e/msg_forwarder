@@ -17,7 +17,7 @@ import yaml
 from playwright.async_api import BrowserType, ElementHandle, Locator, Page
 from playwright.async_api import Error as PlaywrightError
 from playwright.sync_api import expect, sync_playwright
-from test_console_configuration import DEPLOYMENT, RULES
+from test_console_configuration import DEPLOYMENT, RULES, verify_profile_fixture
 
 from fwd.adapters.config_files import engine_lock, file_lock
 from fwd.adapters.console_snapshot import applied_rules
@@ -116,6 +116,7 @@ def seed_rules(folder):
         "FWD_DEPLOYMENT=deployment.yaml\nFEISHU_WEB_HOME_URL=https://fixture.feishu.cn/next/messenger/\n",
         encoding="utf-8",
     )
+    verify_profile_fixture(folder / "profile")
 
 
 def field(page, path):
@@ -295,10 +296,13 @@ def test_cold_console_displays_qr_after_auth_redirect(
     try:
         with start_console("127.0.0.1", port, snapshot):
             page.goto(url)
-            page.get_by_text("客户、采集源与账号高级管理", exact=True).click(timeout=10_000)
             page.locator("#cold-login").click(timeout=10_000)
             page.locator("#profile-login-name").fill("new-account")
-            page.get_by_role("button", name="生成二维码").click()
+            start = page.get_by_role("button", name="生成二维码")
+            expect(start).to_be_disabled()
+            page.locator("#profile-login-customer").select_option(label="+ 新建客户")
+            page.get_by_label("新客户名称").fill("扫码创建的客户")
+            start.click()
             image = page.locator("#profile-login-qr")
             if stalled_url:
                 expect(page.locator("#profile-login-status")).to_contain_text("SSO 跳转超时", timeout=10_000)
@@ -320,12 +324,19 @@ def test_cold_console_displays_qr_after_auth_redirect(
             expect(page.locator("#config-toast")).to_contain_text("飞书登录成功", timeout=10_000)
             expect(image).to_be_hidden()
             assert image.get_attribute("src") is None
+            group = page.locator(".customer-profile-group").filter(has_text="扫码创建的客户")
+            expect(group).to_contain_text("new-account")
+            expect(group.get_by_text("已验证登录", exact=True)).to_be_visible()
+            expect(group.get_by_text("空闲", exact=True)).to_be_visible()
     finally:
         config.close()
 
     assert visited == [*redirects, login_url, signed_in]
     profile = console_profiles.verified_profile(tmp_path / "profiles" / "new-account")
     assert profile and profile.home == signed_in
+    customer = yaml.safe_load((root / "rules.yaml").read_bytes())["customers"][0]
+    profiles = yaml.safe_load((root / "deployment.yaml").read_bytes())["feishu_profiles"]
+    assert profiles["new-account"]["customer_id"] == customer["customer_id"]
     saved_home = effective_env(env_path.read_text(encoding="utf-8"), {}).get("FEISHU_WEB_HOME_URL")
     assert saved_home == (None if configured_home else signed_in)
 
@@ -350,12 +361,17 @@ def test_cold_console_can_save_an_empty_configuration(tmp_path, port, page):
 def test_cold_console_creates_the_first_webhook_route_with_a_discovered_profile(tmp_path, port, page):
     root = tmp_path / "config"
     root.mkdir()
-    (tmp_path / "profiles" / "source").mkdir(parents=True)
+    verify_profile_fixture(tmp_path / "profiles" / "source")
     (root / ".env").write_text(
         "FWD_DEPLOYMENT=deployment.yaml\nFEISHU_WEB_HOME_URL=https://fixture.feishu.cn/next/messenger/\n",
         encoding="utf-8",
     )
-    (root / "deployment.yaml").write_text("{}\n", encoding="utf-8")
+    (root / "deployment.yaml").write_text(
+        "feishu_profiles: {source: {user_data_dir: ../profiles/source, customer_id: demo}}\n", encoding="utf-8",
+    )
+    customers_only = yaml.safe_load(RULES)
+    customers_only.update(sources=[], rules=[])
+    (root / "rules.yaml").write_text(yaml.safe_dump(customers_only), encoding="utf-8")
     source = "1000000000000000001"
     receiver = "1000000000000000002"
     secret_url = "https://example.test/webhook-first-route-fixture"
@@ -364,6 +380,9 @@ def test_cold_console_creates_the_first_webhook_route_with_a_discovered_profile(
         page.goto(url)
         page.get_by_role("button", name="新建转发线路").click()
         wizard = page.get_by_role("dialog", name="新建转发线路")
+        expect(wizard.get_by_role("button", name="下一步")).to_be_disabled()
+        wizard.get_by_label("归属客户").select_option("demo")
+        wizard_next(wizard)
         expect(wizard.get_by_label("采集账号 Profile 路径")).to_have_value("../profiles/source")
         wizard.get_by_role("button", name="拉取侧边栏群列表").click()
         wizard.get_by_role("radio", name="源群 " + source).check()
@@ -373,8 +392,6 @@ def test_cold_console_creates_the_first_webhook_route_with_a_discovered_profile(
         wizard.get_by_label("Webhook 地址").fill(secret_url)
         wizard.get_by_label("目标群会话 ID").fill(receiver)
         wizard_next(wizard)
-        wizard.get_by_role("button", name="新建客户").click()
-        wizard.get_by_label("客户名称").fill("首个客户")
         wizard.get_by_role("button", name="添加线路").click()
         with page.expect_request("**/api/config/save-apply") as request:
             save_cold(page, 1)
@@ -412,6 +429,7 @@ def test_cold_console_deletes_only_unreferenced_customers_and_shows_one_error(tm
         line.get_by_role("button", name="编辑").click()
         wizard = page.get_by_role("dialog", name="编辑线路")
         wizard_next(wizard)
+        wizard_next(wizard)
         wizard.get_by_role("button", name="填写新 Webhook 地址").click()
         wizard.get_by_label("目标别名").fill("loop")
         wizard.get_by_label("Webhook 地址").fill("https://open.feishu.cn/open-apis/bot/v2/hook/synthetic-loop")
@@ -425,6 +443,7 @@ def test_cold_console_deletes_only_unreferenced_customers_and_shows_one_error(tm
         assert path.read_bytes() == original
 
         line.get_by_role("button", name="编辑").click()
+        wizard_next(wizard)
         wizard_next(wizard)
         wizard.get_by_label("目标别名").select_option("hook")
         wizard_next(wizard)
@@ -451,6 +470,8 @@ def test_cold_console_single_route_and_copy_reuse_source_and_save_webhook(tmp_pa
         expect(page.get_by_role("button", name="保存并生效")).to_be_disabled()
         page.get_by_role("button", name="新建转发线路").click()
         wizard = page.get_by_role("dialog", name="新建转发线路")
+        wizard.get_by_label("归属客户").select_option("demo")
+        wizard_next(wizard)
         wizard.get_by_role("button", name="拉取侧边栏群列表").click()
         first_choice = wizard.get_by_role("radio", name="源测试群呀 " + first)
         second_choice = wizard.get_by_role("radio", name="备选测试群 " + second)
@@ -465,7 +486,6 @@ def test_cold_console_single_route_and_copy_reuse_source_and_save_webhook(tmp_pa
         expect(images).to_be_disabled()
         expect(images).not_to_be_checked()
         wizard_next(wizard)
-        expect(wizard.get_by_label("归属客户")).to_have_value("demo")
         wizard.get_by_label("包含关键词").fill("交付\n验收")
         wizard.get_by_role("button", name="添加线路").click()
 
@@ -486,6 +506,8 @@ def test_cold_console_single_route_and_copy_reuse_source_and_save_webhook(tmp_pa
                    and not rule.allow_image for rule in applied.rules)
         assert path.with_suffix(".yaml.bak").read_bytes() == baseline
         first_line.get_by_role("button", name="复制").click()
+        expect(wizard.get_by_label("归属客户")).to_have_value("demo")
+        wizard_next(wizard)
         expect(first_choice).to_be_checked()
         wizard_next(wizard)
         wizard.get_by_role("button", name="填写新 Webhook 地址").click()
@@ -499,7 +521,6 @@ def test_cold_console_single_route_and_copy_reuse_source_and_save_webhook(tmp_pa
         wizard.get_by_label("从已拉取的群选择").select_option(second)
         expect(wizard.get_by_label("目标群会话 ID")).to_have_value(second)
         wizard_next(wizard)
-        expect(wizard.get_by_label("归属客户")).to_have_value("demo")
         expect(wizard.get_by_label("包含关键词")).to_have_value("交付\n验收")
         wizard.get_by_role("button", name="添加线路").click()
         assert deployment.read_bytes() == original_deployment
@@ -541,13 +562,17 @@ def test_cold_console_edits_to_one_real_destination_and_locks_an_open_wizard(tmp
     deployment.write_text(DEPLOYMENT + """
 real_accounts:
   sender:
-    user_data_dir: sender-profile
+    user_data_dir: profile
     expected_account_id: "1000000000000000003"
+feishu_profiles:
+  profile:
+    user_data_dir: profile
+    customer_id: demo
 """, encoding="utf-8")
     db = tmp_path / "forwarder.db"
     picked = "1000000000000000004"
     manual = "1000000000000000006"
-    stub_sidebar(page, {"sender-profile": [(picked, "真人接收群")]})
+    stub_sidebar(page, {"profile": [(picked, "真人接收群")]})
     with serve(tmp_path, port, cold=True) as (url, _):
         with file_lock(engine_lock(db)):
             page.goto(url)
@@ -563,6 +588,7 @@ real_accounts:
         expect(page.locator("#cold-state")).to_have_text("已停服 · 可编辑")
         page.get_by_role("button", name="编辑").click()
         wizard = page.get_by_role("dialog", name="编辑线路")
+        wizard_next(wizard)
         with file_lock(engine_lock(db)):
             expect(wizard.get_by_role("button", name="下一步")).to_be_disabled(timeout=8000)
             expect(wizard.get_by_label("采集账号 Profile 路径")).to_be_disabled()
@@ -591,15 +617,13 @@ real_accounts:
         chat.check()
         wizard.get_by_role("checkbox", name="转发图片").check()
         wizard_next(wizard)
-        wizard.get_by_role("button", name="新建客户").click()
-        wizard.get_by_label("客户名称").fill("渠道客户")
         wizard.get_by_label("发言人白名单").fill("speaker")
         wizard.get_by_role("button", name="完成编辑").click()
         save_cold(page, 1)
         line = page.locator(".cold-line")
         expect(line).to_contain_text("真人接收群")
         expect(line).to_contain_text("图文")
-        expect(line).to_contain_text("渠道客户")
+        expect(line).to_contain_text("Fixture")
         page.set_viewport_size({"width": 390, "height": 844})
         assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
 
