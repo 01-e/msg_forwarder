@@ -21,7 +21,7 @@ from test_console_configuration import DEPLOYMENT, RULES
 from fwd.adapters.config_files import engine_lock, file_lock
 from fwd.adapters.console_snapshot import applied_rules
 from fwd.adapters.local_console import start_console
-from fwd.cli import console_configuration, console_profiles, main
+from fwd.cli import console_configuration, console_profiles, feishu_login, main
 from fwd.cli.console_env import effective_env
 
 
@@ -146,13 +146,15 @@ def save_cold(page, version):
     expect(page.locator("#cold-version")).to_have_text(f"配置版本 {version}")
 
 
-@pytest.mark.parametrize(("configured_home", "auth_host"), [
-    ("https://tenant.feishu.cn/next/messenger/", "accounts.feishu.cn"),
-    ("", "passport.feishu.cn"),
-    ("https://tenant.larksuite.com/next/messenger/", "accounts.larksuite.com"),
+@pytest.mark.parametrize(("configured_home", "auth_host", "sso"), [
+    ("https://tenant.feishu.cn/next/messenger/", "accounts.feishu.cn", None),
+    ("https://tenant.feishu.cn/next/messenger/", "accounts.feishu.cn", "returns"),
+    ("https://tenant.feishu.cn/next/messenger/", "accounts.feishu.cn", "stalls"),
+    ("", "passport.feishu.cn", None),
+    ("https://tenant.larksuite.com/next/messenger/", "accounts.larksuite.com", None),
 ])
 def test_cold_console_displays_qr_after_auth_redirect(
-    tmp_path, port, page, monkeypatch, configured_home, auth_host,
+    tmp_path, port, page, monkeypatch, configured_home, auth_host, sso,
 ):
     root = tmp_path / "config"
     root.mkdir()
@@ -161,9 +163,23 @@ def test_cold_console_displays_qr_after_auth_redirect(
     env_path.write_text("FWD_DEPLOYMENT=deployment.yaml\n", encoding="utf-8")
     home = configured_home or "https://www.feishu.cn/next/messenger/"
     auth = f"https://{auth_host}/accounts/page/login"
+    login_url = auth
+    redirects = {home: (auth, 0)}
+    stalled_url = None
+    if sso:
+        authorize = "https://accounts.doubao.com/flow-account/oauth/authorize/?biz_name=feishu&prompt=none"
+        unlogin = "https://accounts.doubao.com/flow-account/oauth/authorize/unlogin?fixture=1"
+        login_url = auth + "?fixture=1&force_use_feishu_login=1"
+        redirects.update({auth: (authorize, 0), authorize: (unlogin, 350)})
+        if sso == "stalls":
+            stalled_url = unlogin
+            monkeypatch.setattr(feishu_login, "_SSO_RETURN_TIMEOUT", 0.8)
+        else:
+            redirects[unlogin] = (login_url, 1500)
     signed_in = f"https://verified.{auth_host.split('.', 1)[1]}/next/messenger/"
     sample = Path(__file__).resolve().parents[2] / "docs/samples/feishu/login_qr.html"
-    login_html = sample.read_text(encoding="utf-8") + f"""
+    qr_markup = sample.read_text(encoding="utf-8")
+    login_html = qr_markup + f"""
         <script>
           const canvas = document.querySelector("canvas");
           canvas.hidden = true;
@@ -187,13 +203,17 @@ def test_cold_console_displays_qr_after_auth_redirect(
         url = route.request.url
         if route.request.is_navigation_request():
             visited.append(url)
-        if url == home:
+        if url in redirects:
+            destination, delay = redirects[url]
+            markup = qr_markup if urlsplit(url).hostname == "accounts.doubao.com" else ""
             await route.fulfill(
                 content_type="text/html",
-                body=f"<script>location.replace({json.dumps(auth)})</script>",
+                body=markup + f"<script>setTimeout(() => location.replace({json.dumps(destination)}), {delay})</script>",
             )
-        elif url == auth:
+        elif url == login_url:
             await route.fulfill(content_type="text/html", body=login_html)
+        elif url == stalled_url:
+            await route.fulfill(content_type="text/html", body=qr_markup)
         elif url == f"https://{auth_host}/fixture/scan":
             await route.fulfill(body="scanned" if scanned else "waiting")
         elif url == signed_in:
@@ -234,9 +254,15 @@ def test_cold_console_displays_qr_after_auth_redirect(
             page.locator("#profile-login-name").fill("new-account")
             page.get_by_role("button", name="生成二维码").click()
             image = page.locator("#profile-login-qr")
+            if stalled_url:
+                expect(page.locator("#profile-login-status")).to_contain_text("SSO 跳转超时", timeout=10_000)
+                expect(image).to_be_hidden()
+                assert visited == [*redirects, stalled_url]
+                assert not (tmp_path / "profiles" / "new-account").exists()
+                return
             expect(image).to_be_visible(timeout=10_000)
             assert image.evaluate("image => image.decode().then(() => image.naturalWidth)") > 0
-            assert visited == [home, auth]
+            assert visited == [*redirects, login_url]
             assert "FEISHU_WEB_HOME_URL" not in env_path.read_text(encoding="utf-8")
 
             scanned = True
@@ -246,7 +272,7 @@ def test_cold_console_displays_qr_after_auth_redirect(
     finally:
         config.close()
 
-    assert visited == [home, auth, signed_in]
+    assert visited == [*redirects, login_url, signed_in]
     profile = console_profiles.verified_profile(tmp_path / "profiles" / "new-account")
     assert profile and profile.home == signed_in
     saved_home = effective_env(env_path.read_text(encoding="utf-8"), {}).get("FEISHU_WEB_HOME_URL")
