@@ -36,7 +36,7 @@ def feishu_origin(url: str) -> str:
     host = parts.hostname or ""
     if (
         parts.scheme != "https"
-        or not re.fullmatch(r"(?:[a-z0-9-]+\.)*feishu\.cn", host)
+        or not re.fullmatch(r"(?:[a-z0-9-]+\.)*(?:feishu\.cn|larksuite\.com)", host)
         or parts.username is not None
         or parts.port not in (443, None)
     ):

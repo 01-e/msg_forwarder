@@ -1,18 +1,27 @@
 """Read the visible Feishu sidebar from an idle Chromium profile."""
 
 import asyncio
+from collections.abc import Callable
 from importlib import import_module
 from pathlib import Path
 
+from playwright.async_api import Error as PlaywrightError
+
 from fwd.adapters.config_files import LockUnavailable, file_lock
+from fwd.adapters.feishu_dom import MESSENGER, feishu_origin
 from fwd.adapters.sources.feishu_web_protocol import (
     PlaywrightFeishuPageProtocol,
     VisibleChat,
 )
 from fwd.adapters.sources.feishu_web_source import PlaywrightSession, SourceError
 from fwd.application.config_service import ConfigError
+from fwd.cli.feishu_login import messenger_account
 
 _BUSY = "飞书 Profile 正在使用。请先执行 sudo systemctl stop fwd，或在 fwd config-ui 中查看已配置的会话。"
+
+
+class ProfileLoginRequired(ConfigError):
+    """The trusted Feishu page is showing a login screen."""
 
 
 def profile_busy(directory: Path) -> bool:
@@ -32,7 +41,9 @@ def profile_busy(directory: Path) -> bool:
     return False
 
 
-async def read_visible(profile: Path, home: str | None) -> list[VisibleChat]:
+async def read_visible(
+    profile: Path, home: str | None, *, verified: Callable[[str, str | None], None] | None = None,
+) -> list[VisibleChat]:
     directory = profile.resolve()
     if not directory.is_dir():
         raise ConfigError("找不到已登录的 Chromium Profile 目录")
@@ -52,7 +63,16 @@ async def read_visible(profile: Path, home: str | None) -> list[VisibleChat]:
             try:
                 async with asyncio.timeout(60):
                     await session.start()
-                    return await protocol.list_visible_chats(await session.page())
+                    page = await session.page()
+                    chats = await protocol.list_visible_chats(page)
+                    if verified is not None:
+                        actual = feishu_origin(page.url) + MESSENGER
+                        try:
+                            account = await messenger_account(page, actual)
+                        except (ValueError, PlaywrightError):
+                            account = None
+                        verified(actual, account)
+                    return chats
             finally:
                 async with asyncio.timeout(30):
                     if not await session.close():
@@ -61,7 +81,7 @@ async def read_visible(profile: Path, home: str | None) -> list[VisibleChat]:
         raise ConfigError(_BUSY) from None
     except SourceError as exc:
         if str(exc) == "login_required":
-            raise ConfigError("飞书账号需要登录，请先执行 fwd auth login --source <source_id>") from None
+            raise ProfileLoginRequired("飞书账号需要登录，请先执行 fwd auth login --source <source_id>") from None
         raise ConfigError("飞书消息页暂不可读取，请检查租户入口和登录状态") from None
     except TimeoutError:
         raise ConfigError("读取飞书会话超时，请检查本机网络和浏览器状态") from None

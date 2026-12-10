@@ -30,6 +30,7 @@ _ASSETS = {
 _LOOPBACK_AUTHORITY = re.compile(r"127\.0\.0\.1(?::([1-9][0-9]{0,4}))?")
 _CSP = (
     "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; "
+    "img-src data:; "
     "base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
 )
 _LOG = structlog.get_logger(__name__)
@@ -48,6 +49,10 @@ _POST_ROUTES = {
     "/api/config/env",
     "/api/config/apply",
     "/api/config/chats",
+    "/api/config/profiles",
+    "/api/config/profile-login",
+    "/api/config/profile-login/status",
+    "/api/config/profile-login/cancel",
     "/api/config/save-apply",
     "/api/control/restart",
 }

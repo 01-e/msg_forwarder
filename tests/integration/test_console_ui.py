@@ -14,11 +14,16 @@ from urllib.request import urlopen
 
 import pytest
 import yaml
+from playwright.async_api import BrowserType, ElementHandle, Locator, Page
+from playwright.async_api import Error as PlaywrightError
 from playwright.sync_api import expect, sync_playwright
 from test_console_configuration import DEPLOYMENT, RULES
 
 from fwd.adapters.config_files import engine_lock, file_lock
 from fwd.adapters.console_snapshot import applied_rules
+from fwd.adapters.local_console import start_console
+from fwd.cli import console_configuration, console_profiles, feishu_login, main
+from fwd.cli.console_env import effective_env
 
 
 @pytest.fixture(scope="module")
@@ -117,52 +122,495 @@ def field(page, path):
     return page.locator(f'[data-path="{path}"]')
 
 
-def test_cold_console_picker_applies_rules_and_respects_running_lock(tmp_path, port, page):
+def stub_sidebar(page, chats_by_profile):
+    def respond(route):
+        profile = route.request.post_data_json["profile"]
+        route.fulfill(json={
+            "scope": "visible",
+            "chats": [
+                {"chat_id": chat_id, "name": name, "chat_type": "unknown",
+                 "home_url": "https://fixture.feishu.cn/next/messenger/"}
+                for chat_id, name in chats_by_profile[profile]
+            ],
+        })
+
+    page.route("**/api/config/chats", respond)
+
+
+def wizard_next(wizard):
+    wizard.get_by_role("button", name="下一步").click()
+
+
+def save_cold(page, version):
+    page.get_by_role("button", name="保存并生效").click()
+    expect(page.locator("#config-toast")).to_contain_text("已保存并生效")
+    expect(page.locator("#cold-version")).to_have_text(f"配置版本 {version}")
+
+
+@pytest.mark.parametrize(("configured_home", "auth_host", "sso"), [
+    ("https://tenant.feishu.cn/next/messenger/", "accounts.feishu.cn", None),
+    ("https://tenant.feishu.cn/next/messenger/", "accounts.feishu.cn", "returns"),
+    ("https://tenant.feishu.cn/next/messenger/", "accounts.feishu.cn", "goto-race"),
+    ("https://tenant.feishu.cn/next/messenger/", "accounts.feishu.cn", "locator-race"),
+    ("https://tenant.feishu.cn/next/messenger/", "accounts.feishu.cn", "screenshot-race"),
+    ("https://tenant.feishu.cn/next/messenger/", "accounts.feishu.cn", "stalls"),
+    ("", "passport.feishu.cn", None),
+    ("https://tenant.larksuite.com/next/messenger/", "accounts.larksuite.com", None),
+])
+def test_cold_console_displays_qr_after_auth_redirect(
+    tmp_path, port, page, monkeypatch, configured_home, auth_host, sso,
+):
+    root = tmp_path / "config"
+    root.mkdir()
+    (root / "deployment.yaml").write_text(yaml.safe_dump({"feishu_home_url": configured_home}), encoding="utf-8")
+    env_path = root / ".env"
+    env_path.write_text("FWD_DEPLOYMENT=deployment.yaml\n", encoding="utf-8")
+    home = configured_home or "https://www.feishu.cn/next/messenger/"
+    auth = f"https://{auth_host}/accounts/page/login"
+    login_url = auth
+    redirects = {home: (auth, 0)}
+    stalled_url = None
+    if sso:
+        authorize = "https://accounts.doubao.com/flow-account/oauth/authorize/?biz_name=feishu&prompt=none"
+        unlogin = "https://accounts.doubao.com/flow-account/oauth/authorize/unlogin?fixture=1"
+        login_url = auth + "?fixture=1&force_use_feishu_login=1"
+        redirects.update({auth: (authorize, 0), authorize: (unlogin, 350)})
+        if sso == "stalls":
+            stalled_url = unlogin
+            monkeypatch.setattr(feishu_login, "_SSO_RETURN_TIMEOUT", 0.8)
+        else:
+            redirects[unlogin] = (login_url, 1500)
+    signed_in = f"https://verified.{auth_host.split('.', 1)[1]}/next/messenger/"
+    sample = Path(__file__).resolve().parents[2] / "docs/samples/feishu/login_qr.html"
+    qr_markup = sample.read_text(encoding="utf-8")
+    login_html = qr_markup + f"""
+        <script>
+          const canvas = document.querySelector("canvas");
+          canvas.hidden = true;
+          setTimeout(() => {{
+            canvas.getContext("2d").fillRect(0, 0, 80, 80);
+            canvas.hidden = false;
+          }}, 250);
+          const check = setInterval(async () => {{
+            const response = await fetch("/fixture/scan", {{cache: "no-store"}});
+            if (await response.text() === "scanned") {{
+              clearInterval(check);
+              location.replace({json.dumps(signed_in)});
+            }}
+          }}, 100);
+        </script>
+    """
+    visited = []
+    screenshot_urls = []
+    interrupted = []
+    scanned = False
+
+    async def site(route):
+        url = route.request.url
+        if route.request.is_navigation_request():
+            visited.append(url)
+        if url == auth and sso in {"locator-race", "screenshot-race"}:
+            await route.fulfill(content_type="text/html", body=qr_markup)
+        elif url in redirects:
+            destination, delay = redirects[url]
+            markup = qr_markup if urlsplit(url).hostname == "accounts.doubao.com" else ""
+            await route.fulfill(
+                content_type="text/html",
+                body=markup + f"<script>setTimeout(() => location.replace({json.dumps(destination)}), {delay})</script>",
+            )
+        elif url == login_url:
+            await route.fulfill(content_type="text/html", body=login_html)
+        elif url == stalled_url:
+            await route.fulfill(content_type="text/html", body=qr_markup)
+        elif url == f"https://{auth_host}/fixture/scan":
+            await route.fulfill(body="scanned" if scanned else "waiting")
+        elif url == signed_in:
+            await route.fulfill(
+                content_type="text/html",
+                body='<div data-feed-id="fixture"><button class="a11y_feed_card_item">群</button></div>',
+            )
+        else:
+            await route.abort()
+
+    launch = BrowserType.launch_persistent_context
+
+    async def launch_fixture(engine, directory, **kwargs):
+        context = await launch(
+            engine, directory, **kwargs, service_workers="block",
+            channel=None if Path(engine.executable_path).is_file() else "chrome",
+            args=["--disable-background-networking", "--no-proxy-server", "--host-resolver-rules=MAP * ~NOTFOUND"],
+        )
+        await context.route("**/*", site)
+        return context
+
+    monkeypatch.setattr(BrowserType, "launch_persistent_context", launch_fixture)
+    if sso == "goto-race":
+        goto = Page.goto
+
+        async def interrupted_goto(browser_page, url, **kwargs):
+            if url != home:
+                return await goto(browser_page, url, **kwargs)
+            interrupted.append(url)
+            await goto(browser_page, url, **kwargs)
+            raise PlaywrightError(f"Page.goto: net::ERR_ABORTED at {url}")
+
+        monkeypatch.setattr(Page, "goto", interrupted_goto)
+    elif sso == "locator-race":
+        element_handle = Locator.element_handle
+
+        async def interrupted_lookup(locator, **kwargs):
+            if locator.page.url == auth:
+                interrupted.append(auth)
+                await locator.page.goto(redirects[auth][0], wait_until="commit")
+                raise PlaywrightError("Locator.element_handle: Execution context was destroyed")
+            return await element_handle(locator, **kwargs)
+
+        monkeypatch.setattr(Locator, "element_handle", interrupted_lookup)
+    elif sso == "screenshot-race":
+        screenshot = ElementHandle.screenshot
+
+        async def screenshot_with_redirect(element, **kwargs):
+            frame = await element.owner_frame()
+            assert frame is not None
+            screenshot_urls.append(frame.url)
+            if frame.url == auth:
+                await frame.goto(redirects[auth][0], wait_until="commit")
+                raise PlaywrightError(
+                    "ElementHandle.screenshot: Protocol error (DOM.scrollIntoViewIfNeeded): "
+                    "Cannot find context with specified id"
+                )
+            return await screenshot(element, **kwargs)
+
+        monkeypatch.setattr(ElementHandle, "screenshot", screenshot_with_redirect)
+    monkeypatch.setattr(console_configuration, "_service_active", lambda: False)
+    monkeypatch.chdir(root)
+    url = f"http://127.0.0.1:{port}"
+    db = root / "forwarder.db"
+    snapshot = main._console_snapshot(db, {"FWD_DEPLOYMENT": "deployment.yaml"})
+    config = console_configuration.ConsoleConfiguration(
+        origin=url, root=root, db=db, reference="deployment.yaml", overrides={}, cold=True,
+        build=lambda *_: pytest.fail("QR login must not apply forwarding rules"),
+    )
+    snapshot.configuration = config
+    try:
+        with start_console("127.0.0.1", port, snapshot):
+            page.goto(url)
+            page.get_by_text("客户、采集源与账号高级管理", exact=True).click(timeout=10_000)
+            page.locator("#cold-login").click(timeout=10_000)
+            page.locator("#profile-login-name").fill("new-account")
+            page.get_by_role("button", name="生成二维码").click()
+            image = page.locator("#profile-login-qr")
+            if stalled_url:
+                expect(page.locator("#profile-login-status")).to_contain_text("SSO 跳转超时", timeout=10_000)
+                expect(image).to_be_hidden()
+                assert visited == [*redirects, stalled_url]
+                assert not (tmp_path / "profiles" / "new-account").exists()
+                return
+            expect(image).to_be_visible(timeout=10_000)
+            assert image.evaluate("image => image.decode().then(() => image.naturalWidth)") > 0
+            assert visited == [*redirects, login_url]
+            if sso == "screenshot-race":
+                assert screenshot_urls[:2] == [auth, login_url]
+                assert set(screenshot_urls[1:]) == {login_url}
+            elif sso in {"goto-race", "locator-race"}:
+                assert interrupted == [home if sso == "goto-race" else auth]
+            assert "FEISHU_WEB_HOME_URL" not in env_path.read_text(encoding="utf-8")
+
+            scanned = True
+            expect(page.locator("#config-toast")).to_contain_text("飞书登录成功", timeout=10_000)
+            expect(image).to_be_hidden()
+            assert image.get_attribute("src") is None
+    finally:
+        config.close()
+
+    assert visited == [*redirects, login_url, signed_in]
+    profile = console_profiles.verified_profile(tmp_path / "profiles" / "new-account")
+    assert profile and profile.home == signed_in
+    saved_home = effective_env(env_path.read_text(encoding="utf-8"), {}).get("FEISHU_WEB_HOME_URL")
+    assert saved_home == (None if configured_home else signed_in)
+
+
+def test_cold_console_can_save_an_empty_configuration(tmp_path, port, page):
+    (tmp_path / ".env").write_text(
+        "FEISHU_DELIVERY_TARGET_ID=reserved\n"
+        "FEISHU_DELIVERY_WEBHOOK_URL=https://example.test/reserved\n",
+        encoding="utf-8",
+    )
+    with serve(tmp_path, port, cold=True) as (url, _):
+        page.goto(url)
+        save_cold(page, 1)
+
+    assert yaml.safe_load((tmp_path / "rules.yaml").read_bytes()) == {
+        "customers": [], "sources": [], "rules": [],
+    }
+    snapshot = applied_rules(tmp_path / "forwarder.db")
+    assert (snapshot.customers, snapshot.sources, snapshot.rules) == ((), (), ())
+
+
+def test_cold_console_creates_the_first_webhook_route_with_a_discovered_profile(tmp_path, port, page):
+    root = tmp_path / "config"
+    root.mkdir()
+    (tmp_path / "profiles" / "source").mkdir(parents=True)
+    (root / ".env").write_text(
+        "FWD_DEPLOYMENT=deployment.yaml\nFEISHU_WEB_HOME_URL=https://fixture.feishu.cn/next/messenger/\n",
+        encoding="utf-8",
+    )
+    (root / "deployment.yaml").write_text("{}\n", encoding="utf-8")
+    source = "1000000000000000001"
+    receiver = "1000000000000000002"
+    secret_url = "https://example.test/webhook-first-route-fixture"
+    stub_sidebar(page, {"../profiles/source": [(source, "源群")]})
+    with serve(root, port, cold=True) as (url, _):
+        page.goto(url)
+        page.get_by_role("button", name="新建转发线路").click()
+        wizard = page.get_by_role("dialog", name="新建转发线路")
+        expect(wizard.get_by_label("采集账号 Profile 路径")).to_have_value("../profiles/source")
+        wizard.get_by_role("button", name="拉取侧边栏群列表").click()
+        wizard.get_by_role("radio", name="源群 " + source).check()
+        wizard_next(wizard)
+        wizard.get_by_role("button", name="填写新 Webhook 地址").click()
+        wizard.get_by_label("目标别名").fill("webhook_01")
+        wizard.get_by_label("Webhook 地址").fill(secret_url)
+        wizard.get_by_label("目标群会话 ID").fill(receiver)
+        wizard_next(wizard)
+        wizard.get_by_role("button", name="新建客户").click()
+        wizard.get_by_label("客户名称").fill("首个客户")
+        wizard.get_by_role("button", name="添加线路").click()
+        with page.expect_request("**/api/config/save-apply") as request:
+            save_cold(page, 1)
+        assert request.value.post_data_json["webhooks"] == [{
+            "target_id": "webhook_01", "webhook_url": secret_url, "conversation_id": receiver,
+        }]
+    deployed = yaml.safe_load((root / "deployment.yaml").read_bytes())
+    assert deployed["webhooks"][0]["webhook_url"] == secret_url
+    assert deployed["target_conversations"][0]["conversation_id"] == receiver
+    assert yaml.safe_load((root / "rules.yaml").read_bytes())["rules"][0]["targets"][0]["target_id"] == "webhook_01"
+
+
+def test_cold_console_deletes_only_unreferenced_customers_and_shows_one_error(tmp_path, port, page):
+    seed_rules(tmp_path)
+    path = tmp_path / "rules.yaml"
+    rules = yaml.safe_load(path.read_bytes())
+    rules["customers"].append({"customer_id": "idle", "customer_name": "闲置客户", "status": "ENABLED"})
+    path.write_text(yaml.safe_dump(rules), encoding="utf-8")
+    original = path.read_bytes()
+
+    with serve(tmp_path, port, cold=True) as (url, _):
+        page.goto(url)
+        page.get_by_text("客户、采集源与账号高级管理", exact=True).click()
+        referenced = page.get_by_role("button", name="删除客户 Fixture")
+        referenced.click()
+        expect(page.locator("#config-error")).to_contain_text("请先删除该客户的关联线路")
+        expect(referenced).to_be_visible()
+
+        idle = page.get_by_role("button", name="删除客户 闲置客户")
+        idle.click()
+        expect(idle).to_have_count(0)
+        assert path.read_bytes() == original
+
+        line = page.locator(".cold-line")
+        line.get_by_role("button", name="编辑").click()
+        wizard = page.get_by_role("dialog", name="编辑线路")
+        wizard_next(wizard)
+        wizard.get_by_role("button", name="填写新 Webhook 地址").click()
+        wizard.get_by_label("目标别名").fill("loop")
+        wizard.get_by_label("Webhook 地址").fill("https://open.feishu.cn/open-apis/bot/v2/hook/synthetic-loop")
+        wizard.get_by_label("目标群会话 ID").fill("1000000000000000001")
+        wizard_next(wizard)
+        wizard.get_by_role("button", name="完成编辑").click()
+        page.get_by_role("button", name="保存并生效").click()
+        expect(page.locator("#config-error")).to_contain_text("检测到转发环路")
+        expect(page.get_by_role("alert")).to_have_count(1)
+        expect(page.locator("#config-toast")).to_be_hidden()
+        assert path.read_bytes() == original
+
+        line.get_by_role("button", name="编辑").click()
+        wizard_next(wizard)
+        wizard.get_by_label("目标别名").select_option("hook")
+        wizard_next(wizard)
+        wizard.get_by_role("button", name="完成编辑").click()
+        save_cold(page, 1)
+
+    assert [customer["customer_id"] for customer in yaml.safe_load(path.read_bytes())["customers"]] == ["demo"]
+
+
+def test_cold_console_single_route_and_copy_reuse_source_and_save_webhook(tmp_path, port, page):
+    seed_rules(tmp_path)
+    path = tmp_path / "rules.yaml"
+    baseline = path.read_bytes()
+    deployment = tmp_path / "deployment.yaml"
+    original_deployment = deployment.read_bytes()
+    db = tmp_path / "forwarder.db"
+    first = "1000000000000000004"
+    second = "1000000000000000005"
+    stub_sidebar(page, {"profile": [(first, "源测试群呀"), (second, "备选测试群")]})
+    with serve(tmp_path, port, cold=True) as (url, _):
+        page.goto(url)
+        expect(page.locator("#cold-state")).to_have_text("已停服 · 可编辑")
+        expect(page.locator("#cold-advanced")).not_to_have_attribute("open", "")
+        expect(page.get_by_role("button", name="保存并生效")).to_be_disabled()
+        page.get_by_role("button", name="新建转发线路").click()
+        wizard = page.get_by_role("dialog", name="新建转发线路")
+        wizard.get_by_role("button", name="拉取侧边栏群列表").click()
+        first_choice = wizard.get_by_role("radio", name="源测试群呀 " + first)
+        second_choice = wizard.get_by_role("radio", name="备选测试群 " + second)
+        second_choice.check()
+        first_choice.check()
+        expect(second_choice).not_to_be_checked()
+        wizard_next(wizard)
+        wizard.get_by_label("目标别名").select_option("hook")
+        expect(wizard.get_by_role("button", name="增加另一个目标")).to_have_count(0)
+        expect(wizard.get_by_text("Webhook 仅支持纯文本")).to_be_visible()
+        images = wizard.get_by_role("checkbox", name="转发图片")
+        expect(images).to_be_disabled()
+        expect(images).not_to_be_checked()
+        wizard_next(wizard)
+        expect(wizard.get_by_label("归属客户")).to_have_value("demo")
+        wizard.get_by_label("包含关键词").fill("交付\n验收")
+        wizard.get_by_role("button", name="添加线路").click()
+
+        lines = page.locator(".cold-line")
+        expect(lines).to_have_count(2)
+        first_line = lines.filter(has_text="源测试群呀")
+        expect(first_line.locator("strong").first).to_have_text("源测试群呀")
+        expect(first_line.locator(".cold-id").first).to_contain_text(first)
+        expect(first_line).to_contain_text("包含 交付、验收 · 仅纯文本")
+        expect(page.locator("#cold-dirty")).to_be_visible()
+        assert path.read_bytes() == baseline
+        save_cold(page, 1)
+
+        applied = applied_rules(db)
+        source = next(source for source in applied.sources if source.target_endpoint == first)
+        assert source.source_id.startswith("src_") and source.auth_profile_path == "profile"
+        assert any(rule.source_id == source.source_id and rule.include_keywords == ("交付", "验收")
+                   and not rule.allow_image for rule in applied.rules)
+        assert path.with_suffix(".yaml.bak").read_bytes() == baseline
+        first_line.get_by_role("button", name="复制").click()
+        expect(first_choice).to_be_checked()
+        wizard_next(wizard)
+        wizard.get_by_role("button", name="填写新 Webhook 地址").click()
+        webhook_url = "https://open.feishu.cn/open-apis/bot/v2/hook/synthetic-destination"
+        wizard.get_by_label("目标别名").fill("copy_hook")
+        address = wizard.get_by_label("Webhook 地址")
+        expect(address).to_have_attribute("type", "password")
+        address.fill(webhook_url)
+        wizard_next(wizard)
+        expect(wizard.locator("#wizard-error")).to_contain_text("需要填写目标群会话 ID")
+        wizard.get_by_label("从已拉取的群选择").select_option(second)
+        expect(wizard.get_by_label("目标群会话 ID")).to_have_value(second)
+        wizard_next(wizard)
+        expect(wizard.get_by_label("归属客户")).to_have_value("demo")
+        expect(wizard.get_by_label("包含关键词")).to_have_value("交付\n验收")
+        wizard.get_by_role("button", name="添加线路").click()
+        assert deployment.read_bytes() == original_deployment
+        save_cold(page, 2)
+        data = yaml.safe_load(path.read_bytes())
+        copies = [rule for rule in data["rules"] if rule["source_id"] == source.source_id]
+        assert [len(rule["targets"]) for rule in copies] == [1, 1]
+        assert [rule["targets"][0]["target_id"] for rule in copies] == ["hook", "copy_hook"]
+        assert all(rule["allow_image"] is False and rule["include_keywords"] == ["交付", "验收"] for rule in copies)
+        assert sum(row["target_endpoint"] == first for row in data["sources"]) == 1
+        deployed = yaml.safe_load(deployment.read_bytes())
+        assert any(hook["target_id"] == "copy_hook" and hook["webhook_url"] == webhook_url
+                   for hook in deployed["webhooks"])
+        assert {"sender_type": "FEISHU_WEBHOOK", "target_id": "copy_hook", "conversation_id": second} in (
+            deployed["target_conversations"]
+        )
+        assert deployment.with_suffix(".yaml.bak").read_bytes() == original_deployment
+        assert webhook_url not in page.request.get(url + "/api/config").text()
+
+        dialogs = []
+        page.on("dialog", lambda dialog: dialogs.append(dialog.message))
+        first_line.first.get_by_role("button", name="删除").click()
+        assert len(dialogs) == 1
+        first_line.get_by_role("button", name="删除").click()
+        assert len(dialogs) == 3
+        assert "移除闲置采集源" in dialogs[-1]
+        save_cold(page, 3)
+        expect(lines).to_have_count(1)
+
+        data = yaml.safe_load(path.read_bytes())
+        assert all(row["target_endpoint"] != first for row in data["sources"])
+        assert all(rule["source_id"] != source.source_id for rule in data["rules"])
+        assert next(row for row in applied_rules(db).sources if row.source_id == source.source_id).status == "DISABLED"
+
+
+def test_cold_console_edits_to_one_real_destination_and_locks_an_open_wizard(tmp_path, port, page):
     seed_rules(tmp_path)
     deployment = tmp_path / "deployment.yaml"
     deployment.write_text(DEPLOYMENT + """
 real_accounts:
   sender:
-    user_data_dir: profile
+    user_data_dir: sender-profile
     expected_account_id: "1000000000000000003"
 """, encoding="utf-8")
     db = tmp_path / "forwarder.db"
+    picked = "1000000000000000004"
+    manual = "1000000000000000006"
+    stub_sidebar(page, {"sender-profile": [(picked, "真人接收群")]})
     with serve(tmp_path, port, cold=True) as (url, _):
         with file_lock(engine_lock(db)):
             page.goto(url)
-            expect(page.get_by_text("运行中（只读锁定）", exact=True)).to_be_visible()
+            expect(page.locator("#cold-state")).to_have_text("运行中 · 只读锁定")
             expect(page.get_by_role("button", name="保存并生效")).to_be_disabled()
-            page.locator("#chat-profile").fill("profile")
-            page.get_by_role("button", name="刷新群列表").click()
-            expect(page.locator("#chat-status")).to_contain_text("仅显示已配置")
-            expect(page.get_by_text("1000000000000000001", exact=True)).to_be_visible()
+            expect(page.get_by_role("button", name="新建转发线路")).to_be_disabled()
+            expect(page.get_by_role("button", name="编辑")).to_be_disabled()
+            expect(page.get_by_role("button", name="删除")).to_be_disabled()
+            page.get_by_text("客户、采集源与账号高级管理", exact=True).click()
+            expect(page.get_by_role("switch", name="Fixture 客户启用")).to_be_disabled()
+
         page.get_by_role("button", name="重新读取配置").click()
-        expect(page.get_by_role("button", name="保存并生效")).to_be_enabled()
-        page.locator(".rule-item > summary").click()
-        page.get_by_text("发言人、图片与投递节奏", exact=True).click()
-        expect(page.get_by_text("Webhook 仅支持纯文本", exact=True)).to_be_visible()
-        expect(field(page, "rules.0.allow_image")).to_be_disabled()
-        expect(field(page, "rules.0.allow_image")).not_to_be_checked()
-        chat_id = "1000000000000000004"
-        page.route("**/api/config/chats", lambda route: route.fulfill(json={
-            "scope": "visible", "accounts": ["sender"], "chats": [
-                {"chat_id": chat_id, "name": "试验群", "chat_type": "unknown",
-                 "home_url": "https://fixture.feishu.cn/next/messenger/"},
-            ],
-        }))
-        page.get_by_role("button", name="刷新群列表").click()
-        pick = page.get_by_role("checkbox", name="选择 试验群 " + chat_id)
-        pick.check()
-        page.get_by_role("button", name="将选中会话添加为源群").click()
-        pick.check()
-        page.locator("#chat-rule").select_option(label="forward")
-        page.get_by_role("button", name="添加为真人号目标群").click()
-        page.get_by_role("button", name="保存并生效").click()
-        expect(page.locator("#config-toast")).to_contain_text("已保存并生效")
-    config = applied_rules(db)
-    assert any(source.target_endpoint == chat_id and source.auth_profile_path == "profile" for source in config.sources)
-    assert any(target.sender_account_id == "sender" for target in config.rules[0].targets)
-    assert chat_id in deployment.read_text(encoding="utf-8")
+        expect(page.locator("#cold-state")).to_have_text("已停服 · 可编辑")
+        page.get_by_role("button", name="编辑").click()
+        wizard = page.get_by_role("dialog", name="编辑线路")
+        with file_lock(engine_lock(db)):
+            expect(wizard.get_by_role("button", name="下一步")).to_be_disabled(timeout=8000)
+            expect(wizard.get_by_label("采集账号 Profile 路径")).to_be_disabled()
+        expect(wizard.get_by_role("button", name="下一步")).to_be_enabled(timeout=8000)
+        wizard_next(wizard)
+        wizard.get_by_role("button", name="真人小号代发").click()
+        wizard.get_by_label("真人发送账号 Profile").select_option("sender")
+        wizard.get_by_role("button", name="拉取目标群列表").click()
+        chat = wizard.get_by_role("radio", name="真人接收群 " + picked)
+        manual_id = wizard.get_by_label("手动输入目标群 ID")
+        chat.check()
+        manual_id.fill(manual)
+        expect(chat).not_to_be_checked()
+        chat.check()
+        expect(manual_id).to_have_value("")
+        wizard.get_by_role("button", name="Webhook 机器人").click()
+        wizard.get_by_role("button", name="填写新 Webhook 地址").click()
+        wizard.get_by_label("从已拉取的群选择").select_option(picked)
+        webhook_id = wizard.get_by_label("目标群会话 ID")
+        expect(webhook_id).to_have_value(picked)
+        webhook_id.fill(manual)
+        expect(webhook_id).to_have_value(manual)
+        wizard.get_by_role("button", name="真人小号代发").click()
+        wizard.get_by_label("真人发送账号 Profile").select_option("sender")
+        wizard.get_by_role("button", name="拉取目标群列表").click()
+        chat.check()
+        wizard.get_by_role("checkbox", name="转发图片").check()
+        wizard_next(wizard)
+        wizard.get_by_role("button", name="新建客户").click()
+        wizard.get_by_label("客户名称").fill("渠道客户")
+        wizard.get_by_label("发言人白名单").fill("speaker")
+        wizard.get_by_role("button", name="完成编辑").click()
+        save_cold(page, 1)
+        line = page.locator(".cold-line")
+        expect(line).to_contain_text("真人接收群")
+        expect(line).to_contain_text("图文")
+        expect(line).to_contain_text("渠道客户")
+        page.set_viewport_size({"width": 390, "height": 844})
+        assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+
+    applied = applied_rules(db)
+    rule = applied.rules[0]
+    assert len(applied.sources) == 1 and rule.rule_id == "forward" and rule.source_id == "s"
+    assert rule.allow_image and rule.speaker_whitelist == ("speaker",)
+    assert [target.sender_account_id for target in rule.targets] == ["sender"]
+    bindings = yaml.safe_load(deployment.read_bytes())["conversations"]
+    assert {binding["conversation_id"] for binding in bindings} == {picked}
+
 
 
 def test_empty_console_layout_optional_environment_and_rule_application(tmp_path, port, page):
@@ -211,6 +659,35 @@ def test_empty_console_layout_optional_environment_and_rule_application(tmp_path
         page.get_by_role("link", name="查看日志").click()
         expect(page.locator("#journal")).to_have_attribute("open", "")
         assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+
+
+@pytest.mark.parametrize("cold", [False, True], ids=["standalone", "cold"])
+def test_config_reload_reports_one_error_and_recovers(tmp_path, port, page, cold):
+    seed_rules(tmp_path)
+    with serve(tmp_path, port, cold=cold) as (url, _):
+        page.goto(url)
+        if cold:
+            page.get_by_text("客户、采集源与账号高级管理", exact=True).click()
+        reload_button = page.locator("#cold-reload" if cold else "#config-reload")
+        expect(reload_button).to_be_enabled()
+        page.route("**/api/config", lambda route: route.fulfill(
+            status=503, json={"error": "暂时无法读取配置"},
+        ))
+        reload_button.click()
+
+        alert = page.locator("#config-error")
+        toast = page.locator("#config-toast")
+        expect(page.get_by_role("alert")).to_have_count(1)
+        expect(alert if cold else toast).to_contain_text("暂时无法读取配置")
+        expect(toast if cold else alert).to_be_hidden()
+        if not cold:
+            expect(toast).to_have_class("config-toast is-error")
+
+        page.unroute("**/api/config")
+        reload_button.click()
+        expect(toast).to_contain_text("已重新读取磁盘配置")
+        expect(toast).to_have_attribute("role", "status")
+        expect(toast).to_have_class("config-toast")
 
 
 def test_rule_crud_and_stale_file_keep_the_draft(tmp_path, port, page):

@@ -614,6 +614,8 @@ class Settings:
         return endpoint
 
     def validate_webhook_binding(self, snapshot: ConfigSnapshot) -> None:
+        if not snapshot.rules:
+            return
         target_id = self.env.get("FEISHU_DELIVERY_TARGET_ID", "")
         url = self.env.get("FEISHU_DELIVERY_WEBHOOK_URL", "")
         if not target_id and not url:
@@ -736,7 +738,11 @@ def _python_deployment(reference: str) -> Deployment:
 def _runtime_env() -> dict[str, str]:
     dotenv = DotEnvSettingsSource(BaseSettings, env_file=".env", case_sensitive=True)
     env = {key: val for key, val in dotenv.env_vars.items() if val is not None}
-    return merge_env(env, os.environ)
+    effective = merge_env(env, os.environ)
+    key = "PLAYWRIGHT_BROWSERS_PATH"
+    if not effective.get(key, "").strip() and key in env:
+        effective[key] = env[key]
+    return effective
 
 
 def _settings(db: Path | None) -> Settings:
@@ -758,8 +764,20 @@ def _settings(db: Path | None) -> Settings:
 
 
 def _set_browser_path(env: Mapping[str, str]) -> None:
-    if sys.platform.startswith("linux") and not os.environ.get("PLAYWRIGHT_BROWSERS_PATH"):
-        os.environ["PLAYWRIGHT_BROWSERS_PATH"] = env.get("PLAYWRIGHT_BROWSERS_PATH") or "/srv/fwd_runtime/browsers"
+    key = "PLAYWRIGHT_BROWSERS_PATH"
+    if os.environ.get(key, "").strip():
+        return
+    configured = env.get(key, "")
+    if configured.strip():
+        os.environ[key] = configured
+        return
+    sibling = Path.cwd().parent / "browsers"
+    try:
+        if sibling.is_dir() and next(sibling.iterdir(), None) is not None:
+            os.environ[key] = str(sibling)
+    except OSError:
+        # An inaccessible optional cache must not stop the console from starting.
+        pass
 
 
 def _log_path(env: Mapping[str, str]) -> Path:
@@ -1463,6 +1481,7 @@ async def _serve_local_console(
                 cold=cold,
             )
             view.configuration = editor
+            shutdown.callback(editor.close)
             worker = shutdown.enter_context(start_console(host, port, view))
         except Exception:
             if settings is None:

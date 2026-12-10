@@ -5,7 +5,14 @@ from importlib import import_module
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Any, Literal, TypedDict
 
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationError
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    StringConstraints,
+    ValidationError,
+    field_validator,
+)
 
 from fwd.adapters.config_files import _lock_file as _lock_file
 from fwd.adapters.config_files import replace_config
@@ -87,6 +94,11 @@ class _Document(_StrictModel):
     feishu_home_url: _Nonempty | None = None
     source_conversations: dict[_Identity, _Identity] = Field(default_factory=dict)
     target_conversations: list[_TargetIdentity] = Field(default_factory=list)
+
+    @field_validator("feishu_home_url", mode="before")
+    @classmethod
+    def empty_home_is_unset(cls, value: object) -> object:
+        return None if value == "" else value
 
     def to_values(self, base: Path) -> DeploymentValues:
         webhooks: dict[tuple[str, str], WebhookEndpoint] = {}
