@@ -1317,6 +1317,15 @@ async def test_native_edit_and_recall_acknowledgements(site, tmp_path):
     session = PlaywrightFeishuSession(profile(tmp_path), ui(), confirmation_ms=900)
     session.page = page
     await session.open_conversation(ConversationTarget(url=HOME, conversation_id=GROUP))
+    await page.evaluate("""() => {
+        window.messageMenus = 0;
+        document.addEventListener("contextmenu", () => {
+            window.messageMenus++;
+            for (const entry of document.querySelectorAll('[role="menuitem"]')) {
+                entry.removeAttribute("aria-disabled");
+            }
+        });
+    }""")
     await session.prepare_edit(mid(1), Bubble("An exact edit", ()))
     ticket = await session.ticket()
     await session.save_edit()
@@ -1325,6 +1334,7 @@ async def test_native_edit_and_recall_acknowledgements(site, tmp_path):
     await session.recall(mid(1))
     await session.confirm_recall(mid(1))
     assert await session.is_recalled(mid(1))
+    assert await page.evaluate("window.messageMenus") == 2
 
 
 @pytest.mark.parametrize("caption", ["", "Image caption"])

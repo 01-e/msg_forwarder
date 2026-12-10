@@ -251,12 +251,14 @@ class PlaywrightFeishuSession(_PersistentBrowser):
         self._chat = ""
         self._draft: _Draft | None = None
         self._confirmation: _Confirmation | None = None
+        self._recall_control: tuple[str, Locator] | None = None
         self._confirmation_ms = confirmation_ms
 
     async def navigate(self, url: str) -> None:
         self.ui.trust(url)
         self._chat = ""
         self._draft = None
+        self._recall_control = None
         await self._discard_confirmation()
         if self.page.url != url:
             await self.page.goto(url, wait_until="domcontentloaded")
@@ -612,7 +614,7 @@ class PlaywrightFeishuSession(_PersistentBrowser):
             }"""
         )
         if position is None:
-            raise WebDenied()
+            raise RuntimeError("Cannot confirm message menu hit target")
         await trigger.click(button="right", position=position)
         await menu.first.wait_for()
         name, suffix = (
@@ -623,9 +625,10 @@ class PlaywrightFeishuSession(_PersistentBrowser):
             .and_(self.page.locator(f'{_MENU}[data-menu-id$="-{suffix}"]'))
             .filter(visible=True)
         )
-        if not await control.evaluate_all(
-            """items => items.length === 1 && items[0].getAttribute("aria-disabled") === "false" """
-        ):
+        count = await control.count()
+        if count > 1:
+            raise RuntimeError("Ambiguous message action menu")
+        if count == 0 or not await control.is_enabled():
             with suppress(PlaywrightError):
                 await self.page.keyboard.press("Escape")
             raise WebDenied()
@@ -676,18 +679,20 @@ class PlaywrightFeishuSession(_PersistentBrowser):
         return info["recall"]
 
     async def prepare_recall(self, mid: str) -> None:
+        self._recall_control = None
         row, info = await self._row(mid)
         if info["recall"] or info["editing"]:
             raise WebDenied()
-        await self._menu(row, "recall")
+        self._recall_control = mid, await self._menu(row, "recall")
 
     async def recall(self, mid: str) -> None:
-        row, info = await self._row(mid)
+        prepared, self._recall_control = self._recall_control, None
+        _, info = await self._row(mid)
         if info["recall"]:
             return
-        # Resolve the menu again from the verified row, after the adapter's
-        # account and conversation checks and just before the destructive click.
-        await (await self._menu(row, "recall")).click()
+        if prepared is None or prepared[0] != mid or not await prepared[1].is_visible():
+            raise RuntimeError("Prepared recall menu no longer available")
+        await prepared[1].click()
 
     async def confirm_recall(self, mid: str) -> None:
         await self._bound()
