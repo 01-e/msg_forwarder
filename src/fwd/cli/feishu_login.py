@@ -28,15 +28,27 @@ from fwd.cli.console_env import edit_env
 
 _QR = LOGIN + " .new-scan-qrcode-container .newLogin_scan-QR-code > canvas"
 _SSO_RETURN_TIMEOUT = 10.0
+_NAVIGATION_RETRY_DELAY = 0.2
 _NAVIGATION_ERRORS = (
+    "net::err_aborted",
+    "interrupted by another navigation",
+    "navigation interrupted",
     "cannot find context with specified id",
     "execution context was destroyed",
-    "element is not attached to the dom",
-    "node is detached from document",
+    "element is not attached",
+    "node is detached",
     "frame was detached",
     "frame has been detached",
     "most likely because of a navigation",
 )
+
+
+def _is_transient_navigation_error(error: PlaywrightError) -> bool:
+    if isinstance(error, PlaywrightTimeoutError):
+        return False
+    # Later lines may quote a URL or selector in the Playwright call log.
+    message = str(error).partition("\n")[0].lower()
+    return any(mark in message for mark in _NAVIGATION_ERRORS)
 
 
 def _sso_transit(url: str) -> bool:
@@ -131,10 +143,12 @@ async def _scan(
                 # Frames and canvases are replaced during QR rotation and login redirects.
                 pass
             except PlaywrightError as exc:
-                # Playwright appends call logs after the error. Match only the diagnostic line.
-                message = str(exc).partition("\n")[0].lower()
-                if not page.is_closed() and not any(mark in message for mark in _NAVIGATION_ERRORS):
+                if page.is_closed():
+                    break
+                if not _is_transient_navigation_error(exc):
                     raise
+                await asyncio.sleep(_NAVIGATION_RETRY_DELAY)
+                continue
             await asyncio.sleep(1)
         raise ConfigError("登录窗口已关闭")
     finally:
@@ -162,9 +176,16 @@ async def _login_page(profile: Path, home: str, timeout: int) -> AsyncIterator[P
             try:
                 async with asyncio.timeout(timeout):
                     page = context.pages[0] if context.pages else await context.new_page()
-                    response = await page.goto(url, wait_until="commit")
-                    if response and response.status >= 400 and not _sso_transit(response.url):
-                        raise ConfigError(f"飞书入口返回 HTTP {response.status}，请检查登录入口")
+                    try:
+                        response = await page.goto(url, wait_until="commit")
+                    except PlaywrightError as exc:
+                        if page.is_closed() or not _is_transient_navigation_error(exc):
+                            raise
+                        # Let the replacement navigation finish without restarting the SSO chain.
+                        await asyncio.sleep(_NAVIGATION_RETRY_DELAY)
+                    else:
+                        if response and response.status >= 400 and not _sso_transit(response.url):
+                            raise ConfigError(f"飞书入口返回 HTTP {response.status}，请检查登录入口")
                     yield page
             finally:
                 await context.close()

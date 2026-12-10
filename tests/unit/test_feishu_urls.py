@@ -5,9 +5,11 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 from playwright.async_api import Error as PlaywrightError
 from playwright.async_api import Page
+from playwright.async_api import TimeoutError as PlaywrightTimeoutError
 
 from fwd.adapters.feishu_dom import LOGIN, feishu_origin, messenger_url
 from fwd.application.config_service import ConfigError
+from fwd.cli import feishu_login
 from fwd.cli.deployment_config import parse_deployment
 from fwd.cli.feishu_login import _QR, _browser_failure, _scan, _sso_transit
 
@@ -102,6 +104,8 @@ def test_browser_errors_have_safe_specific_diagnostics(detail, message):
     ("ElementHandle.screenshot: Node is detached from document", True),
     ("ElementHandle.screenshot: Frame was detached", True),
     ("ElementHandle.screenshot: Failed most likely because of a navigation", True),
+    ("ElementHandle.screenshot: Navigation interrupted", True),
+    ("ElementHandle.screenshot: interrupted by another navigation", True),
     ("Target page, context or browser has been closed", False),
     ("Executable doesn't exist at fixture", False),
     ("Permission denied\nCall log: label was most likely because of a navigation", False),
@@ -137,3 +141,25 @@ async def test_scan_retries_only_transient_screenshot_errors(detail, retry):
         fresh.screenshot.assert_not_awaited()
         publish.assert_not_called()
     stale.dispose.assert_awaited_once()
+
+
+@pytest.mark.parametrize(("failure", "message"), [
+    (PlaywrightError("Page.goto: net::ERR_ABORTED"), "等待扫码登录超时"),
+    (PlaywrightTimeoutError("Page.goto: timeout after net::ERR_ABORTED"), "打开飞书登录页超时"),
+    (PlaywrightError("Page.goto: net::ERR_ACCESS_DENIED"), "Chromium 扫码登录失败"),
+    (PlaywrightError("Target page, context or browser has been closed"), "Chromium 扫码登录失败"),
+])
+async def test_login_keeps_timeout_and_fatal_errors_on_initial_navigation(monkeypatch, tmp_path, failure, message):
+    page = Mock(spec=Page, url="about:blank", goto=AsyncMock(side_effect=failure))
+    page.is_closed.return_value = False
+    context = Mock(pages=[page], close=AsyncMock())
+    driver = Mock(chromium=Mock(launch_persistent_context=AsyncMock(return_value=context)))
+    manager = AsyncMock()
+    manager.__aenter__.return_value = driver
+    monkeypatch.setattr(feishu_login, "async_playwright", lambda: manager)
+
+    with pytest.raises(ConfigError, match=message):
+        await feishu_login.login(tmp_path, "https://tenant.feishu.cn/next/messenger/", None, 1, Mock())
+    page.goto.assert_awaited_once()
+    page.locator.assert_not_called()
+    context.close.assert_awaited_once()

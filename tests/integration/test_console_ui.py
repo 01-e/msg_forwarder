@@ -14,7 +14,7 @@ from urllib.request import urlopen
 
 import pytest
 import yaml
-from playwright.async_api import BrowserType, ElementHandle
+from playwright.async_api import BrowserType, ElementHandle, Locator, Page
 from playwright.async_api import Error as PlaywrightError
 from playwright.sync_api import expect, sync_playwright
 from test_console_configuration import DEPLOYMENT, RULES
@@ -150,6 +150,8 @@ def save_cold(page, version):
 @pytest.mark.parametrize(("configured_home", "auth_host", "sso"), [
     ("https://tenant.feishu.cn/next/messenger/", "accounts.feishu.cn", None),
     ("https://tenant.feishu.cn/next/messenger/", "accounts.feishu.cn", "returns"),
+    ("https://tenant.feishu.cn/next/messenger/", "accounts.feishu.cn", "goto-race"),
+    ("https://tenant.feishu.cn/next/messenger/", "accounts.feishu.cn", "locator-race"),
     ("https://tenant.feishu.cn/next/messenger/", "accounts.feishu.cn", "screenshot-race"),
     ("https://tenant.feishu.cn/next/messenger/", "accounts.feishu.cn", "stalls"),
     ("", "passport.feishu.cn", None),
@@ -200,13 +202,14 @@ def test_cold_console_displays_qr_after_auth_redirect(
     """
     visited = []
     screenshot_urls = []
+    interrupted = []
     scanned = False
 
     async def site(route):
         url = route.request.url
         if route.request.is_navigation_request():
             visited.append(url)
-        if url == auth and sso == "screenshot-race":
+        if url == auth and sso in {"locator-race", "screenshot-race"}:
             await route.fulfill(content_type="text/html", body=qr_markup)
         elif url in redirects:
             destination, delay = redirects[url]
@@ -241,7 +244,29 @@ def test_cold_console_displays_qr_after_auth_redirect(
         return context
 
     monkeypatch.setattr(BrowserType, "launch_persistent_context", launch_fixture)
-    if sso == "screenshot-race":
+    if sso == "goto-race":
+        goto = Page.goto
+
+        async def interrupted_goto(browser_page, url, **kwargs):
+            if url != home:
+                return await goto(browser_page, url, **kwargs)
+            interrupted.append(url)
+            await goto(browser_page, url, **kwargs)
+            raise PlaywrightError(f"Page.goto: net::ERR_ABORTED at {url}")
+
+        monkeypatch.setattr(Page, "goto", interrupted_goto)
+    elif sso == "locator-race":
+        element_handle = Locator.element_handle
+
+        async def interrupted_lookup(locator, **kwargs):
+            if locator.page.url == auth:
+                interrupted.append(auth)
+                await locator.page.goto(redirects[auth][0], wait_until="commit")
+                raise PlaywrightError("Locator.element_handle: Execution context was destroyed")
+            return await element_handle(locator, **kwargs)
+
+        monkeypatch.setattr(Locator, "element_handle", interrupted_lookup)
+    elif sso == "screenshot-race":
         screenshot = ElementHandle.screenshot
 
         async def screenshot_with_redirect(element, **kwargs):
@@ -287,6 +312,8 @@ def test_cold_console_displays_qr_after_auth_redirect(
             if sso == "screenshot-race":
                 assert screenshot_urls[:2] == [auth, login_url]
                 assert set(screenshot_urls[1:]) == {login_url}
+            elif sso in {"goto-race", "locator-race"}:
+                assert interrupted == [home if sso == "goto-race" else auth]
             assert "FEISHU_WEB_HOME_URL" not in env_path.read_text(encoding="utf-8")
 
             scanned = True
