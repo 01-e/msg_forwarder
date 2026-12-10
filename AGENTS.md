@@ -73,7 +73,8 @@ uv run pytest -v
 - 总台 V1 仅提供 GET，SQLite 使用只读连接并跳过初始化与迁移。独立查看禁止执行旧 Python 部署文件。伴随启动失败仅告警，守护进程退出时关闭总台。响应字段使用白名单并在服务端脱敏。
 - 总台 V2 写接口须同时验证当前回环同源和启动级 CSRF Token。密钥只写且空值保留原值，Python 部署禁止 Web 修改。磁盘绑定发生变化时先排空旧引擎再提交 SQLite 规则，同库独立 Web 应用须通过进程互斥保护。
 - 冷配置台仅绑定回环。后台运行时只读，冷保存持有同库进程锁，经全量校验后备份并替换文件、应用规则。飞书会话提取只读取空闲 Profile 中按样本可验证的可见会话。
-- 冷配置台扫码入口依次使用部署配置、`FEISHU_WEB_HOME_URL`、操作员填写的入口和默认 `https://www.feishu.cn/next/messenger/`。仅从 `feishu.cn`、`larksuite.com` 及其子域的 HTTPS 页面读取二维码并确认登录。`https://accounts.doubao.com/flow-account/oauth/…` 只允许作为限时 SSO 中转。失败或取消时清理本次独占新建的 Profile，保留已有目录。
+- 冷配置台扫码入口由操作员在高级设置中选填，默认使用 `https://www.feishu.cn/next/messenger/`。仅从 `feishu.cn`、`larksuite.com` 及其子域的 HTTPS 页面读取二维码并确认登录。`https://accounts.doubao.com/flow-account/oauth/…` 只允许作为限时 SSO 中转。登录成功后将规范化的落地消息页写入该账号的部署配置和私有 Profile 元数据。失败或取消时清理本次独占新建的 Profile，保留已有目录。
+- 采集使用明确的 Profile 租户入口。通用入口首次落地企业租户须在核实登录和目标会话后才可更新 Profile 元数据，明确绑定的企业租户与另一企业租户不匹配时中止采集。规则与源、目标群可在规则文件中保存展示名称，仅用于总台呈现。
 - Playwright 浏览器目录依次使用非空进程环境、`.env` 中的 `PLAYWRIGHT_BROWSERS_PATH`、运行配置目录上级的非空 `browsers/`，最后使用 Playwright 默认缓存。
 - 冷配置向导每条线路仅选择一个源和一个目标。Webhook 地址只写，与规则共用冷保存事务。已有目标映射可复用，新目标在入库前必须提供实际会话 ID。
 - 冷配置台只扫描已登记及运行配置上级的 Profile。网页扫码只在持有同库与 Profile 锁时运行，二维码经回环同源和启动级 Token 保护。扫码成功立即持久化客户归属，真人发送仅登记可信会话实测的账号 ID。旧 Profile 只按唯一线路客户推断归属，其余等待认领。新建或修改的线路仅使用归属匹配的已验证账号。保存时每个会话只保留一条有效真人投递绑定，同群异账号冲突时拒绝保存。历史回执继续使用原发送账号和留存的会话入口。

@@ -21,7 +21,12 @@ from fwd.adapters.config_files import (
     private_bytes,
     replace_config,
 )
-from fwd.adapters.feishu_dom import messenger_url, native_id
+from fwd.adapters.feishu_dom import (
+    GENERIC_ORIGINS,
+    feishu_origin,
+    messenger_url,
+    native_id,
+)
 from fwd.application.config_service import ConfigError
 from fwd.cli import feishu_chats, feishu_login
 from fwd.ports.console_config import ConsoleConfigError
@@ -53,6 +58,14 @@ def record_login(directory: Path, home: str, account: str | None) -> None:
     replace_config(directory / _MARKER, json.dumps({
         "home": messenger_url(home), "account": account if native_id(account) else None,
     }).encode())
+
+
+def profile_home(pinned: str | None, verified: VerifiedProfile | None, fallback: str | None) -> str | None:
+    if pinned and feishu_origin(pinned) not in GENERIC_ORIGINS:
+        return pinned
+    if verified and feishu_origin(verified.home) not in GENERIC_ORIGINS:
+        return verified.home
+    return pinned or fallback or (verified.home if verified else None)
 
 
 def forget_login(directory: Path) -> None:
@@ -128,6 +141,7 @@ def discover_profiles(
             "path": relative_profile(path, root),
             "logged_in": verified is not None,
             "sender_verified": bool(verified and verified.account),
+            "home_url": verified.home if verified else None,
             "customer_id": owners.get(path),
             "collecting": path in active_sources,
             "sending": path in active_senders,

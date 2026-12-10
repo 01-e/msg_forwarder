@@ -97,9 +97,12 @@
             <label class="config-field"><span>账号标识</span>
               <input id="profile-login-name" type="text" maxlength="64" placeholder="例如 feishu_source" autocomplete="off">
             </label>
-            <label id="profile-login-home-row" class="config-field" hidden><span>飞书消息页入口</span>
-              <input id="profile-login-home" type="url" placeholder="https://租户.feishu.cn/next/messenger/" autocomplete="off">
-            </label>
+            <details id="profile-login-advanced">
+              <summary>高级设置（可选）</summary>
+              <label class="config-field"><span>飞书消息页入口</span>
+                <input id="profile-login-home" type="url" placeholder="https://租户.feishu.cn/next/messenger/" autocomplete="off">
+              </label>
+            </details>
             <p id="profile-login-status" role="status" class="field-help"></p>
             <img id="profile-login-qr" alt="飞书登录二维码" hidden>
           </div>

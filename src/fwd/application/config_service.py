@@ -42,6 +42,7 @@ _MANAGED = {
     ForwardRule: {"effective_start_time_ms", "rule_updated_at_ms"},
 }
 _IDS = {"customer_id", "source_id", "rule_id", "target_id", "target_endpoint"}
+_DISPLAY_FIELDS = {SourceChannel: "source_name", ForwardRule: "rule_name", ForwardTarget: "target_name"}
 
 
 def _webhook_only(targets: tuple[ForwardTarget, ...]) -> bool:
@@ -76,7 +77,14 @@ def _record(model: type[Record], raw: object, path: str) -> Record:
         raise ConfigError(f"{path} must be a mapping")
     managed = _MANAGED.get(model, set())
     schema = {field.name: field for field in fields(model) if field.name not in managed}
-    if raw.keys() - schema.keys():
+    display = _DISPLAY_FIELDS.get(model)
+    extra = raw.keys() - schema.keys()
+    if display is not None and display in extra:
+        label = raw[display]
+        if not isinstance(label, str) or any(ord(char) < 32 or ord(char) == 127 for char in label):
+            raise ConfigError(f"{path}.{display} must be a single-line string")
+        extra.remove(display)
+    if extra:
         raise ConfigError(f"{path} contains an unknown or runtime-managed field")
     types = get_type_hints(model)
     values: dict[str, Any] = {}

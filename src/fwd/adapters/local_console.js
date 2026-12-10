@@ -275,7 +275,7 @@ const configState = {
   pending: null, invalid: null, filter: "", openRows: new WeakSet(), entitiesOpen: false,
 };
 const chatPicker = {wizard: null, bindings: [], webhooks: new Map(), discovered: new Map(), loading: false, checking: false};
-const profilePicker = {profiles: [], senderPaths: {}, homeConfigured: false, login: null};
+const profilePicker = {profiles: [], senderPaths: {}, login: null};
 const newProfileCustomer = ":new";
 const inColdMode = () => configState.model?.mode === "cold";
 const webhookOnly = rule => rule.targets?.length && rule.targets.every(target => target.sender_type === "FEISHU_WEBHOOK");
@@ -307,7 +307,8 @@ const ruleGroups = [
     ["customer_id", "客户 ID"], ["customer_name", "客户名称"], ["status", "状态", enabledStates, "ENABLED"],
   ]],
   ["sources", "采集源", false, [
-    ["source_id", "采集源 ID"], ["source_type", "来源类型", ["FEISHU_CHAT", "NICHE_WEB_API", "NICHE_WEB_BROWSER"], "FEISHU_CHAT"],
+    ["source_id", "采集源 ID"], ["source_name", "源群名称（可选）"],
+    ["source_type", "来源类型", ["FEISHU_CHAT", "NICHE_WEB_API", "NICHE_WEB_BROWSER"], "FEISHU_CHAT"],
     ["target_endpoint", "会话 ID 或来源地址", "endpoint"], ["auth_profile_path", "浏览器配置目录"],
     ["own_account_ids", "自有账号 ID", "list", []], ["heartbeat_interval_sec", "心跳间隔（秒）", "number", 30],
     ["silent_alert_hours", "断流告警间隔（小时）", "number", 4],
@@ -315,7 +316,8 @@ const ruleGroups = [
     ["status", "状态", enabledStates, "ENABLED"],
   ]],
   ["rules", "转发线路", false, [
-    ["rule_id", "规则 ID"], ["customer_id", "客户 ID"], ["source_id", "源群 / 采集源"],
+    ["rule_id", "规则 ID"], ["rule_name", "规则名称（可选）"],
+    ["customer_id", "客户 ID"], ["source_id", "源群 / 采集源"],
     ["dispatch_mode", "调度模式", ["PARALLEL", "SERIAL_SAFE"], "PARALLEL"],
     ["include_keywords", "包含关键词", "list", []], ["exclude_keywords", "排除关键词", "list", []],
     ["speaker_whitelist", "发言人白名单", "list", []], ["speaker_blacklist", "发言人黑名单", "list", []],
@@ -325,7 +327,7 @@ const ruleGroups = [
 ];
 const targetFields = [
   ["target_id", "目标群 / 目标别名"], ["sender_type", "投递通道", channels, "FEISHU_APP_BOT"],
-  ["sender_account_id", "发送账号别名"],
+  ["target_name", "目标群名称（可选）"], ["sender_account_id", "发送账号别名"],
 ];
 const errorTitles = {
   engine_running: "运行中（只读锁定）",
@@ -497,12 +499,13 @@ function configButtons() {
 const WEBHOOK = "FEISHU_WEBHOOK";
 const REAL_ACCOUNT = "FEISHU_REAL_ACCOUNT";
 const nativeChat = /^\d{19}$/;
-const generatedAlias = /^(?:src_|target_|feishu-\d{19}$|\d{19}$)/;
 const labelCacheKey = "fwd.cold.chat-names";
 const chatNames = new Map();
+const chatLabel = name => typeof name === "string" ? name.replace(/[\u0000-\u001f\u007f\s]+/g, " ").trim() : "";
 try {
   for (const [id, name] of Object.entries(JSON.parse(localStorage.getItem(labelCacheKey) || "{}"))) {
-    if (nativeChat.test(id) && typeof name === "string" && name) chatNames.set(id, name);
+    const label = chatLabel(name);
+    if (nativeChat.test(id) && label && label !== id) chatNames.set(id, label);
   }
 } catch { /* The console also works without browser storage. */ }
 
@@ -516,8 +519,9 @@ const isEnabled = row => Boolean(row && row.status !== "DISABLED");
 
 function rememberChatNames(chats) {
   for (const chat of chats) {
-    if (nativeChat.test(chat.chat_id) && chat.name && chat.name !== chat.chat_id) {
-      chatNames.set(chat.chat_id, chat.name);
+    const label = chatLabel(chat.name);
+    if (nativeChat.test(chat.chat_id) && label && label !== chat.chat_id) {
+      chatNames.set(chat.chat_id, label);
     }
   }
   try {
@@ -545,11 +549,7 @@ async function refreshProfiles(token) {
     if (token !== configState.model?.token) return;
     profilePicker.profiles = result.profiles;
     profilePicker.senderPaths = result.sender_paths;
-    profilePicker.homeConfigured = result.home_configured;
-  } catch {
-    profilePicker.homeConfigured = Boolean(deployment().feishu_home_url ||
-      configState.model.env.fields?.FEISHU_WEB_HOME_URL?.value);
-  }
+  } catch { /* Keep the latest available profile list. */ }
 }
 
 function customerProfiles(customer) {
@@ -562,14 +562,14 @@ function customerOptions(customers) {
 
 function openProfileLogin() {
   if (!coldEditable()) return;
-  profilePicker.login = {token: configState.model.token, job: "", busy: false, homeConfigured: profilePicker.homeConfigured};
+  profilePicker.login = {token: configState.model.token, job: "", busy: false};
   byId("profile-login-name").value = "";
   byId("profile-login-home").value = "";
   byId("profile-login-customer-name").value = "";
   byId("profile-login-customer").replaceChildren(new Option("请选择", ""),
     ...customerOptions(configState.model.rules.data?.customers || []).map(([id, label]) => new Option(label, id)),
     new Option("+ 新建客户", newProfileCustomer));
-  byId("profile-login-home-row").hidden = profilePicker.homeConfigured;
+  byId("profile-login-advanced").open = false;
   showProfileLogin("", "");
   byId("profile-login").showModal();
 }
@@ -614,7 +614,8 @@ async function startProfileLogin() {
     showProfileLogin("请输入账号标识，可使用字母、数字、下划线和连字符。", "");
     return;
   }
-  if (!login.homeConfigured && home && !messengerUrl(home)) {
+  if (home && !messengerUrl(home)) {
+    byId("profile-login-advanced").open = true;
     showProfileLogin("请输入有效的飞书消息页入口。", "");
     return;
   }
@@ -672,8 +673,7 @@ function sourceChatId(source) {
 
 function sourceName(source) {
   if (!source) return "采集源缺失";
-  return chatNames.get(sourceChatId(source)) ||
-    (generatedAlias.test(source.source_id) ? "飞书源群" : source.source_id);
+  return source.source_name?.trim() || chatNames.get(sourceChatId(source)) || source.source_id;
 }
 
 function sourceNote(source) {
@@ -698,8 +698,22 @@ function targetChatId(target) {
 }
 
 function targetName(target, chatId = targetChatId(target)) {
-  return chatNames.get(chatId) ||
-    (generatedAlias.test(target.target_id) ? "飞书目标群" : target.target_id);
+  return target.target_name?.trim() || chatNames.get(chatId) || target.target_id;
+}
+
+function ruleLabels(rule, source) {
+  const from = source ? sourceName(source) : rule.source_id;
+  const targets = (rule.targets || []).map(target => targetName(target)).filter(Boolean);
+  const route = (from || "未选源群") + " → " + (targets.join("、") || "未填目标群");
+  return {route, title: rule.rule_name?.trim() || route};
+}
+
+function routeAccounts(rule, source) {
+  const path = source?.auth_profile_path;
+  const collect = path && (profilePicker.profiles.find(row => profileKey(row.path) === profileKey(path))?.name ||
+    profileKey(path).split("/").at(-1));
+  const send = [...new Set((rule.targets || []).map(target => target.sender_account_id).filter(Boolean))];
+  return [collect && "收 " + collect, send.length && "发 " + send.join("、")].filter(Boolean).join(" · ");
 }
 
 function endpoint(label, name, note) {
@@ -767,9 +781,12 @@ function removeColdRule(rule, source) {
 function coldLine(rule, source, customer) {
   const card = element("article", undefined, "panel cold-line");
   card.classList.toggle("is-paused", !isEnabled(rule));
-  const title = sourceName(source);
-  const origin = endpoint("源", title, sourceNote(source));
+  const {title, route} = ruleLabels(rule, source);
+  const origin = endpoint("线路", title, sourceNote(source));
+  if (title !== route) origin.append(element("span", route));
   if (customer) origin.append(element("small", customer.customer_name, "muted"));
+  const accounts = routeAccounts(rule, source);
+  if (accounts) origin.append(element("small", accounts, "muted"));
   const flow = element("div", undefined, "cold-flow");
   const arrow = element("span", "▶", "cold-arrow");
   arrow.setAttribute("aria-hidden", "true");
@@ -782,8 +799,7 @@ function coldLine(rule, source, customer) {
   for (const target of rule.targets) {
     const label = target.sender_type === REAL_ACCOUNT ? "真人小号" : channelNames[target.sender_type];
     const id = targetChatId(target);
-    const name = targetName(target, id);
-    destinations.append(endpoint(label, name, [id, target.target_id].filter(value => value && value !== name).join(" · ")));
+    destinations.append(endpoint(label, targetName(target, id), [id, target.target_id].filter(Boolean).join(" · ")));
   }
   const actions = element("div", undefined, "cold-line-actions");
   const canEnable = isEnabled(source) && isEnabled(customer);
@@ -998,6 +1014,7 @@ function openWizard(originalRule = null, copy = false) {
     chats: [], selected: original, original, message: "",
     legacyTargets, legacyIndex: "", target: legacyTargets.length ? null : newTarget(target?.sender_type, target),
     customer: originalRule?.customer_id || "",
+    name: rule?.rule_name || "",
     filters: Object.fromEntries(filterFields.map(([name]) => [name, [...(originalRule?.[name] || [])]])),
     images: originalRule ? !webhookOnly(originalRule) && (originalRule.allow_image ?? true) : false,
   };
@@ -1338,6 +1355,7 @@ function customerStep(wizard) {
 
 function filtersStep(wizard) {
   const grid = element("div", undefined, "config-grid");
+  grid.append(wizardInput("规则名称（可选）", wizard.name, value => { wizard.name = value; }));
   for (const [key, caption] of filterFields) {
     grid.append(wizardInput(caption, wizard.filters[key].join("\n"), value => {
       wizard.filters[key] = value.split(/\r?\n/).filter(line => line.length);
@@ -1399,6 +1417,7 @@ function resolveWizardTarget(target) {
   let added;
   if (!real) {
     const url = chat.home_url || target.chats.find(row => row.chat_id === chat.chat_id)?.home_url ||
+      profilePicker.profiles.find(row => profileKey(row.path) === profileKey(target.profile))?.home_url ||
       deployment().feishu_home_url || configState.model.env.fields?.FEISHU_WEB_HOME_URL?.value;
     if (!messengerUrl(url || "")) throw new Error("请先拉取并选择目标群，或配置可信的飞书消息页入口后再手动输入群 ID。");
     if (!configState.model.deployment.editable) throw new Error("新增真人号目标群前，请先配置 deployment.yaml。");
@@ -1406,7 +1425,9 @@ function resolveWizardTarget(target) {
     real = added = {target_id: original || "target_" + crypto.randomUUID(), sender_account_id: target.account,
       conversation_id: chat.chat_id, url, ...(registered ? {} : {profile: target.profile.trim()})};
   }
-  return {binding: {target_id: real.target_id, sender_type: REAL_ACCOUNT, sender_account_id: target.account}, added};
+  const name = chatNames.get(chat.chat_id) || (real.target_id === target.original?.target_id && target.original.target_name);
+  return {binding: {target_id: real.target_id, sender_type: REAL_ACCOUNT, sender_account_id: target.account,
+    ...(name ? {target_name: name} : {})}, added};
 }
 
 function finishWizard(wizard) {
@@ -1420,6 +1441,8 @@ function finishWizard(wizard) {
   const rule = {...(wizard.rule || {rule_id: "rule_" + crypto.randomUUID(), status: "ENABLED", dispatch_mode: "PARALLEL"}),
     ...wizard.filters, customer_id: customer.customer_id, source_id: source.source_id, targets: [binding],
     allow_image: binding.sender_type !== WEBHOOK && wizard.images};
+  if (wizard.name.trim()) rule.rule_name = wizard.name.trim();
+  else delete rule.rule_name;
   if (!isEnabled(source) || !isEnabled(customer)) rule.status = "DISABLED";
   if (!chat.source) draft.sources.push(source);
   if (wizard.rule) draft.rules.splice(draft.rules.indexOf(wizard.rule), 1, rule);
@@ -1638,10 +1661,12 @@ function ruleList(draft, section) {
     item.firstChild.append(summary);
     const update = () => {
       const customer = draft.customers?.find(person => person.customer_id === row.customer_id);
-      const targetIds = (row.targets || []).map(target => target.target_id).filter(Boolean);
+      const source = draft.sources?.find(entry => entry.source_id === row.source_id);
+      const {title, route} = ruleLabels(row, source);
       const identity = element("span");
-      identity.append(element("strong", row.rule_id || "新规则"), element("small", customer?.customer_name || row.customer_id || "未选客户", "rule-meta"));
-      const route = (row.source_id || "未选源群") + " → " + (targetIds.join("、") || "未填目标群");
+      const accounts = routeAccounts(row, source);
+      identity.append(element("strong", title), element("small",
+        [customer?.customer_name || row.customer_id || "未选客户", accounts, row.rule_id].filter(Boolean).join(" · "), "rule-meta"));
       const filters = [row.include_keywords?.length && "包含 " + row.include_keywords.join("、"),
         row.exclude_keywords?.length && "排除 " + row.exclude_keywords.join("、")].filter(Boolean).join(" · ");
       summary.replaceChildren(identity, element("span", route), element("span", filters || "不限关键词", "rule-meta"),
@@ -1651,7 +1676,7 @@ function ruleList(draft, section) {
     const body = element("div", undefined, "detail-body");
     const showFields = () => {
       if (body.childElementCount) return;
-      const basic = ["rule_id", "customer_id", "source_id", "status"];
+      const basic = ["rule_id", "rule_name", "customer_id", "source_id", "status"];
       const keywords = ["include_keywords", "exclude_keywords"];
       const layout = names => configLayout(fields.filter(([name]) => names.includes(name)), row, {}, true, base);
       const extra = disclosure("发言人、图片与投递节奏", "filter-fields");
@@ -1964,9 +1989,17 @@ function highlightInvalid(path) {
 
 function configData(name) {
   const draft = structuredClone(configState.drafts[name]);
-  if (name === "rules" && inColdMode()) {
+  if (name === "rules") {
+    for (const source of draft.sources) {
+      const label = chatNames.get(sourceChatId(source));
+      if (!source.source_name && label) source.source_name = label;
+    }
     for (const rule of draft.rules) {
-      if (webhookOnly(rule)) rule.allow_image = false;
+      if (inColdMode() && webhookOnly(rule)) rule.allow_image = false;
+      for (const target of rule.targets) {
+        const label = chatNames.get(targetChatId(target));
+        if (!target.target_name && label) target.target_name = label;
+      }
     }
   }
   if (name !== "deployment") return draft;

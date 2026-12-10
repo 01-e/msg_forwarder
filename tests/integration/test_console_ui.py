@@ -182,6 +182,7 @@ def test_cold_console_displays_qr_after_auth_redirect(
         else:
             redirects[unlogin] = (login_url, 1500)
     signed_in = f"https://verified.{auth_host.split('.', 1)[1]}/next/messenger/"
+    landing = signed_in + "?from=fixture-login"
     sample = Path(__file__).resolve().parents[2] / "docs/samples/feishu/login_qr.html"
     qr_markup = sample.read_text(encoding="utf-8")
     login_html = qr_markup + f"""
@@ -196,7 +197,7 @@ def test_cold_console_displays_qr_after_auth_redirect(
             const response = await fetch("/fixture/scan", {{cache: "no-store"}});
             if (await response.text() === "scanned") {{
               clearInterval(check);
-              location.replace({json.dumps(signed_in)});
+              location.replace({json.dumps(landing)});
             }}
           }}, 100);
         </script>
@@ -225,7 +226,7 @@ def test_cold_console_displays_qr_after_auth_redirect(
             await route.fulfill(content_type="text/html", body=qr_markup)
         elif url == f"https://{auth_host}/fixture/scan":
             await route.fulfill(body="scanned" if scanned else "waiting")
-        elif url == signed_in:
+        elif url == landing:
             await route.fulfill(
                 content_type="text/html",
                 body='<div data-feed-id="fixture"><button class="a11y_feed_card_item">群</button></div>',
@@ -302,6 +303,10 @@ def test_cold_console_displays_qr_after_auth_redirect(
             expect(start).to_be_disabled()
             page.locator("#profile-login-customer").select_option(label="+ 新建客户")
             page.get_by_label("新客户名称").fill("扫码创建的客户")
+            expect(page.get_by_label("飞书消息页入口")).to_be_hidden()
+            if configured_home:
+                page.get_by_text("高级设置（可选）", exact=True).click()
+                page.get_by_label("飞书消息页入口").fill(configured_home)
             start.click()
             image = page.locator("#profile-login-qr")
             if stalled_url:
@@ -331,12 +336,13 @@ def test_cold_console_displays_qr_after_auth_redirect(
     finally:
         config.close()
 
-    assert visited == [*redirects, login_url, signed_in]
+    assert visited == [*redirects, login_url, landing]
     profile = console_profiles.verified_profile(tmp_path / "profiles" / "new-account")
     assert profile and profile.home == signed_in
     customer = yaml.safe_load((root / "rules.yaml").read_bytes())["customers"][0]
     profiles = yaml.safe_load((root / "deployment.yaml").read_bytes())["feishu_profiles"]
     assert profiles["new-account"]["customer_id"] == customer["customer_id"]
+    assert profiles["new-account"]["home_url"] == signed_in
     saved_home = effective_env(env_path.read_text(encoding="utf-8"), {}).get("FEISHU_WEB_HOME_URL")
     assert saved_home == (None if configured_home else signed_in)
 
@@ -401,7 +407,9 @@ def test_cold_console_creates_the_first_webhook_route_with_a_discovered_profile(
     deployed = yaml.safe_load((root / "deployment.yaml").read_bytes())
     assert deployed["webhooks"][0]["webhook_url"] == secret_url
     assert deployed["target_conversations"][0]["conversation_id"] == receiver
-    assert yaml.safe_load((root / "rules.yaml").read_bytes())["rules"][0]["targets"][0]["target_id"] == "webhook_01"
+    saved = yaml.safe_load((root / "rules.yaml").read_bytes())
+    assert saved["sources"][0]["source_name"] == "源群"
+    assert saved["rules"][0]["targets"][0]["target_id"] == "webhook_01"
 
 
 def test_cold_console_deletes_only_unreferenced_customers_and_shows_one_error(tmp_path, port, page):
@@ -492,7 +500,7 @@ def test_cold_console_single_route_and_copy_reuse_source_and_save_webhook(tmp_pa
         lines = page.locator(".cold-line")
         expect(lines).to_have_count(2)
         first_line = lines.filter(has_text="源测试群呀")
-        expect(first_line.locator("strong").first).to_have_text("源测试群呀")
+        expect(first_line.locator("strong").first).to_have_text("源测试群呀 → hook")
         expect(first_line.locator(".cold-id").first).to_contain_text(first)
         expect(first_line).to_contain_text("包含 交付、验收 · 仅纯文本")
         expect(page.locator("#cold-dirty")).to_be_visible()
@@ -521,6 +529,7 @@ def test_cold_console_single_route_and_copy_reuse_source_and_save_webhook(tmp_pa
         wizard.get_by_label("从已拉取的群选择").select_option(second)
         expect(wizard.get_by_label("目标群会话 ID")).to_have_value(second)
         wizard_next(wizard)
+        wizard.get_by_label("规则名称（可选）").fill("制造交付提醒")
         expect(wizard.get_by_label("包含关键词")).to_have_value("交付\n验收")
         wizard.get_by_role("button", name="添加线路").click()
         assert deployment.read_bytes() == original_deployment
@@ -529,6 +538,8 @@ def test_cold_console_single_route_and_copy_reuse_source_and_save_webhook(tmp_pa
         copies = [rule for rule in data["rules"] if rule["source_id"] == source.source_id]
         assert [len(rule["targets"]) for rule in copies] == [1, 1]
         assert [rule["targets"][0]["target_id"] for rule in copies] == ["hook", "copy_hook"]
+        assert copies[1]["rule_name"] == "制造交付提醒"
+        assert copies[1]["targets"][0]["target_name"] == "备选测试群"
         assert all(rule["allow_image"] is False and rule["include_keywords"] == ["交付", "验收"] for rule in copies)
         assert sum(row["target_endpoint"] == first for row in data["sources"]) == 1
         deployed = yaml.safe_load(deployment.read_bytes())
@@ -712,6 +723,38 @@ def test_config_reload_reports_one_error_and_recovers(tmp_path, port, page, cold
         expect(toast).to_contain_text("已重新读取磁盘配置")
         expect(toast).to_have_attribute("role", "status")
         expect(toast).to_have_class("config-toast")
+
+
+def test_rule_list_uses_persisted_names_and_id_fallback(tmp_path, port, page):
+    seed_rules(tmp_path)
+    path = tmp_path / "rules.yaml"
+    fixture = yaml.safe_load(path.read_bytes())
+    source = fixture["sources"][0]
+    source.update(source_id="src_fixture", source_name="生产通知群")
+    rule = fixture["rules"][0]
+    rule.update(rule_id="rule_fixture", source_id="src_fixture", rule_name="生产日报")
+    rule["targets"][0].update(target_id="target_fixture", target_name="客户通知群", sender_account_id="ops")
+    fallback = yaml.safe_load(yaml.safe_dump(rule))
+    fallback.update(rule_id="rule_fallback", rule_name="")
+    fallback["targets"][0]["target_name"] = ""
+    fixture["rules"].append(fallback)
+    path.write_text(yaml.safe_dump(fixture), encoding="utf-8")
+    with serve(tmp_path, port) as (url, _):
+        page.goto(url)
+        summaries = page.locator(".rule-summary")
+        expect(summaries.nth(0).locator("strong")).to_have_text("生产日报")
+        expect(summaries.nth(0)).to_contain_text("生产通知群 → 客户通知群")
+        expect(summaries.nth(0)).to_contain_text("Fixture · 收 profile · 发 ops")
+        expect(summaries.nth(1).locator("strong")).to_have_text("生产通知群 → target_fixture")
+        search = page.get_by_role("searchbox", name="搜索转发规则")
+        search.fill("客户通知群")
+        expect(summaries.nth(0)).to_be_visible()
+        expect(summaries.nth(1)).to_be_hidden()
+        search.clear()
+        page.get_by_text("客户与采集源", exact=True).click()
+        field(page, "sources.0.source_name").fill("")
+        field(page, "sources.0.source_name").blur()
+        expect(summaries.nth(1).locator("strong")).to_have_text("src_fixture → target_fixture")
 
 
 def test_rule_crud_and_stale_file_keep_the_draft(tmp_path, port, page):

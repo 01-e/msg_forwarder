@@ -19,6 +19,7 @@ from fwd.adapters.feishu_dom import (
     SCROLLER,
     feishu_origin,
     inspect_chat,
+    landed_messenger,
     messenger_url,
     native_id,
     select_chat,
@@ -99,7 +100,7 @@ async def _scan(
                 await asyncio.sleep(min(0.2, remaining))
                 continue
             try:
-                origin = feishu_origin(url)
+                feishu_origin(url)
             except ValueError:
                 raise ConfigError("登录页跳转到了非飞书地址") from None
             sso_deadline = None
@@ -138,7 +139,7 @@ async def _scan(
                     if not await page.locator(LOGIN).is_visible() and await page.locator(
                         SCROLLER + ", [data-feed-id] .a11y_feed_card_item"
                     ).first.is_visible() and page.url == url:
-                        return origin + MESSENGER
+                        return landed_messenger(url)
             except PlaywrightTimeoutError:
                 # Frames and canvases are replaced during QR rotation and login redirects.
                 pass
@@ -235,12 +236,17 @@ async def messenger_account(page: Page, home: str) -> str | None:
 
 async def login_web(profile: Path, home: str, publish: Callable[[bytes], None]) -> tuple[str, str | None]:
     async with _login_page(profile, home, 300) as page:
-        actual = await _scan(page, None, lambda _: None, publish=publish)
-        try:
-            account = await messenger_account(page, actual)
-        except (ValueError, PlaywrightError):
-            account = None
-        return actual, account
+        while True:
+            actual = await _scan(page, None, lambda _: None, publish=publish)
+            try:
+                account = await messenger_account(page, actual)
+            except (ValueError, PlaywrightError):
+                account = None
+            try:
+                if landed_messenger(page.url) == actual:
+                    return actual, account
+            except ValueError:
+                pass
 
 
 def save_home(path: Path, url: str, original: bytes | None) -> None:

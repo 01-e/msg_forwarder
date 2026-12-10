@@ -78,6 +78,7 @@ def _diagnose(exc: Exception) -> tuple[str, dict[str, object]]:
     elif isinstance(exc, SourceError) and message in {
         "invalid_feishu_redirect", "feishu_page_not_found", "feishu_navigation_failed",
         "feishu_web_home_url_required", "feishu_account_identity_unavailable",
+        "feishu_tenant_mismatch", "feishu_account_identity_mismatch",
     }:
         reason = message
     # Driver call logs can contain whole documents, navigation URLs and launch arguments.

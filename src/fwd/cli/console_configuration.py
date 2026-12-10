@@ -27,7 +27,7 @@ from fwd.adapters.config_files import (
 )
 from fwd.adapters.console_snapshot import _redactor, applied_rules
 from fwd.adapters.db.sqlite_repos import SQLiteRepositoryStore
-from fwd.adapters.feishu_dom import native_id
+from fwd.adapters.feishu_dom import DEFAULT_MESSENGER, landed_messenger, native_id
 from fwd.application.config_service import ConfigError, ConfigService, ConfigSnapshot
 from fwd.cli import console_profiles, feishu_chats
 from fwd.cli.console_env import (
@@ -59,7 +59,6 @@ _URL = re.compile(r"(?:https?|wss?)://", re.I)
 _SECTIONS = ("deployment", "rules", "env")
 _WEBHOOK_FIELDS = ("webhook_url", "secret")
 _COLD_LOCK_MESSAGE = "运行中（只读锁定）。请先在终端执行 sudo systemctl stop fwd。"
-_DEFAULT_LOGIN_HOME = "https://www.feishu.cn/next/messenger/"
 _PROCESS_SECRET = re.compile(
     r"secret|token|password|passwd|cookie|webhook|(?:^|_)key", re.I
 )
@@ -559,8 +558,6 @@ class ConsoleConfiguration:
         if selected in owners and owners[selected] != customer:
             raise FieldError("此 Profile 已归属其他客户")
         configured = deployment.get("feishu_home_url") or env.get("FEISHU_WEB_HOME_URL")
-        if not configured and "FEISHU_WEB_HOME_URL" in self._overrides:
-            raise FieldError("请先设置进程环境中的 FEISHU_WEB_HOME_URL")
         env_path = self._paths["env"]
         assert env_path is not None
 
@@ -568,7 +565,8 @@ class ConsoleConfiguration:
             with self._scene_lock():
                 self._verify(self._files(), files)
                 assert isinstance(customer, str)
-                self._assign_cold_profile(deployment, rules, directory, customer)
+                actual = landed_messenger(actual)
+                self._assign_cold_profile(deployment, rules, directory, customer)["home_url"] = actual
                 accounts = deployment.setdefault("real_accounts", {})
                 sender = next((alias for alias, path in self._sender_profiles(deployment).items()
                                if path == directory.resolve()), None)
@@ -583,7 +581,7 @@ class ConsoleConfiguration:
                 encoded = _yaml(deployment).encode("utf-8")
                 parse_deployment(encoded.decode("utf-8"), deployment_path)
                 updates = [(deployment_path, files["deployment"], encoded)]
-                if not configured:
+                if not configured and "FEISHU_WEB_HOME_URL" not in self._overrides:
                     env_text = edit_env(_text(files["env"]), {"FEISHU_WEB_HOME_URL": actual}, {})
                     updates.append((env_path, files["env"], env_text.encode("utf-8")))
                 if new_customer is not None:
@@ -595,27 +593,29 @@ class ConsoleConfiguration:
 
                 apply_config_files(updates, record)
 
-        job = self._profile_logins.start(name, configured or entry or _DEFAULT_LOGIN_HOME, save_profile)
+        job = self._profile_logins.start(name, entry or DEFAULT_MESSENGER, save_profile)
         return ConfigReply(HTTPStatus.ACCEPTED, {"job": job, "customer_id": customer})
 
     def _assign_cold_profile(
         self, deployment: dict[str, Any], rules: dict[str, Any], directory: Path, customer: str,
-    ) -> None:
+    ) -> dict[str, Any]:
         path = self._paths["deployment"]
         assert path is not None
         directory = directory.resolve()
         known = console_profiles.profile_owners(self._root, path.parent, deployment, rules).get(directory)
         if known is not None and known != customer:
             raise FieldError("此 Profile 已归属其他客户")
-        profiles = deployment.setdefault("feishu_profiles", {})
-        if any((path.parent / profile["user_data_dir"]).resolve() == directory for profile in profiles.values()):
-            return
+        profiles: dict[str, dict[str, Any]] = deployment.setdefault("feishu_profiles", {})
+        for profile in profiles.values():
+            if (path.parent / profile["user_data_dir"]).resolve() == directory:
+                return profile
         name = directory.name
         key = name if name not in profiles else name + "-" + secrets.token_hex(6)
         profiles[key] = {
             "user_data_dir": console_profiles.relative_profile(directory, path.parent),
             "customer_id": customer,
         }
+        return profiles[key]
 
     def _cold_claim(self, body: dict[str, object], files: dict[str, bytes | None]) -> ConfigReply:
         profile, customer = body.get("profile"), body.get("customer_id")
@@ -796,8 +796,12 @@ class ConsoleConfiguration:
         try:
             with self._cold_lease():
                 verified = console_profiles.verified_profile(profile)
-                home = ((verified.home if verified else None) or deployment.get("feishu_home_url")
-                        or env.get("FEISHU_WEB_HOME_URL"))
+                base = self._paths["deployment"]
+                pinned = next((row.get("home_url") for row in deployment.get("feishu_profiles", {}).values()
+                               if base and (base.parent / row["user_data_dir"]).resolve() == profile), None)
+                home = console_profiles.profile_home(
+                    pinned, verified, deployment.get("feishu_home_url") or env.get("FEISHU_WEB_HOME_URL"),
+                )
                 try:
                     chats = asyncio.run(feishu_chats.read_visible(
                         profile, home,

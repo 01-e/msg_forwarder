@@ -975,34 +975,51 @@ async def test_open_chat_retries_target_closed_or_replaced_frame(rig, monkeypatc
     assert len(rig.sessions) == 1 and rig.statuses == [ONLINE]
 
 
-async def test_messenger_redirect_reuses_only_a_trusted_landing(monkeypatch):
-    original = "https://old.feishu.cn/next/messenger/"
+async def test_messenger_redirect_reuses_only_a_trusted_landing(monkeypatch, tmp_path, rig):
+    from fwd.cli import console_profiles, main
+
+    original = "https://www.feishu.cn/next/messenger/"
     actual = "https://new.feishu.cn/next/messenger/"
-    parser = protocol.PlaywrightFeishuPageProtocol(original)
+    account, chat = "2" * 19, "1" * 19
+    channel = replace(rig.channel, target_endpoint=chat, auth_profile_path=str(tmp_path))
+    deployment = main.Deployment(feishu_home_url=original)
+    source = deployment.source(channel, Mock())
+    parser = source._parser
     page = Mock(url=actual + "?from=login", goto=AsyncMock(return_value=Mock(status=200)))
     page.context.pages = [page]
     page.locator.return_value.is_visible = AsyncMock(return_value=False)
     shell = page.locator.return_value.filter.return_value
     shell.count = AsyncMock(return_value=1)
     shell.or_.return_value.first.wait_for = AsyncMock()
-    monkeypatch.setattr(protocol, "select_chat", AsyncMock())
+    select = AsyncMock()
+    monkeypatch.setattr(protocol, "select_chat", select)
     monkeypatch.setattr(protocol, "inspect_chat", AsyncMock(return_value={
-        "login": False, "account": "123", "scroll": False,
+        "login": False, "account": account, "scroll": False, "online": True, "chat": chat,
     }))
-    for url in (original, actual):
-        await parser.open_chat(page, "1" * 19)
-        page.goto.assert_awaited_with(url, wait_until="domcontentloaded")
+    await parser.open_chat(page, chat)
+    page.goto.assert_awaited_once_with(original, wait_until="domcontentloaded")
+    assert console_profiles.verified_profile(tmp_path) == (actual, account)
+    # A newly constructed adapter reads the persisted landing, even with the old global URL.
+    parser = deployment.source(channel, Mock())._parser
+    await parser.open_chat(page, chat)
+    page.goto.assert_awaited_with(actual, wait_until="domcontentloaded")
+    select.reset_mock()
+    page.url = "https://other.feishu.cn/next/messenger/"
+    with pytest.raises(web.SourceError, match="feishu_tenant_mismatch"):
+        await parser.open_chat(page, chat)
+    select.assert_not_awaited()
+    assert console_profiles.verified_profile(tmp_path) == (actual, account)
     page.url = "https://example.org/next/messenger/"
     with pytest.raises(web.SourceError, match="invalid_feishu_redirect"):
-        await parser.open_chat(page, "1" * 19)
+        await parser.open_chat(page, chat)
     page.url = actual
     shell.count.return_value = 0
     page.get_by_text.return_value.filter.return_value.count = AsyncMock(return_value=1)
     with pytest.raises(web.SourceError, match="feishu_page_not_found"):
-        await parser.open_chat(page, "1" * 19)
+        await parser.open_chat(page, chat)
     page.goto.return_value = Mock(status=404)
     with pytest.raises(web.SourceError, match="feishu_page_not_found"):
-        await parser.open_chat(page, "1" * 19)
+        await parser.open_chat(page, chat)
 
 
 class Gone(Exception):

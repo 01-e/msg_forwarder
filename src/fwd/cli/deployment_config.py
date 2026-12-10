@@ -66,6 +66,7 @@ class _Account(_StrictModel):
 class _Profile(_StrictModel):
     user_data_dir: _Nonempty
     customer_id: _Identity
+    home_url: _Nonempty | None = None
 
 
 class _Conversation(_StrictModel):
@@ -86,6 +87,7 @@ class DeploymentValues(TypedDict):
     app_bot_destinations: dict[str, AppBotDestination]
     real_accounts: dict[str, AccountProfile]
     feishu_profiles: dict[Path, str]
+    feishu_profile_homes: dict[Path, str]
     conversations: dict[tuple[str, str], ConversationTarget]
     retired_conversations: dict[tuple[str, str], ConversationTarget]
     feishu_home_url: str | None
@@ -153,11 +155,17 @@ class _Document(_StrictModel):
             targets[target_key] = target.conversation_id
 
         profiles: dict[Path, str] = {}
+        profile_homes: dict[Path, str] = {}
         for profile in self.feishu_profiles.values():
             directory = (base / profile.user_data_dir).resolve()
             if Path(profile.user_data_dir) == Path(".") or directory in profiles:
                 raise ConfigError("Invalid or duplicate Feishu profile directory")
             profiles[directory] = profile.customer_id
+            if profile.home_url is not None:
+                try:
+                    profile_homes[directory] = messenger_url(profile.home_url)
+                except ValueError:
+                    raise ConfigError("Invalid Feishu profile home_url") from None
 
         conversations: dict[tuple[str, str], ConversationTarget] = {}
         chat_urls: dict[str, str] = {}
@@ -223,6 +231,7 @@ class _Document(_StrictModel):
             app_bot_destinations=app_bots,
             real_accounts=accounts,
             feishu_profiles=profiles,
+            feishu_profile_homes=profile_homes,
             conversations=conversations,
             retired_conversations=retired,
             feishu_home_url=self.feishu_home_url,
@@ -326,7 +335,10 @@ def deployment_yaml(deployment: "Deployment") -> str:
             for alias, row in deployment.real_accounts.items()
         },
         "feishu_profiles": {
-            str(index): {"user_data_dir": str(path), "customer_id": customer}
+            str(index): {
+                "user_data_dir": str(path), "customer_id": customer,
+                **({"home_url": deployment.feishu_profile_homes[path]} if path in deployment.feishu_profile_homes else {}),
+            }
             for index, (path, customer) in enumerate(deployment.feishu_profiles.items(), 1)
         },
         "conversations": [
