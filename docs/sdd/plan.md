@@ -80,7 +80,7 @@ src/fwd/
 
 - 应用机器人使用 OAuth `client_credentials` 换取 Bearer `access_token`，按 `expires_in` 缓存与刷新，消息接收地址使用 OpenAPI `chat_id`。
 - `PARALLEL` 下仅绑定真人小号的任务按该账号 FIFO 串行节流。应用机器人与 Webhook 的不同目标可并发，即使填写了机器人账号 ID。`SERIAL_SAFE` 仍按配置串行，并使用至少 1.5 秒的间隔。
-- `FEISHU_MEMORY_LIMIT_BYTES` 接受正整数字节数，默认 `800000000`，CLI 将阈值传给内置飞书网页源、真人发送和小众浏览器适配器。真人网页发送与原地编辑共用 BR-02 的换行及图文呈现规则，整次发送回执使用稳定的 `FEISHU_RECEIPT_HMAC_KEY` 关联原会话和消息。
+- `FEISHU_MEMORY_LIMIT_BYTES` 接受正整数字节数。飞书采集与真人代发共享的 Chromium 实例默认使用 `1610612736`（1536 MiB），小众浏览器适配器默认使用 `800000000`。显式配置值覆盖这两项默认。真人网页发送与原地编辑共用 BR-02 的换行及图文呈现规则，整次发送回执使用稳定的 `FEISHU_RECEIPT_HMAC_KEY` 关联原会话和消息。
 
 ## 3. SQLite 数据库表结构与索引设计（对齐 `CONST-TECH-03`、`CONST-ARCH-03`）
 

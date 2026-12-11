@@ -48,7 +48,7 @@
 | **Task 20** | Task 3, 8 | `plan.md §2` / `AC-13` | 1. `src/fwd/adapters/alerts/admin_smtp.py`<br>2. `tests/unit/test_admin_smtp.py` | 实现管理员 `aiosmtplib` 异步邮件兜底告警发送器（内置脱敏与连接异常封装）。 | 单测 Mock SMTP 正常发送与断网异常；`pytest` + `mypy` 通过。 |
 | **Task 21** | Task 8 | `plan.md §2` / `AC-05, AC-12` | 1. `src/fwd/adapters/senders/feishu_webhook.py`<br>2. `tests/unit/test_feishu_webhook.py` | 实现飞书自定义群机器人 Webhook 投递适配器，声明能力矩阵（`supports_recall=False`、`supports_inline_edit=False`），识别不可恢复错误码与 HTTP 429。 | 单测覆盖文本发送、429 可重试异常与机器人被踢不可恢复异常；`pytest` 通过。 |
 | **Task 22** | Task 8 | `plan.md §2` / `AC-05, AC-09, AC-12` | 1. `src/fwd/adapters/senders/feishu_app_bot.py`<br>2. `tests/unit/test_feishu_app_bot.py` | 实现飞书自建应用机器人 OpenAPI 适配器：通过 OAuth `client_credentials` 获取并缓存刷新 Bearer `access_token`，以 OpenAPI `chat_id` 投递、图片上传换 `image_key`、`post` 单气泡图文混排发送、原地编辑与撤回接口（全能力矩阵为 `True`）。 | 单测 Mock OpenAPI 换 token、传图、单气泡发送、编辑与撤回；`pytest` 通过。 |
-| **Task 23** | Task 8 | `plan.md §2` / `AC-05, AC-09, AC-12` | 1. `src/fwd/adapters/senders/feishu_real_acct.py`<br>2. `tests/unit/test_feishu_real_acct.py` | 实现飞书专用小号 Playwright 投递适配器：持久化上下文加载、单气泡/按序图文发送、原地编辑与撤回动作、会话掉线检测及单上下文内存自重启保护（默认 800 MB，可配置 `FEISHU_MEMORY_LIMIT_BYTES`）。 | 单测 Mock Playwright 页面行为验证发送、编辑、撤回及掉线异常抛出；`pytest` 通过。 |
+| **Task 23** | Task 8 | `plan.md §2` / `AC-05, AC-09, AC-12` | 1. `src/fwd/adapters/senders/feishu_real_acct.py`<br>2. `tests/unit/test_feishu_real_acct.py` | 实现飞书专用小号 Playwright 投递适配器：持久化上下文加载、单气泡/按序图文发送、原地编辑与撤回动作、会话掉线检测及单上下文内存自重启保护（共用飞书 Chromium 默认 1536 MiB，可配置 `FEISHU_MEMORY_LIMIT_BYTES`）。 | 单测 Mock Playwright 页面行为验证发送、编辑、撤回及掉线异常抛出；`pytest` 通过。 |
 | **Task 24** | Task 7, 18 | `plan.md §2` / `AC-03` | 1. `src/fwd/adapters/sources/niche_web_api.py`<br>2. `tests/unit/test_niche_web_api.py` | 实现小众网页 HTTP/WS 直连采集器：单调递增序号 `msg_uid`（防连发误去重）、指数退避重连（2s/4s/8s 满 3 次转 `OFFLINE_ALERTED`）与防盗链图片下载衔接。 | 单测验证连发同文案生成不同 `msg_uid` 及 3 次重连失败切离线态；`pytest` 通过。 |
 | **Task 25** | Task 7, 18 | `plan.md §2` / `AC-01, AC-03` | 1. `src/fwd/adapters/sources/niche_web_browser.py`<br>2. `tests/unit/test_niche_web_browser.py` | 实现小众网页 Playwright 兜底监听器：跳过页面初始历史 DOM 节点、浏览器上下文内 `fetch`/截图防盗链取图、60 秒容器失效告警与 800MB 内存保护。 | 单测验证忽略初始 DOM、新增节点唯一键生成及选择器失效告警；`pytest` 通过。 |
 | **Task 26** | Task 7, 18 | `plan.md §2` / `AC-02, AC-09` | 1. `src/fwd/adapters/sources/feishu_web_source.py`<br>2. `tests/unit/test_feishu_web_source.py` | 实现飞书网页持久化上下文监听：30s 保活心跳、重连 3 次（间隔 10s）转 `OFFLINE_ALERTED`、恢复时判定 `offline_since_ms`（不超过 1 小时拉历史补抓、超过 1 小时跳过并发超限告警）及撤回/编辑事件捕获。 | 单测覆盖不超过 1 小时补抓、超 1 小时跳过告警、心跳掉线及撤回/编辑事件触发；`pytest` 通过。 |
@@ -67,6 +67,7 @@
 | Task 9、10、13、15 | SQLite 增加目标同步表、关联索引和发送阶段、领取令牌及续租字段。数据库迁移、原子领取、编辑撤回与故障恢复分别由对应集成测试覆盖。 |
 | Task 17 | `adapters/maintenance_io.py` 负责宿主机探针、缓存物理删除及历史留存清理。`test_maintenance_adapters.py` 覆盖实际 SQLite 和测试文件。 |
 | Task 23、26、27 | `adapters/feishu_dom.py` 共享真实页面取证，`sources/feishu_web_protocol.py` 实现源观察和回溯，`senders/feishu_real_ui.py` 实现真人发送、编辑与撤回。CLI 默认装配，并传递内存阈值。`test_feishu_web_protocol.py` 使用阻断外网的本地浏览器夹具。 |
+| 统一总台真机验收修复 | 飞书历史扫描接受已核验的触顶稀疏窗口。覆盖证据不足时告警并重建实时基线。共享 Chromium 提高默认内存阈值并回收刷新及扫码使用的浏览器资源。 |
 | Task 11、12、13、27、28 | 启用与停用边使用同一会话映射判环。`apply` 缺失部署绑定时保留原库与队列。同一消息向多个别名或通道映射的同一实际会话只建一个初始任务，编辑同步沿用其回执。CLI 集成测试覆盖拒绝与回滚，以及编辑切换通道后的同会话去重。 |
 
 ## 执行顺序检查（无环校验）
