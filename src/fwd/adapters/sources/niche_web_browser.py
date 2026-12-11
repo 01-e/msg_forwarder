@@ -273,7 +273,7 @@ class PlaywrightSession(_Private):
         self._driver = await asyncio.shield(self._driver_start)
         self._launch = asyncio.create_task(
             self._driver.chromium.launch_persistent_context(
-                self.directory, headless=True, args=[self._tag]
+                self.directory, headless=True, locale="zh-CN", args=[self._tag]
             )
         )
         self._context = await asyncio.shield(self._launch)

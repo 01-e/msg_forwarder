@@ -671,8 +671,9 @@ async def test_default_driver_root_and_rss(rig, monkeypatch, tmp_path):
         pages=[], new_page=AsyncMock(return_value=rig.page), close=close
     )
 
-    async def launch(directory, *, headless, args):
+    async def launch(directory, *, headless, locale, args):
         assert directory == (tmp_path / "profile").resolve() and headless is True
+        assert locale == "zh-CN"
         calls.append("launch")
         root.args = [args[0], f"--user-data-dir={directory}"]
         child.args = [*root.args, "--type=renderer"]
