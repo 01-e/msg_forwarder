@@ -13,6 +13,7 @@ import threading
 import time
 import traceback
 from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from functools import wraps
 from importlib import import_module
@@ -488,7 +489,7 @@ class _BrowserGeneration(_Private):
 
     async def wait_for_rotation(self) -> None:
         reason = await asyncio.shield(self.retired)
-        if reason != "memory_restart":
+        if reason not in {"memory_restart", "profile_maintenance"}:
             raise _Fault(reason)
 
     async def page(self) -> Page:
@@ -517,6 +518,9 @@ class _BrowserProfile(_Private):
         # runs outside this lock and each observer owns its own page.
         self.navigation = asyncio.Lock()
         self.sending = asyncio.Lock()
+        self.operator = asyncio.Lock()
+        self.available = asyncio.Event()
+        self.available.set()
         self.generation: _BrowserGeneration | None = None
         self.start_failure: tuple[int, str] = (0, "")
         self.isolated = False
@@ -525,7 +529,10 @@ class _BrowserProfile(_Private):
     async def acquire(self, timeout: float) -> _BrowserGeneration:
         revision = self.start_failure[0]
         while True:
+            await self.available.wait()
             async with self.lock:
+                if not self.available.is_set():
+                    continue
                 if self.isolated:
                     raise _Fault("browser_exit_unconfirmed")
                 if self.start_failure[0] != revision:
@@ -607,6 +614,58 @@ class FeishuBrowserPool(_Private):
 
 
 _default_pool = FeishuBrowserPool()
+
+
+async def wait_for_profile(directory: Path) -> None:
+    profile = _default_pool._entries.get(directory.resolve())
+    if profile is not None:
+        await profile.available.wait()
+
+
+@asynccontextmanager
+async def profile_operation(
+    directory: Path, *, exclusive: bool, timeout: float = 30,
+) -> AsyncIterator[Page | None]:
+    """Coordinate a console operation with the collector and sender profile leases."""
+    profile = _default_pool.attach(directory)
+    try:
+        async with profile.operator:
+            if exclusive:
+                try:
+                    async with profile.lock:
+                        profile.available.clear()
+                        current = profile.generation
+                        if current is not None:
+                            current.retire("profile_maintenance")
+                            if not current.leases:
+                                await _finish(profile._shutdown(current, timeout))
+                    if current is not None:
+                        async with asyncio.timeout(timeout):
+                            await current.closed.wait()
+                    if profile.isolated:
+                        raise SourceError("browser_exit_unconfirmed")
+                    yield None
+                finally:
+                    profile.available.set()
+            else:
+                while True:
+                    current = await profile.acquire(timeout)
+                    page = None
+                    try:
+                        async with profile.navigation:
+                            if not current.retired.done():
+                                page = await current.page()
+                        if page is not None:
+                            yield page
+                            return
+                    finally:
+                        try:
+                            if page is not None and not page.is_closed():
+                                await page.close()
+                        finally:
+                            await _finish(profile.release(current, timeout))
+    finally:
+        await _finish(_default_pool.detach(profile, timeout))
 
 
 class FeishuBrowserTab:

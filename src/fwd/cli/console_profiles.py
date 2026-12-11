@@ -27,6 +27,7 @@ from fwd.adapters.feishu_dom import (
     messenger_url,
     native_id,
 )
+from fwd.adapters.sources.feishu_web_source import profile_operation
 from fwd.application.config_service import ConfigError
 from fwd.cli import feishu_chats, feishu_login
 from fwd.ports.console_config import ConsoleConfigError
@@ -160,9 +161,13 @@ class _Job:
 
 
 class ProfileLogins:
-    def __init__(self, root: Path, lease: Callable[[], AbstractContextManager[None]]) -> None:
+    def __init__(
+        self, root: Path, lease: Callable[[], AbstractContextManager[None]],
+        loop: asyncio.AbstractEventLoop | None = None,
+    ) -> None:
         self._root = root
         self._lease = lease
+        self._loop = loop
         self._guard = Lock()
         self._job: _Job | None = None
         self._thread: Thread | None = None
@@ -202,10 +207,15 @@ class ProfileLogins:
                 "profile": relative_profile(job.directory, self._root) if job.state == "succeeded" else None,
             }
 
-    def close(self) -> None:
+    def cancel(self) -> None:
         with self._guard:
             if self._job and self._job.state in _PENDING:
                 self._job.cancelled.set()
+                self._job.qr = ""
+
+    def close(self) -> None:
+        self.cancel()
+        with self._guard:
             thread = self._thread
         if thread is not None:
             thread.join(timeout=8)
@@ -219,7 +229,15 @@ class ProfileLogins:
                 job.state = "qr_ready"
 
     async def _scan(self, job: _Job, home: str) -> tuple[str, str | None]:
-        task = asyncio.create_task(feishu_login.login_web(job.directory, home, lambda data: self._publish(job, data)))
+        async def login() -> tuple[str, str | None]:
+            if self._loop is None:
+                return await feishu_login.login_web(job.directory, home, lambda data: self._publish(job, data))
+            async with profile_operation(job.directory, exclusive=True):
+                if await asyncio.to_thread(feishu_chats.profile_busy, job.directory):
+                    raise ConfigError("该 Profile 正在由另一进程使用")
+                return await feishu_login.login_web(job.directory, home, lambda data: self._publish(job, data))
+
+        task = asyncio.create_task(login())
         while not task.done():
             if job.cancelled.is_set():
                 task.cancel()
@@ -250,10 +268,13 @@ class ProfileLogins:
                     except LockUnavailable:
                         cleanup.pop_all()
                         raise
-                    if feishu_chats.profile_busy(directory):
+                    if self._loop is None and feishu_chats.profile_busy(directory):
                         cleanup.pop_all()
                         raise ConfigError("该 Profile 正在使用，请先关闭对应浏览器")
-                    actual, account = asyncio.run(self._scan(job, home))
+                    if self._loop is None:
+                        actual, account = asyncio.run(self._scan(job, home))
+                    else:
+                        actual, account = asyncio.run_coroutine_threadsafe(self._scan(job, home), self._loop).result()
                     if job.cancelled.is_set():
                         raise asyncio.CancelledError
                     on_verified(directory, actual, account)
