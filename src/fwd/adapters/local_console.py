@@ -21,13 +21,14 @@ from fwd.adapters.console_snapshot import ConsoleSnapshot
 from fwd.ports.console_config import ConfigReply, ConsoleConfigError
 
 HOST = "127.0.0.1"
+WILDCARD_HOST = "0.0.0.0"
 PORT = 8765
 _ASSETS = {
     "/": ("local_console.html", "text/html; charset=utf-8"),
     "/console.js": ("local_console.js", "text/javascript; charset=utf-8"),
     "/console.css": ("local_console.css", "text/css; charset=utf-8"),
 }
-_LOOPBACK_AUTHORITY = re.compile(r"127\.0\.0\.1(?::([1-9][0-9]{0,4}))?")
+_LOOPBACK_AUTHORITY = re.compile(r"(?:127\.0\.0\.1|localhost)(?::([1-9][0-9]{0,4}))?")
 _CSP = (
     "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; "
     "img-src data:; "
@@ -36,9 +37,12 @@ _CSP = (
 _LOG = structlog.get_logger(__name__)
 
 
-def validate_address(host: str, port: int) -> None:
-    if host != HOST:
-        raise ValueError("Console host must be 127.0.0.1")
+def validate_address(host: str, port: int, *, allow_wildcard: bool = False) -> None:
+    if host != HOST and not (allow_wildcard and host == WILDCARD_HOST):
+        raise ValueError(
+            "Console host must be 127.0.0.1 or 0.0.0.0" if allow_wildcard
+            else "Console host must be 127.0.0.1"
+        )
     if type(port) is not int or not 1 <= port <= 65535:
         raise ValueError("Console port must be between 1 and 65535")
 
@@ -148,13 +152,19 @@ class _Handler(BaseHTTPRequestHandler):
                 self.send_error(HTTPStatus.NOT_FOUND)
                 return False
             try:
-                valid_origin = f"http://{hosts[0]}" == editor.origin and all(
-                    self._origin(value) == editor.origin
-                    for value in self.headers.get_all("Referer", [])
+                listener = urlsplit(editor.origin)
+                request_origin = f"http://{hosts[0]}"
+                referers = self.headers.get_all("Referer", [])
+                # The container sees its internal port, while the browser uses the published port.
+                valid_origin = (
+                    listener.hostname == WILDCARD_HOST or int(authority[1] or 80) == listener.port
+                ) and (
+                    not referers
+                    or len(referers) == 1 and self._origin(referers[0]) == request_origin
                 )
             except ValueError:
                 valid_origin = False
-            if not valid_origin or len(self.headers.get_all("Referer", [])) > 1:
+            if not valid_origin:
                 self._json(
                     HTTPStatus.FORBIDDEN,
                     {"code": "forbidden", "error": "Invalid console origin"},
@@ -350,8 +360,10 @@ class _Server(HTTPServer):
 
 
 @contextmanager
-def start_console(host: str, port: int, snapshot: ConsoleSnapshot) -> Iterator[Thread]:
-    validate_address(host, port)
+def start_console(
+    host: str, port: int, snapshot: ConsoleSnapshot, *, allow_wildcard: bool = False
+) -> Iterator[Thread]:
+    validate_address(host, port, allow_wildcard=allow_wildcard)
     root = Path(__file__).parent
     assets = {
         url: (content_type, root.joinpath(filename).read_bytes())
