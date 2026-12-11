@@ -160,6 +160,9 @@ async def test_login_keeps_timeout_and_fatal_errors_on_initial_navigation(monkey
 
     with pytest.raises(ConfigError, match=message):
         await feishu_login.login(tmp_path, "https://tenant.feishu.cn/next/messenger/", None, 1, Mock())
+    driver.chromium.launch_persistent_context.assert_awaited_once_with(
+        tmp_path, headless=True, locale="zh-CN"
+    )
     page.goto.assert_awaited_once()
     page.locator.assert_not_called()
     context.close.assert_awaited_once()

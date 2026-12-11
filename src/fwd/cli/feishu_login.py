@@ -173,7 +173,9 @@ async def _login_page(profile: Path, home: str, timeout: int) -> AsyncIterator[P
     try:
         profile.mkdir(mode=0o700, parents=True, exist_ok=True)
         async with async_playwright() as driver:
-            context = await driver.chromium.launch_persistent_context(profile, headless=True)
+            context = await driver.chromium.launch_persistent_context(
+                profile, headless=True, locale="zh-CN"
+            )
             try:
                 async with asyncio.timeout(timeout):
                     page = context.pages[0] if context.pages else await context.new_page()
