@@ -593,6 +593,7 @@ def test_listener_thread_is_joined_and_active_client_interrupted(tmp_path, monke
 
     def handle_request(server):
         server.process_request(Client(), ("127.0.0.1", 49152))
+        assert server.stopping.wait(2)
 
     def active_request(server, sock, address):
         in_handler.set()

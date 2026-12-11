@@ -497,11 +497,13 @@ def applied_rules(path: Path) -> ConfigSnapshot:
 class ConsoleSnapshot:
     def __init__(self, inputs: ConsoleInputs) -> None:
         self.configuration: ConfigEditor | None = None
-        self._inputs = inputs
-        self._safe = _redactor(inputs.env, inputs.webhook_credentials)
+        self._state = inputs, _redactor(inputs.env, inputs.webhook_credentials)
+
+    def update(self, snapshot: "ConsoleSnapshot") -> None:
+        self._state = snapshot._state
 
     def read(self, *, now_ms: int, stopped: Callable[[], bool]) -> dict[str, Any]:
-        inputs, safe = self._inputs, self._safe
+        inputs, safe = self._state
         database = _read_database(inputs.db, safe, now_ms, stopped)
         bindings = set(inputs.bindings or ()) | database["bindings"]
         accounts = {
