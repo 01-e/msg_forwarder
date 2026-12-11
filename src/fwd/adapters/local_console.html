@@ -24,7 +24,7 @@
           </div>
           <div class="actions">
             <button id="cold-new" class="action-btn" type="button" disabled>+ 新建转发线路</button>
-            <button id="cold-save" class="action-btn" type="button" disabled>保存并生效</button>
+            <button id="cold-save" class="action-btn" type="button" disabled>保存并热重载</button>
           </div>
         </div>
         <div id="config-restart-wrap" class="restart-slot">
@@ -51,10 +51,23 @@
         <section class="profile-management" aria-labelledby="profile-management-title">
           <header class="section-head cold-heading">
             <h2 id="profile-management-title">客户与飞书账号管理</h2>
-            <button id="cold-login" class="action-btn" type="button" disabled>+ 扫码登录新账号</button>
+            <div class="actions">
+              <button id="customer-new" class="action-btn" type="button" disabled>+ 新增客户</button>
+              <button id="cold-login" class="action-btn" type="button" disabled>+ 扫码登录新账号</button>
+            </div>
           </header>
           <div id="customer-profiles"></div>
         </section>
+        <dialog id="customer-dialog" aria-labelledby="customer-title">
+          <form method="dialog" class="profile-login-fields">
+            <h2 id="customer-title">新增客户</h2>
+            <label class="config-field"><span>客户名称</span><input id="customer-name" required maxlength="200" autocomplete="off"></label>
+            <div class="actions">
+              <button id="customer-cancel" class="action-btn" type="button">取消</button>
+              <button class="action-btn primary-btn" type="submit">添加客户</button>
+            </div>
+          </form>
+        </dialog>
         <header class="section-head cold-heading">
           <div class="title-line"><h2 id="cold-title">转发线路</h2><span id="cold-count" class="muted"></span></div>
           <span id="cold-dirty" class="pill caution" role="status" hidden>有未保存的修改</span>
@@ -155,6 +168,7 @@
           <div id="advanced-tabs" class="sub-tabs" hidden>
             <button data-config-tab="deployment" type="button">部署与通道</button>
             <button data-config-tab="env" type="button">环境与告警</button>
+            <button id="advanced-rules" data-config-tab="rules" type="button" hidden>完整规则表单</button>
           </div>
           <div id="config-fields">
             <p class="empty">正在读取规则…</p>

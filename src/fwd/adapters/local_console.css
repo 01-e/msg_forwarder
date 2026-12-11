@@ -127,8 +127,8 @@ th { background: #f1f3f6; white-space: nowrap; font-size: 13px; }
 .cold-console {
   --page: #f5f6f7;
   --paper: #ffffff;
-  --line: #dee0e3;
-  --ink: #1f2329;
+  --line: #e0e9f2;
+  --ink: #000;
   --muted: #646a73;
   --accent: #336df4;
   --accent-bg: #edf3ff;
@@ -136,8 +136,9 @@ th { background: #f1f3f6; white-space: nowrap; font-size: 13px; }
   background: var(--page);
   min-height: 100vh;
 }
-.cold-console nav, .cold-console #config-restart-wrap, .cold-console .states,
-.cold-console #overview, .cold-console #editor, .cold-console #activity { display: none; }
+.customer-profile .actions { justify-content: start; }
+.customer-profile .good { border-color: #33d6c0; }
+.account-chat-list { margin: 6px 0; max-height: 12rem; overflow: auto; padding-left: 1.5rem; }
 .cold-toolbar, .cold-status, .cold-line-actions, .wizard-head, .wizard-foot, .chat-choice, .cold-entity {
   display: flex; align-items: center; gap: 10px;
 }
