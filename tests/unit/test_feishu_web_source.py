@@ -390,6 +390,29 @@ async def test_skip_all_and_rebuild(rig, duration):
     assert rig.callbacks.on_message.await_count == len(rig.hooks.skips) == 1
 
 
+@pytest.mark.parametrize("after_live_gap", [False, True])
+async def test_unverified_history_rebuilds_cursor_and_resumes_live_polling(rig, after_live_gap):
+    async def missing_coverage():
+        rig.parser.edges[-1].events.append(row("buffered", rig.clock))
+        raise web.SourceError("feishu_history_coverage_unverified")
+
+    rig.parser.during_history = missing_coverage
+    with capture_logs() as logs:
+        if after_live_gap:
+            await rig.start()
+            rig.parser.edges[-1].poll = AsyncMock(side_effect=web.SourceError("feishu_poll_gap"))
+            await until(lambda: len(rig.parser.edges) == 3 and rig.statuses[-1] == ONLINE)
+        else:
+            rig.hooks.state = web.RecoveryState(rig.clock - 10, rig.clock - 5)
+            await rig.start()
+        assert len(rig.sessions) == (2 if after_live_gap else 1)
+        rig.parser.edges[-2].close.assert_awaited_once()
+        await rig.parser.feed(row("new", rig.clock + 1))
+    assert [call.args[0].native_msg_id for call in rig.callbacks.on_message.await_args_list] == ["buffered", "new"]
+    assert rig.statuses[-1] == ONLINE and len(rig.parser.requests) == 1
+    assert sum(log.get("reason") == "feishu_history_coverage_unverified" for log in logs) == 1
+
+
 async def test_single_flight_automatic_history_live_mutations_and_public_call(rig):
     entered, release = asyncio.Event(), asyncio.Event()
     h = row("h")
@@ -511,7 +534,7 @@ async def test_container_deadline_and_reset(rig):
     assert rig.hooks.states[1].offline_since_ms == 4_100_000
 
 
-@pytest.mark.parametrize("rss", [800_000_000, 800_000_001])
+@pytest.mark.parametrize("rss", [1_300_000_000, 1_610_612_736, 1_610_612_737])
 async def test_memory_restart_waits_for_callback(rig, rss):
     entered, release = asyncio.Event(), asyncio.Event()
 
@@ -531,7 +554,7 @@ async def test_memory_restart_waits_for_callback(rig, rss):
     assert len(rig.sessions) == 1 and not rig.sessions[0].close.called
     rig.clock += 1
     release.set()
-    if rss > 800_000_000:
+    if rss > 1_610_612_736:
         await until(lambda: rig.statuses == [ONLINE, ONLINE])
         assert len(rig.sessions) == 2 and rig.sessions[0].close.await_count == 1
         assert len(rig.parser.requests) == 1
@@ -552,7 +575,7 @@ async def test_exclusion_and_failed_exit_quarantine(rig, tmp_path):
     rig.sessions[0].close.side_effect = RuntimeError(URL + SECRET)
     await until(lambda: rig.probe.rss.await_count == 1)
     rig.elapsed = 90
-    rig.probe.rss.return_value = 800_000_001
+    rig.probe.rss.return_value = 1_610_612_737
     rig.mem_tick.put_nowait(True)
     await until(lambda: OFFLINE in rig.statuses)
     assert rig.hooks.states[-1].reason == "browser_exit_unconfirmed"
@@ -564,7 +587,7 @@ async def test_exclusion_and_failed_exit_quarantine(rig, tmp_path):
 async def test_sustained_memory_pressure_rotates_with_cooldown_without_offline_alerts(rig, tmp_path):
     db = tmp_path / "rotations.db"
     rig.hooks = await configure(rig, db)
-    rig.probe.rss.return_value = 800_000_001
+    rig.probe.rss.return_value = 1_610_612_737
 
     async def sample(at, *, rotates=False):
         rig.elapsed = at
@@ -642,7 +665,12 @@ async def test_console_refresh_uses_a_distinct_tab_in_the_profile_pool(rig, monk
         async with web.profile_operation(directory, exclusive=False) as page:
             assert page is not None and (source is None or source._page is not page)
             assert len(rig.sessions) == 1
+            assert page.on.call_args.args[0] == "popup"
+            popup = Mock(spec=async_api.Page)
+            popup.is_closed.return_value = False
+            page.on.call_args.args[1](popup)
         page.close.assert_awaited_once()
+        popup.close.assert_awaited_once()
         if source is not None:
             assert not rig.sessions[0].close.called
             await rig.parser.feed(row("during-refresh"))
@@ -741,7 +769,7 @@ async def test_shared_profile_rotates_once_and_recovers_each_observer(rig, tmp_p
 
         if trigger == "pressure":
             rig.elapsed = 90
-            rig.probe.rss.side_effect = [800_000_001, 0]
+            rig.probe.rss.side_effect = [1_610_612_737, 0]
             rig.mem_tick.put_nowait(True)
         else:
             rig.parser.probe.side_effect = ["disconnected", "ready"]
@@ -828,7 +856,7 @@ async def test_failed_rotation_promotes_its_gap_to_real_outage(rig):
     await until(lambda: rig.probe.rss.await_count == 1)
     gap = rig.clock + 90_000
     rig.elapsed, rig.clock = 90, gap
-    rig.probe.rss.return_value = 800_000_001
+    rig.probe.rss.return_value = 1_610_612_737
     rig.parser.open_chat.side_effect = [async_api.TimeoutError("navigation timeout"), None]
     rig.mem_tick.put_nowait(True)
     await until(lambda: rig.statuses == [ONLINE, RECONNECT, ONLINE])

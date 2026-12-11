@@ -24,6 +24,7 @@ from fwd.adapters.feishu_dom import (
     native_id,
     select_chat,
 )
+from fwd.adapters.sources.feishu_web_source import _finish
 from fwd.application.config_service import ConfigError
 from fwd.cli.console_env import edit_env
 
@@ -191,7 +192,7 @@ async def _login_page(profile: Path, home: str, timeout: int) -> AsyncIterator[P
                             raise ConfigError(f"飞书入口返回 HTTP {response.status}，请检查登录入口")
                     yield page
             finally:
-                await context.close()
+                await _finish(context.close())
     except PlaywrightTimeoutError:
         raise ConfigError("打开飞书登录页超时，请检查网络和登录入口") from None
     except TimeoutError:
