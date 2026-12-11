@@ -750,7 +750,9 @@ function updateColdControls() {
   const locked = model.cold_locked;
   setPill(byId("cold-state"), locked ? "运行中 · 只读锁定" :
     model.rules.editable ? "已停服 · 可编辑" : "已停服 · 配置只读", locked ? "caution" : "good");
-  byId("cold-lock-hint").hidden = !locked;
+  const lockHint = byId("cold-lock-hint");
+  lockHint.textContent = model.cold_lock_hint ?? "停服后可编辑。";
+  lockHint.hidden = !locked;
   const save = byId("cold-save");
   const dirty = configState.dirty.has("rules");
   save.classList.toggle("primary-btn", dirty);
