@@ -477,6 +477,64 @@ async def test_lists_verified_visible_chats_and_restores_active_chat(site):
     await page.get_by_text("Test group", exact=True).wait_for()
 
 
+async def test_scans_virtual_sidebar_both_directions_without_duplicates(site):
+    page, _ = site
+    protocol = PlaywrightFeishuPageProtocol()
+    await protocol.open_chat(page, GROUP)
+    ids = [f"1000000000000000{number:03d}" for number in range(11, 39)]
+    ids[7] = GROUP
+    await page.evaluate(
+        """ids => {
+            const feed = document.querySelector("aside");
+            feed.style.cssText = "height: 160px; overflow-y: auto; position: relative";
+            const step = 40;
+            let active = ids[7], timer, loaded = 20, expanding = false;
+            const render = () => {
+                const start = Math.floor(feed.scrollTop / step);
+                const slots = ids.slice(start, Math.min(start + 4, loaded)).map((id, offset) => {
+                    const slot = document.createElement("div");
+                    slot.dataset.feedId = id;
+                    slot.style.cssText = 'position:absolute;height:40px;top:' + ((start + offset) * step) + 'px';
+                    slot.innerHTML = '<button class="a11y_feed_card_item">Open</button>';
+                    slot.firstElementChild.addEventListener("click", () => {
+                        active = id;
+                        fixture.activate(id, true);
+                        document.querySelector(".chatWindow_chatName").textContent = "Group " + id;
+                    });
+                    return slot;
+                });
+                const spacer = document.createElement("div");
+                spacer.style.height = (loaded * step) + "px";
+                spacer.append(document.createElement("span"));
+                feed.replaceChildren(spacer, ...slots);
+                for (const slot of slots)
+                    slot.firstElementChild.dataset.feedActive = String(slot.dataset.feedId === active);
+                if (feed.scrollTop + feed.clientHeight >= feed.scrollHeight && loaded < ids.length && !expanding) {
+                    expanding = true;
+                    setTimeout(() => { loaded = ids.length; render(); }, 550);
+                }
+            };
+            const spacer = document.createElement("div");
+            spacer.style.height = (ids.length * step) + "px";
+            feed.replaceChildren(spacer);
+            feed.scrollTop = 7 * step;
+            render();
+            feed.addEventListener("scroll", () => {
+                clearTimeout(timer);
+                timer = setTimeout(render, 50);
+            });
+        }""",
+        ids,
+    )
+    with capture_logs() as logs:
+        chats = await protocol.list_visible_chats(page)
+    assert [row["chat_id"] for row in chats] == ids
+    assert {row["chat_type"] for row in chats} == {"unknown"}
+    assert logs[-1]["chat_count"] == len(ids) and logs[-1]["stop_reason"] == "no_new_chats"
+    assert await page.locator(".chatWindow_chatName").inner_text() == "Group " + GROUP
+    assert await page.locator("aside").evaluate("el => el.scrollTop") == 280
+
+
 def ui():
     return PlaywrightFeishuWebUI(
         home_url=HOME,
