@@ -197,6 +197,29 @@ async def test_disabled_edges_included_in_cycles(db_path: Path) -> None:
         await service(db_path).apply(yaml.safe_dump(config))
 
 
+@pytest.mark.parametrize(
+    ("source_id", "target_id", "blocked"),
+    [
+        ("1000000000000000001", "1000000000000000002", False),
+        ("1000000000000000001", "1000000000000000001", True),
+        ("1000000000000000001", "missing-target-binding", True),
+        ("missing-source-binding", "1000000000000000002", True),
+    ],
+)
+async def test_route_uses_ids_before_normalized_group_names(db_path, source_id, target_id, blocked):
+    data = configuration()
+    data["rules"] = data["rules"][:1]
+    data["sources"][0].update(target_endpoint=source_id, source_name="  ＳＡＬＥＳ　 群 ")
+    data["rules"][0]["targets"][0].update(target_id=target_id, target_name="sales 群")
+    config = service(db_path)
+    snapshot = yaml.safe_dump(data, allow_unicode=True)
+    if blocked:
+        with pytest.raises(ConfigError, match="源群与目标群不能是同一个群聊"):
+            await config.apply(snapshot)
+    else:
+        assert await config.apply(snapshot) == 1
+
+
 async def test_omissions_soft_disable_even_customers_without_rules(db_path: Path) -> None:
     config = configuration()
     await service(db_path).apply(yaml.safe_dump(config))

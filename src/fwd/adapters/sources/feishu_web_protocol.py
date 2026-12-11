@@ -43,7 +43,41 @@ from fwd.adapters.sources.feishu_web_source import (
 from fwd.domain.models import MessageType
 
 if TYPE_CHECKING:
-    from playwright.async_api import JSHandle, Page
+    from playwright.async_api import JSHandle, Locator, Page
+
+
+_FEED_CARD = "[data-feed-id] .a11y_feed_card_item"
+_SIDEBAR_VIEWPORT = """
+selector => {
+    const candidates = new Map();
+    for (const card of document.querySelectorAll(selector)) {
+        if (!card.getClientRects().length || getComputedStyle(card).visibility !== "visible") continue;
+        for (let parent = card.parentElement; parent && parent !== document.body;
+             parent = parent.parentElement) {
+            if (parent === document.documentElement) break;
+            const overflow = getComputedStyle(parent).overflowY;
+            if (/^(auto|scroll|overlay)$/.test(overflow) &&
+                    parent.clientHeight > 0 && parent.scrollHeight > parent.clientHeight) {
+                candidates.set(parent, (candidates.get(parent) || 0) + 1);
+                break;
+            }
+        }
+    }
+    return [...candidates].sort((left, right) => right[1] - left[1])[0]?.[0] ?? null;
+}
+"""
+_FEED_IDS = """
+cards => cards.map(card => card.closest('[data-feed-id]').getAttribute('data-feed-id'))
+"""
+_SIDEBAR_STEP = """
+(el, top) => {
+    if (!el.isConnected) return null;
+    el.scrollTop = top + Math.max(1, Math.floor(el.clientHeight * 0.75));
+    return el.scrollTop;
+}
+"""
+_SIDEBAR_MAX_ROUNDS = 160
+_SIDEBAR_IDLE_ROUNDS = 4
 
 
 class VisibleChat(TypedDict):
@@ -376,26 +410,94 @@ class PlaywrightFeishuPageProtocol:
         return True
 
     async def list_visible_chats(self, page: Page) -> list[VisibleChat]:
-        """Read verified entries from the currently rendered sidebar."""
+        """Scan the sidebar and verify each mounted conversation against its header."""
         if not await self._land_messenger(page, navigate=True):
             raise SourceError("login_required")
         origin = feishu_origin(page.url)
-        cards = page.locator("[data-feed-id] .a11y_feed_card_item").filter(visible=True)
-        identifiers = await cards.evaluate_all(
-            "cards => cards.map(card => card.closest('[data-feed-id]').getAttribute('data-feed-id'))"
-        )
         initial = await inspect_chat(page)
         if initial["login"]:
             raise SourceError("login_required")
+        cards = page.locator(_FEED_CARD).filter(visible=True)
+        try:
+            await cards.first.wait_for(timeout=2000)
+        except PlaywrightTimeoutError:
+            pass
+        viewport = await page.evaluate_handle(_SIDEBAR_VIEWPORT, _FEED_CARD)
+        position = cast(float | None, await viewport.evaluate("el => el?.scrollTop ?? null"))
+        cursor = position
+        seen: set[str] = set()
         chats: list[VisibleChat] = []
-        for chat_id in dict.fromkeys(item for item in identifiers if native_id(item)):
+        idle = 0
+        stalled = False
+        stop = "round_limit"
+        try:
+            if position is not None:
+                await viewport.evaluate("el => { el.scrollTop = 0; }")
+                cursor = 0
+            try:
+                async with asyncio.timeout(45):
+                    for _ in range(_SIDEBAR_MAX_ROUNDS):
+                        if cursor is not None:
+                            await asyncio.sleep(0.25 if stalled else 0.12)
+                        if feishu_origin(page.url) != origin:
+                            raise SourceError("invalid_feishu_redirect")
+                        if (await inspect_chat(page))["login"]:
+                            raise SourceError("login_required")
+                        new = await self._sidebar_batch(page, cards, origin, seen, chats)
+                        if cursor is None:
+                            stop = "no_scroll" if position is None else "viewport_detached"
+                            break
+                        next_top = cast(float | None, await viewport.evaluate(_SIDEBAR_STEP, cursor))
+                        stalled = next_top == cursor
+                        cursor = next_top
+                        idle = 0 if new else idle + 1
+                        if idle >= _SIDEBAR_IDLE_ROUNDS:
+                            stop = "no_new_chats"
+                            break
+            except TimeoutError:
+                stop = "time_limit"
+        finally:
+            try:
+                if feishu_origin(page.url) == origin:
+                    if position is not None:
+                        await viewport.evaluate("(el, top) => { el.scrollTop = top; }", position)
+                        await asyncio.sleep(0.12)
+                    previous = initial["chat"]
+                    if previous and (await inspect_chat(page))["chat"] != previous:
+                        async with asyncio.timeout(3):
+                            await select_chat(page, previous)
+            except (PlaywrightError, TimeoutError, ValueError):
+                pass
+            finally:
+                await viewport.dispose()
+        structlog.get_logger().info(
+            "Feishu sidebar chats collected", chat_count=len(chats), stop_reason=stop,
+        )
+        return chats
+
+    @staticmethod
+    async def _sidebar_batch(
+        page: Page, cards: Locator, origin: str, seen: set[str], chats: list[VisibleChat],
+    ) -> bool:
+        identifiers = cast(list[str], await cards.evaluate_all(_FEED_IDS))
+        new = False
+        for chat_id in dict.fromkeys(identifiers):
+            if chat_id in seen or not native_id(chat_id):
+                continue
+            feed = page.locator(f'[data-feed-id="{chat_id}"] .a11y_feed_card_item')
+            if await feed.count() != 1:
+                continue
+            seen.add(chat_id)
+            new = True
             try:
                 async with asyncio.timeout(3):
                     await select_chat(page, chat_id)
                     evidence = await inspect_chat(page)
                     if evidence["login"]:
                         raise SourceError("login_required")
-                    if feishu_origin(page.url) != origin or evidence["chat"] != chat_id:
+                    if feishu_origin(page.url) != origin:
+                        raise SourceError("invalid_feishu_redirect")
+                    if evidence["chat"] != chat_id:
                         continue
                     titles = await page.locator(TITLE).filter(visible=True).all_inner_texts()
             except (PlaywrightTimeoutError, TimeoutError):
@@ -403,14 +505,7 @@ class PlaywrightFeishuPageProtocol:
             if len(titles) == 1 and (name := " ".join(titles[0].split())):
                 chats.append({"chat_id": chat_id, "name": name, "chat_type": "unknown",
                               "home_url": origin + MESSENGER})
-        previous = initial["chat"]
-        if previous and chats and previous != chats[-1]["chat_id"]:
-            try:
-                async with asyncio.timeout(3):
-                    await select_chat(page, previous)
-            except (PlaywrightTimeoutError, TimeoutError):
-                pass
-        return chats
+        return new
 
     async def _open_chat(self, page: Page, target_endpoint: str, *, navigate: bool) -> Page:
         self._target, self._account = target_endpoint, None

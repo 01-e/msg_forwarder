@@ -500,6 +500,8 @@ function configButtons() {
 const WEBHOOK = "FEISHU_WEBHOOK";
 const REAL_ACCOUNT = "FEISHU_REAL_ACCOUNT";
 const nativeChat = /^\d{19}$/;
+const sameChatMessage = "源群与目标群不能是同一个群聊，请更换其中一方。";
+const normalizedChatName = name => chatLabel(name?.normalize("NFKC")).toLowerCase();
 const labelCacheKey = "fwd.cold.chat-names";
 const chatNames = new Map();
 const chatLabel = name => typeof name === "string" ? name.replace(/[\u0000-\u001f\u007f\s]+/g, " ").trim() : "";
@@ -700,6 +702,48 @@ function targetChatId(target) {
 
 function targetName(target, chatId = targetChatId(target)) {
   return target.target_name?.trim() || chatNames.get(chatId) || target.target_id;
+}
+
+function sourceGroup(source) {
+  if (source?.source_type !== "FEISHU_CHAT") return null;
+  const id = deployment().source_conversations?.[source.source_id] ||
+    (nativeChat.test(source.target_endpoint) ? source.target_endpoint : "");
+  return {chat_id: id, name: source.source_name || chatNames.get(id)};
+}
+
+function targetGroup(target) {
+  const id = targetChatId(target) || (nativeChat.test(target.target_id) ? target.target_id : "");
+  return {chat_id: id, name: target.target_name || chatNames.get(id)};
+}
+
+function sameChat(source, target) {
+  if (!source || !target) return false;
+  if (source.chat_id && target.chat_id) return source.chat_id === target.chat_id;
+  const name = normalizedChatName(source.name);
+  return Boolean(name && name === normalizedChatName(target.name));
+}
+
+function wizardSourceGroup(wizard) {
+  return wizard.selected?.source ? sourceGroup(wizard.selected.source) : wizard.selected;
+}
+
+function wizardTargetGroup(target) {
+  if (!target) return null;
+  if (target.type === REAL_ACCOUNT) {
+    const id = target.manual.trim();
+    return id ? {chat_id: nativeChat.test(id) ? id : "", name: chatNames.get(id)} : target.selected;
+  }
+  if (target.type === WEBHOOK) {
+    const id = target.webhookMode === "new" && nativeChat.test(target.conversationId.trim())
+      ? target.conversationId.trim() : webhookConversation(target.alias.trim());
+    return {chat_id: id, name: chatNames.get(id) || (target.alias === target.original?.target_id
+      ? target.original.target_name : "")};
+  }
+  return target.original ? targetGroup(target.original) : null;
+}
+
+function wizardConflict(wizard) {
+  return sameChat(wizardSourceGroup(wizard), wizardTargetGroup(wizard.target));
 }
 
 function ruleLabels(rule, source) {
@@ -967,20 +1011,36 @@ function wizardInput(caption, value, update, {placeholder = "", multiline = fals
 
 function wizardSelect(caption, value, options, update) {
   const select = element("select");
-  select.replaceChildren(new Option("请选择", ""), ...options.map(([id, name]) => new Option(name, id)));
+  select.replaceChildren(new Option("请选择", ""), ...options.map(([id, name, disabled]) => {
+    const option = new Option(name, id);
+    option.disabled = Boolean(disabled);
+    return option;
+  }));
   select.value = value;
   select.addEventListener("change", () => { if (coldEditable()) update(select.value); });
   return wizardField(caption, select);
 }
 
-function chatChoices(records, selected, group, change) {
+function chatSearch(caption) {
+  const search = element("input");
+  search.type = "search";
+  search.placeholder = "输入群名或会话 ID";
+  return wizardField(caption, search);
+}
+
+function chatChoices(records, selected, group, change, opposite) {
+  const panel = element("div");
+  const field = chatSearch(group === "wizard-source-choice" ? "搜索源群" : "搜索目标群");
+  const search = field.querySelector("input");
   const list = element("div", undefined, "chat-options");
+  const entries = [];
   for (const chat of records) {
     const label = element("label", undefined, "chat-choice");
     const input = element("input");
     input.type = "radio";
     input.name = group;
     input.checked = selected?.chat_id === chat.chat_id;
+    input.disabled = sameChat(chat, opposite);
     input.setAttribute("aria-label", chat.name + " " + (chat.note || chat.chat_id));
     input.addEventListener("change", () => {
       if (coldEditable() && input.checked) change(chat);
@@ -988,9 +1048,19 @@ function chatChoices(records, selected, group, change) {
     const name = element("span");
     name.append(element("strong", chat.name), element("small", chat.note || chat.chat_id, "cold-id"));
     label.append(input, name);
-    list.append(label);
+    entries.push([label, normalizedChatName(chat.name + " " + chat.chat_id)]);
   }
-  return list;
+  const empty = element("p", "没有匹配的会话。", "field-help");
+  const filter = () => {
+    const query = normalizedChatName(search.value);
+    const matching = entries.filter(([, key]) => key.includes(query)).map(([label]) => label);
+    list.replaceChildren(...matching);
+    empty.hidden = !entries.length || matching.length > 0;
+  };
+  search.addEventListener("input", filter);
+  filter();
+  panel.append(field, list, empty);
+  return panel;
 }
 
 function newTarget(type = WEBHOOK, original = null) {
@@ -1111,7 +1181,7 @@ function sourceStep(wizard) {
       wizard.selected = chat;
       wizard.sourceManualId = manualInput.value = "";
       wizardError();
-    }));
+    }, wizardTargetGroup(wizard.target)));
     status.textContent = wizard.message || "每条线路选择一个源群。";
     refresh.disabled = !wizard.profile.trim();
   };
@@ -1132,7 +1202,7 @@ function sourceStep(wizard) {
     wizard.sourceManualId = value;
     wizard.selected = nativeChat.test(value.trim()) ? {chat_id: value.trim(), name: value.trim()} : null;
     refreshList();
-    wizardError();
+    wizardError(wizardConflict(wizard) ? sameChatMessage : "");
   }, {placeholder: "19 位飞书会话 ID"});
   const manualInput = manual.querySelector("input");
   manualInput.inputMode = "numeric";
@@ -1164,8 +1234,9 @@ function webhookConversation(alias) {
     deployment().target_conversations?.find(row => row.sender_type === WEBHOOK && row.target_id === alias)?.conversation_id;
 }
 
-function webhookFields(target) {
+function webhookFields(target, wizard) {
   const fields = element("div", undefined, "chat-browser");
+  const source = wizardSourceGroup(wizard);
   const modes = element("div", undefined, "target-modes");
   for (const [mode, caption] of [["existing", "选择已有目标别名"], ["new", "填写新 Webhook 地址"]]) {
     const button = coldButton(caption, () => {
@@ -1185,7 +1256,7 @@ function webhookFields(target) {
     const chat = wizardInput("目标群会话 ID", target.conversationId, value => {
       target.conversationId = value;
       if (select) select.value = value;
-      wizardError();
+      wizardError(wizardConflict(wizard) ? sameChatMessage : "");
     }, {placeholder: "19 位会话 ID，已有映射时可留空"});
     const chatInput = chat.querySelector("input");
     chatInput.inputMode = "numeric";
@@ -1193,14 +1264,23 @@ function webhookFields(target) {
     fields.append(alias, url);
     if (chatPicker.discovered.size) {
       const known = wizardSelect("从已拉取的群选择", target.conversationId, [...chatPicker.discovered.values()]
-        .map(row => [row.chat_id, row.name + " · " + row.chat_id]), value => {
+        .map(row => [row.chat_id, row.name + " · " + row.chat_id, sameChat(source, row)]), value => {
           if (value) {
             target.conversationId = chatInput.value = value;
             wizardError();
           }
         });
       select = known.querySelector("select");
-      fields.append(known);
+      const filter = chatSearch("搜索目标群");
+      const search = filter.querySelector("input");
+      search.addEventListener("input", () => {
+        const query = normalizedChatName(search.value);
+        for (const option of select.options) {
+          option.hidden = Boolean(option.value && !option.selected &&
+            !normalizedChatName(option.textContent).includes(query));
+        }
+      });
+      fields.append(filter, known);
     }
     fields.append(chat);
   } else {
@@ -1215,7 +1295,10 @@ function webhookFields(target) {
           value => { target.account = available[Number(value)] ?? ""; }));
       }
     };
-    fields.append(wizardSelect("目标别名", target.alias, [...choices.keys()].map(alias => [alias, alias]), value => {
+    fields.append(wizardSelect("目标别名", target.alias, [...choices.keys()].map(alias => {
+      const id = webhookConversation(alias);
+      return [alias, alias, sameChat(source, {chat_id: id, name: chatNames.get(id)})];
+    }), value => {
       target.alias = value;
       const available = choices.get(value);
       target.account = available?.has("") ? "" : (available?.values().next().value || "");
@@ -1228,9 +1311,9 @@ function webhookFields(target) {
   return fields;
 }
 
-function realAccountFields(target, customer) {
+function realAccountFields(target, wizard) {
   const fields = element("div", undefined, "chat-browser");
-  const allowed = customerProfiles(customer);
+  const allowed = customerProfiles(wizard.customer);
   const accounts = Object.entries(profilePicker.senderPaths).filter(([, path]) =>
     allowed.some(row => profileKey(row.path) === profileKey(path)));
   const scanned = allowed.filter(row => !accounts.some(([, path]) => profileKey(path) === profileKey(row.path)));
@@ -1266,7 +1349,7 @@ function realAccountFields(target, customer) {
       target.selected = chat;
       target.manual = manualInput.value = "";
       wizardError();
-    }));
+    }, wizardSourceGroup(wizard)));
     status.textContent = target.message;
   };
   fields.append(wizardSelect("真人发送账号 Profile", target.senderChoice, options, value => {
@@ -1284,9 +1367,9 @@ function realAccountFields(target, customer) {
     target.manual = value;
     if (value.trim()) {
       target.selected = null;
-      for (const input of area.querySelectorAll("input")) input.checked = false;
+      for (const input of area.querySelectorAll('input[type="radio"]')) input.checked = false;
     }
-    wizardError();
+    wizardError(wizardConflict(wizard) ? sameChatMessage : "");
   }, {placeholder: "19 位飞书会话 ID"});
   const manualInput = manual.querySelector("input");
   manualInput.inputMode = "numeric";
@@ -1325,8 +1408,8 @@ function targetsStep(wizard) {
     modes.append(button);
   }
   editor.append(modes);
-  if (target?.type === WEBHOOK) editor.append(webhookFields(target));
-  else if (target?.type === REAL_ACCOUNT) editor.append(realAccountFields(target, wizard.customer));
+  if (target?.type === WEBHOOK) editor.append(webhookFields(target, wizard));
+  else if (target?.type === REAL_ACCOUNT) editor.append(realAccountFields(target, wizard));
   else if (target) editor.append(element("p", "现有应用机器人 · " + targetName(target.original)));
   fields.append(editor);
   if (target) {
@@ -1388,7 +1471,7 @@ function renderWizard() {
   });
   byId("wizard-back").hidden = wizard.step === 0;
   byId("wizard-next").textContent = wizard.step === 3 ? (wizard.rule ? "完成编辑" : "添加线路") : "下一步";
-  wizardError();
+  wizardError(wizardConflict(wizard) ? sameChatMessage : "");
   updateWizardControls();
 }
 
@@ -1470,6 +1553,7 @@ function advanceWizard() {
   try {
     if (wizard.step === 0 && !wizard.customer) throw new Error("请选择归属客户。");
     if (wizard.step === 1 && !wizard.selected) throw new Error("请选择一个源群或填写 19 位源群 ID。");
+    if (wizard.step > 0 && wizardConflict(wizard)) throw new Error(sameChatMessage);
     if (wizard.step === 2) resolveWizardTarget(wizard.target);
     if (wizard.step === 3) {
       finishWizard(wizard);
@@ -1685,6 +1769,35 @@ function ruleList(draft, section) {
     };
     update();
     const body = element("div", undefined, "detail-body");
+    const conflict = element("p", sameChatMessage, "field-help");
+    conflict.setAttribute("role", "status");
+    const updateChoices = () => {
+      const groups = row.targets.map(targetGroup);
+      const sources = draft.sources || [];
+      const source = sourceGroup(sources.find(candidate => candidate.source_id === row.source_id));
+      conflict.hidden = !groups.some(group => sameChat(source, group));
+      const sourceSelect = body.querySelector('[data-path="' + base + '.source_id"]');
+      if (!sourceSelect) return;
+      const options = new Map(sources.map(candidate => [candidate.source_id, sourceGroup(candidate)]));
+      for (const option of sourceSelect.options) {
+        option.disabled = groups.some(group => sameChat(options.get(option.value), group));
+      }
+      row.targets.forEach((target, targetIndex) => {
+        const suggestions = body.querySelector("#route-targets-" + index + "-" + targetIndex);
+        if (!suggestions) return;
+        const bindings = deployment().target_conversations?.filter(binding => binding.sender_type === target.sender_type) || [];
+        const aliases = new Set(bindings.map(binding => binding.target_id));
+        if (target.sender_type === REAL_ACCOUNT) {
+          for (const binding of realBindings()) {
+            if (binding.sender_account_id === target.sender_account_id) aliases.add(binding.target_id);
+          }
+        }
+        suggestions.replaceChildren(...[...aliases].flatMap(alias => {
+          const group = targetGroup({...target, target_id: alias, target_name: ""});
+          return sameChat(source, group) ? [] : [new Option(group.name || alias, alias)];
+        }));
+      });
+    };
     const showFields = () => {
       if (body.childElementCount) return;
       const basic = ["rule_id", "rule_name", "customer_id", "source_id", "status"];
@@ -1695,28 +1808,37 @@ function ruleList(draft, section) {
       const targets = configRows("投递目标", row.targets ||= [], targetFields, () => ({}), base + ".targets");
       targets.className = "config-targets";
       targets.querySelector(".config-add").dataset.path = base + ".targets";
+      row.targets.forEach((_, targetIndex) => {
+        const input = targets.querySelector('[data-path="' + base + '.targets.' + targetIndex + '.target_id"]');
+        const suggestions = element("datalist");
+        suggestions.id = "route-targets-" + index + "-" + targetIndex;
+        input.setAttribute("list", suggestions.id);
+        targets.append(suggestions);
+      });
       const remove = configButton("删除规则", "config-delete", () => {
         if (!window.confirm("从草稿删除规则「" + (row.rule_id || "新规则") + "」？保存后写入文件。")) return;
         rows.splice(index, 1);
         draftChanged();
         renderConfig();
       });
-      body.append(layout(basic), targets, layout(keywords), extra, remove);
+      body.append(conflict, layout(basic), targets, layout(keywords), extra, remove);
     };
     item.open = configState.openRows.has(row);
     if (item.open) showFields();
     item.append(body);
-    item.addEventListener("input", update);
+    item.addEventListener("input", () => { update(); updateChoices(); });
     item.addEventListener("toggle", () => {
       if (!item.isConnected) return;
       if (item.open) {
         configState.openRows.add(row);
         showFields();
+        updateChoices();
       } else {
         configState.openRows.delete(row);
       }
     });
     list.append(item);
+    updateChoices();
     return {item, update};
   });
   const empty = element("p", undefined, "empty");
@@ -1963,6 +2085,10 @@ function precheck(tab) {
         if (!(row.targets || []).length) return {path: base + "." + index + ".targets", message: place + "：至少需要一个投递目标"};
         const found = visit("targets", "投递目标", targetFields, row.targets, base + "." + index + ".targets", place + " · ");
         if (found) return found;
+        const source = sourceGroup(draft.sources?.find(candidate => candidate.source_id === row.source_id));
+        const conflict = row.targets.findIndex(target => sameChat(source, targetGroup(target)));
+        if (conflict !== -1) return {path: base + "." + index + ".targets." + conflict + ".target_id",
+          message: place + "：" + sameChatMessage};
       }
     }
     return null;
