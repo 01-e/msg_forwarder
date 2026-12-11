@@ -1,0 +1,27 @@
+# Only send source, dependency metadata and the shipped bootstrap templates.
+**
+!Dockerfile
+!pyproject.toml
+!uv.lock
+!src/
+!src/**
+!scripts/
+!scripts/deploy.sh
+!rules.yaml.example
+
+**/.git
+**/.venv
+**/__pycache__
+**/*.pyc
+**/*.bundle
+**/tests
+**/*checkout*
+**/runtime
+**/data
+**/profiles
+**/browser_profiles
+**/browsers
+**/logs
+**/.env
+**/.env.*
+!.env.example
