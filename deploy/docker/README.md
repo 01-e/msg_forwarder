@@ -12,6 +12,31 @@ docker build -t msg-forwarder:local .
 
 镜像以 `fwd` 用户运行，默认 UID 和 GID 均为 `10001`。如需适配已有目录属主，可传入 `--build-arg FWD_UID=12345 --build-arg FWD_GID=12345`，并在以下建目录命令中使用同一组数字。Playwright Chromium 和中文字体随镜像构建。
 
+### 国内服务器加速构建
+
+将下列 `registry-mirrors` 字段合并到宿主机的 `/etc/docker/daemon.json`，把示例地址替换为云厂商或运维团队为该实例提供的 Docker Hub 加速地址。这个设置用于拉取 Python 基础镜像。[Docker 镜像加速文档](https://docs.docker.com/docker-hub/image-library/mirror/)
+
+```json
+{
+  "registry-mirrors": ["https://your-mirror-id.mirror.aliyuncs.com"]
+}
+```
+
+校验配置并在维护窗口重启 Docker，然后在仓库根目录构建。
+
+```bash
+sudo dockerd --validate --config-file /etc/docker/daemon.json
+sudo systemctl restart docker
+
+docker build \
+  --build-arg APT_MIRROR=mirrors.ustc.edu.cn \
+  --build-arg PIP_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple \
+  --build-arg PLAYWRIGHT_DOWNLOAD_HOST=https://npmmirror.com/mirrors/playwright \
+  -t msg-forwarder:local .
+```
+
+三个构建参数可独立设置，省略的下载项使用各自的官方源。`APT_MIRROR` 填域名，可按服务器网络选择中科大镜像或 `mirrors.aliyun.com`。PyPI 镜像须提供 `/simple` 索引和同级 `/packages/` 文件路径，供锁定的包文件使用。Playwright 镜像须包含当前锁定版本所需的 Chromium、Headless Shell 和 FFmpeg 文件。[Playwright 下载文档](https://playwright.dev/python/docs/browsers#download-from-artifact-repository)
+
 ## 初始化并启动第一个客户
 
 ```bash
