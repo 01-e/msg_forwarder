@@ -676,7 +676,7 @@ class FeishuRealAccountSender:
         media_root: Path,
         factory: BrowserSessionFactory | None = None,
         memory_probe: ContextMemoryProbe | None = None,
-        memory_limit_bytes: int = 800_000_000,
+        memory_limit_bytes: int = 1_610_612_736,
         idle_check_s: float = 30.0,
         bubble_interval_s: float = 1.5,
         timeout_s: float = 30.0,
