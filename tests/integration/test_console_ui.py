@@ -128,6 +128,8 @@ def stub_sidebar(page, chats_by_profile):
         profile = route.request.post_data_json["profile"]
         route.fulfill(json={
             "scope": "visible",
+            "refreshed_at_ms": 1_765_000_000_000,
+            "chat_count": len(chats_by_profile[profile]),
             "chats": [
                 {"chat_id": chat_id, "name": name, "chat_type": "unknown",
                  "home_url": "https://fixture.feishu.cn/next/messenger/"}
@@ -391,7 +393,7 @@ def test_cold_console_creates_the_first_webhook_route_with_a_discovered_profile(
         wizard.get_by_label("归属客户").select_option("demo")
         wizard_next(wizard)
         expect(wizard.get_by_label("采集账号 Profile 路径")).to_have_value("../profiles/source")
-        wizard.get_by_role("button", name="拉取侧边栏群列表").click()
+        wizard.get_by_role("button", name="刷新群列表").click()
         expect(wizard.get_by_role("radio")).to_have_count(122)
         search = wizard.get_by_role("searchbox", name="搜索源群")
         search.fill(archive[-1][0])
@@ -492,7 +494,7 @@ def test_cold_console_single_route_and_copy_reuse_source_and_save_webhook(tmp_pa
         wizard = page.get_by_role("dialog", name="新建转发线路")
         wizard.get_by_label("归属客户").select_option("demo")
         wizard_next(wizard)
-        wizard.get_by_role("button", name="拉取侧边栏群列表").click()
+        wizard.get_by_role("button", name="刷新群列表").click()
         first_choice = wizard.get_by_role("radio", name="源测试群呀 " + first)
         second_choice = wizard.get_by_role("radio", name="备选测试群 " + second)
         second_choice.check()
@@ -625,7 +627,7 @@ feishu_profiles:
         wizard.get_by_role("button", name="真人小号代发").click()
         expect(wizard.get_by_role("checkbox", name="转发图片")).to_be_checked()
         wizard.get_by_label("真人发送账号 Profile").select_option("sender")
-        wizard.get_by_role("button", name="拉取目标群列表").click()
+        wizard.get_by_role("button", name="刷新群列表").click()
         chat = wizard.get_by_role("radio", name="真人接收群 " + picked)
         manual_id = wizard.get_by_label("手动输入目标群 ID")
         chat.check()
@@ -642,7 +644,7 @@ feishu_profiles:
         expect(webhook_id).to_have_value(manual)
         wizard.get_by_role("button", name="真人小号代发").click()
         wizard.get_by_label("真人发送账号 Profile").select_option("sender")
-        wizard.get_by_role("button", name="拉取目标群列表").click()
+        wizard.get_by_role("button", name="刷新群列表").click()
         chat.check()
         wizard.get_by_role("checkbox", name="转发图片").check()
         wizard_next(wizard)
@@ -796,7 +798,8 @@ def test_running_console_filters_same_chat_and_keeps_conflict_off_disk(tmp_path,
     requests = []
     page.on("request", lambda req: requests.append(req) if req.url.endswith("/api/config/rules") else None)
     with serve(tmp_path, port, companion=True) as (url, _):
-        page.goto(url)
+        page.goto(url + "/#advanced")
+        page.get_by_role("button", name="完整规则表单").click()
         page.locator(".rule-item summary").first.click()
         target = field(page, "rules.0.targets.0.target_id")
         target_list = page.locator("#" + target.get_attribute("list"))
@@ -866,6 +869,8 @@ def test_restart_waits_for_new_daemon_and_reloads_configuration(tmp_path, port, 
         seed_rules(tmp_path)
     with serve(tmp_path, port, companion=True) as (url, process):
         page.goto(url)
+        page.get_by_role("link", name="高级设置").click()
+        page.get_by_role("button", name="完整规则表单").click()
         expect(page.get_by_role("button", name="新增规则")).to_be_visible()
         before = page.request.get(url + "/api/config").json()
         if populated:
@@ -895,3 +900,48 @@ def test_restart_waits_for_new_daemon_and_reloads_configuration(tmp_path, port, 
         if populated:
             page.locator(".rule-item > summary").click()
             expect(field(page, "rules.0.include_keywords")).to_have_value("ETH")
+
+
+def test_running_console_starts_empty_and_hot_applies_first_configuration(tmp_path, port, page):
+    (tmp_path / "rules.yaml").write_text("customers: []\nsources: []\nrules: []\n", encoding="utf-8")
+    (tmp_path / "deployment.yaml").write_text("{}\n", encoding="utf-8")
+    with serve(tmp_path, port, companion=True, restart_mode="docker") as (url, process):
+        page.goto(url)
+        expect(page.locator("#cold-state")).to_have_text("待机就绪")
+        expect(page.get_by_role("link", name="运行记录")).to_be_visible()
+        expect(page.get_by_role("button", name="扫码登录新账号")).to_be_enabled()
+        page.get_by_role("button", name="新增客户").click()
+        page.get_by_role("textbox", name="客户名称").fill("启动测试客户")
+        page.get_by_role("button", name="添加客户").click()
+        expect(page.get_by_role("heading", name="启动测试客户")).to_be_visible()
+        page.get_by_role("button", name="保存并热重载").click()
+        expect(page.locator("#config-toast")).to_contain_text("规则库版本 1")
+        db = tmp_path / "forwarder.db"
+        assert [row.customer_name for row in applied_rules(db).customers] == ["启动测试客户"]
+        config = page.request.get(url + "/api/config").json()
+        response = page.request.post(
+            url + "/api/config/save-apply", headers={"X-Console-Token": config["token"]},
+            data={
+                "data": config["rules"]["data"],
+                "revisions": {name: config[name]["revision"] for name in ("rules", "env", "deployment")},
+                "webhooks": [{"target_id": "synthetic", "conversation_id": "1000000000000000001",
+                              "webhook_url": "https://example.test/private-fixture-hook-address"}],
+            },
+        )
+        assert response.ok and response.json()["version"] == 2
+        updated = page.request.get(url + "/api/config").json()
+        assert updated["token"] == config["token"] and process.poll() is None
+        assert "synthetic" in (tmp_path / "deployment.yaml").read_text(encoding="utf-8")
+
+
+def test_running_console_account_refresh_reports_count_and_searches_conversation_id(tmp_path, port, page):
+    seed_rules(tmp_path)
+    stub_sidebar(page, {"profile": [("1000000000000000001", "已核验源群"), ("1000000000000000002", "已核验目标群")]})
+    with serve(tmp_path, port, companion=True) as (url, _):
+        page.goto(url)
+        card = page.locator(".customer-profile").filter(has_text="profile")
+        card.get_by_role("button", name="刷新群列表").click()
+        expect(card).to_contain_text("2 个可核验会话")
+        card.get_by_text("查看会话").click()
+        card.get_by_role("searchbox").fill("1000000000000000002")
+        expect(card.get_by_role("listitem")).to_have_text(["已核验目标群 · 1000000000000000002"])
