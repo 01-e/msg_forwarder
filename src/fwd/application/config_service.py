@@ -6,6 +6,7 @@ from collections.abc import AsyncIterator, Callable
 from dataclasses import MISSING, dataclass, fields, replace
 from enum import StrEnum
 from typing import Any, Literal, TypeVar, get_args, get_origin, get_type_hints
+from unicodedata import normalize
 
 from fwd.domain.cycle_detector import find_cycle
 from fwd.domain.filter_engine import validate_filter_rule
@@ -17,6 +18,7 @@ from fwd.domain.models import (
     ForwardTarget,
     SenderType,
     SourceChannel,
+    SourceType,
 )
 from fwd.ports.repositories import RepositoryStore
 
@@ -43,6 +45,15 @@ _MANAGED = {
 }
 _IDS = {"customer_id", "source_id", "rule_id", "target_id", "target_endpoint"}
 _DISPLAY_FIELDS = {SourceChannel: "source_name", ForwardRule: "rule_name", ForwardTarget: "target_name"}
+_SAME_CHAT = "源群与目标群不能是同一个群聊"
+
+
+def _chat_name(value: str) -> str:
+    return " ".join(normalize("NFKC", value).split()).lower()
+
+
+def _native_chat_id(value: str) -> bool:
+    return len(value) == 19 and value.isascii() and value.isdigit()
 
 
 def _webhook_only(targets: tuple[ForwardTarget, ...]) -> bool:
@@ -129,6 +140,9 @@ def _validate(
     *,
     identify_source: Callable[[SourceChannel], str],
     identify_target: Callable[[ForwardTarget], str],
+    named_pairs: set[tuple[str, str]],
+    source_binding: bool,
+    target_binding: bool,
 ) -> None:
     for rule in rules.values():
         customer = customers.get(rule.customer_id)
@@ -137,16 +151,40 @@ def _validate(
             raise ConfigError(mask_text(f"Rule {rule.rule_id} references an unknown customer or source"))
         if rule.status == EnableStatus.ENABLED and EnableStatus.DISABLED in (customer.status, source.status):
             raise ConfigError(mask_text(f"Rule {rule.rule_id} references a disabled customer or source"))
-    source_ids = {sid: identify_source(source) for sid, source in sources.items()}
+    named_sources = {rule.source_id for rule in rules.values()
+                     if any((rule.rule_id, target.target_id) in named_pairs for target in rule.targets)}
+    source_ids = {}
+    for sid, source in sources.items():
+        try:
+            source_ids[sid] = identify_source(source)
+        except ConfigError:
+            if sid in named_sources:
+                raise ConfigError(_SAME_CHAT + "，会话 ID 未完整配置且群名相同") from None
+            raise
     graph: dict[str, list[str]] = {}
     for rule in rules.values():
         try:
             validate_filter_rule(rule)
         except ValueError as error:
             raise ConfigError(mask_text(str(error))) from None
-        graph.setdefault(source_ids[rule.source_id], []).extend(
-            identify_target(target) for target in rule.targets
-        )
+        source_id = source_ids[rule.source_id]
+        edges = graph.setdefault(source_id, [])
+        for target in rule.targets:
+            same_name = (rule.rule_id, target.target_id) in named_pairs
+            try:
+                target_id = identify_target(target)
+            except ConfigError:
+                if same_name:
+                    raise ConfigError(_SAME_CHAT + "，会话 ID 未完整配置且群名相同") from None
+                raise
+            if source_id == target_id:
+                raise ConfigError(mask_text(f"Forwarding cycle: {source_id} -> {target_id}（{_SAME_CHAT}）"))
+            if same_name and not (
+                bool(source_id) and (source_binding or _native_chat_id(source_id))
+                and bool(target_id) and (target_binding or _native_chat_id(target_id))
+            ):
+                raise ConfigError(_SAME_CHAT + "，会话 ID 未完整配置且群名相同")
+            edges.append(target_id)
     cycle = find_cycle(graph)
     if cycle:
         raise ConfigError(mask_text("Forwarding cycle: " + " -> ".join(cycle)))
@@ -160,19 +198,24 @@ class ConfigService:
     def __init__(
         self, store: RepositoryStore, parse_yaml: Callable[[str], object],
         *, clock_ms: Callable[[], int] = _now_ms,
-        identify_source: Callable[[SourceChannel], str] = lambda source: source.target_endpoint,
-        identify_target: Callable[[ForwardTarget], str] = lambda target: target.target_id,
+        identify_source: Callable[[SourceChannel], str] | None = None,
+        identify_target: Callable[[ForwardTarget], str] | None = None,
         validate_snapshot: Callable[[ConfigSnapshot], None] | None = None,
     ) -> None:
         self._store = store
         self._parse_yaml = parse_yaml
         self._clock_ms = clock_ms
-        self._identify_source = identify_source
-        self._identify_target = identify_target
+        self._identify_source = identify_source if identify_source is not None else lambda source: source.target_endpoint
+        self._identify_target = identify_target if identify_target is not None else lambda target: target.target_id
+        self._source_binding = identify_source is not None
+        self._target_binding = identify_target is not None
         self._validate_snapshot = validate_snapshot
 
     def parse(self, yaml_text: str) -> ConfigSnapshot:
         """Parse and validate the shape of a complete input snapshot."""
+        return self._read(yaml_text)[0]
+
+    def _read(self, yaml_text: str) -> tuple[ConfigSnapshot, set[tuple[str, str]]]:
         try:
             document = self._parse_yaml(yaml_text)
         except Exception:
@@ -186,10 +229,20 @@ class ConfigService:
             target_ids = {target.target_id for target in rule.targets}
             if not target_ids or len(target_ids) != len(rule.targets):
                 raise ConfigError("Each rule requires a nonempty list of distinct target IDs")
-        return ConfigSnapshot(0, tuple(customers.values()), tuple(sources.values()), tuple(rules.values()))
+        names = {row["source_id"]: _chat_name(row.get("source_name", ""))
+                 for row in document["sources"] if row["source_type"] == SourceType.FEISHU_CHAT}
+        named_pairs = {
+            (rule["rule_id"], target["target_id"])
+            for rule in document["rules"]
+            if (name := names.get(rule["source_id"]))
+            for target in rule["targets"]
+            if name == _chat_name(target.get("target_name", ""))
+        }
+        snapshot = ConfigSnapshot(0, tuple(customers.values()), tuple(sources.values()), tuple(rules.values()))
+        return snapshot, named_pairs
 
     def _prepare(
-        self, candidate: ConfigSnapshot, previous: ConfigSnapshot,
+        self, candidate: ConfigSnapshot, previous: ConfigSnapshot, named_pairs: set[tuple[str, str]],
     ) -> tuple[dict[str, Customer], dict[str, SourceChannel], dict[str, ForwardRule]]:
         for index, rule in enumerate(candidate.rules):
             if rule.allow_image and _webhook_only(rule.targets):
@@ -208,6 +261,8 @@ class ConfigService:
             _validate(
                 customers, sources, rules,
                 identify_source=self._identify_source, identify_target=self._identify_target,
+                named_pairs=named_pairs,
+                source_binding=self._source_binding, target_binding=self._target_binding,
             )
         else:
             # Retired routes remain in SQLite without requiring their old bindings.
@@ -217,11 +272,12 @@ class ConfigService:
 
     def validate(self, yaml_text: str, previous: ConfigSnapshot) -> None:
         """Run the same preflight without opening a writer transaction."""
-        self._prepare(self.parse(yaml_text), previous)
+        candidate, named_pairs = self._read(yaml_text)
+        self._prepare(candidate, previous, named_pairs)
 
     async def apply(self, yaml_text: str) -> int:
         """Apply a complete snapshot, returning its committed configuration version."""
-        candidate = self.parse(yaml_text)
+        candidate, named_pairs = self._read(yaml_text)
         async with self._store.transaction() as repo:
             applied = ConfigSnapshot(
                 0, tuple(await repo.list_customers()), tuple(await repo.list_sources()),
@@ -230,7 +286,7 @@ class ConfigService:
             old_customers = {row.customer_id: row for row in applied.customers}
             old_sources = {row.source_id: row for row in applied.sources}
             old_rules = {row.rule_id: row for row in applied.rules}
-            customers, sources, rules = self._prepare(candidate, applied)
+            customers, sources, rules = self._prepare(candidate, applied, named_pairs)
 
             now = self._clock_ms()
             reactivated_customers: set[str] = set()

@@ -254,6 +254,36 @@ def test_cold_rule_save_validates_before_write_and_restores_if_apply_fails(folde
     assert applied_rules(folder / "fwd.db").rules[0].include_keywords == ("ETH",)
 
 
+@pytest.mark.parametrize("cold", [False, True], ids=["running-console", "cold-console"])
+@pytest.mark.parametrize("missing_id", [False, True], ids=["same-chat-id", "same-name-fallback"])
+def test_console_rejects_same_group_before_writing_rules(folder, cold, missing_id):
+    data = yaml.safe_load(RULES)
+    source = data["sources"][0]
+    target = data["rules"][0]["targets"][0]
+    if missing_id:
+        deployment = yaml.safe_load(DEPLOYMENT)
+        deployment.pop("target_conversations")
+        (folder / "deployment.yaml").write_text(yaml.safe_dump(deployment), encoding="utf-8")
+        source["source_name"] = " ＯＰＳ　 群 "
+        target["target_name"] = "ops 群"
+    else:
+        source["target_endpoint"] = "1000000000000000002"
+        source["source_name"], target["target_name"] = "原群名", "新群名"
+    configuration = editor(folder, cold=cold)
+    before = {name: (folder / name).read_bytes() for name in ("rules.yaml", "deployment.yaml")}
+    snapshot = get(configuration)
+    if cold:
+        status, error = send(
+            configuration, "POST", "/api/config/save-apply", cold_body(snapshot, data),
+            token=snapshot["token"],
+        )
+    else:
+        status, error = save(configuration, snapshot, "rules", data)
+    assert status == 422 and "源群与目标群不能是同一个群聊" in error["error"]
+    assert {name: (folder / name).read_bytes() for name in before} == before
+    assert not (folder / "rules.yaml.bak").exists()
+
+
 def test_config_ui_command_binds_only_to_loopback(folder, monkeypatch):
     monkeypatch.chdir(folder)
     served = []
