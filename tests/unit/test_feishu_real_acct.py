@@ -257,8 +257,9 @@ class Driver:
     async def start(self):
         return self
 
-    async def launch_persistent_context(self, path, *, headless, args):
+    async def launch_persistent_context(self, path, *, headless, locale, args):
         assert headless and args[0].startswith("--fwd-session=")
+        assert locale == "zh-CN"
         self.p = self.w.pages[path.name]
         await self.p.event("launch")
         return Context(self.p)

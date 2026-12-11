@@ -367,7 +367,7 @@ class _PersistentBrowser:
         self.driver = await asyncio.shield(self._driver_start)
         self._launching = True
         self.context = await self.driver.chromium.launch_persistent_context(
-            self.profile.user_data_dir, headless=True, args=[self._launch_tag]
+            self.profile.user_data_dir, headless=True, locale="zh-CN", args=[self._launch_tag]
         )
         self.page = await self.context.new_page()
 
