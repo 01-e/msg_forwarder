@@ -58,7 +58,7 @@ App Secret、SMTP 密码、Webhook 敏感段和签名密钥等按 `CONST-SEC-01`
 
 ### 阶段 2 只读监控 HTTP 契约
 
-- 监听地址固定为 IPv4 字面量 `127.0.0.1`，其余地址在构造监听器前拒绝。端口默认 `8765`，允许 `1–65535`。请求须带有回环 `Host`，附带 `Origin` 时须与本地 HTTP 地址一致。响应禁用跨域授权、页面嵌入及缓存。
+- 监听地址默认是 `127.0.0.1`。可通过进程环境 `FWD_CONSOLE_HOST` 显式选择 `127.0.0.1` 或容器内的 `0.0.0.0`。端口默认 `8765`，允许 `1–65535`。请求须带有单个回环 `Host`，只接受 `127.0.0.1` 和 `localhost`。附带 `Origin` 时须与该请求的 HTTP 源匹配。响应禁用跨域授权、页面嵌入及缓存。
 - `GET /` 返回内置静态单页。样式和脚本分别由本地 `GET /console.css` 与 `GET /console.js` 提供，仅从本地 API 获取数据。外部源由内容安全策略禁用。所有动态值以纯文本渲染。
 - `GET /api/snapshot` 返回 `overview`、`doctor`、`rules`、`sessions`、`deliveries`、`alerts`、`logs`。空库、缺文件、损坏数据等以固定状态或空数组表达，其他可用面板照常返回。监控路由外的未知 GET 路径返回 404，监控路由的非 GET 方法返回 405 与 `Allow: GET`。不提供表单提交、数据库写入、重启和执行命令接口。
 
@@ -79,11 +79,11 @@ App Secret、SMTP 密码、Webhook 敏感段和签名密钥等按 `CONST-SEC-01`
 
 ## 5. 阶段 3 配置中心与重启契约
 
-V2 扩展阶段 2 的 GET 路由，保留只读监控。写端点只接受 JSON，限 1 MiB。监听继续固定为 `127.0.0.1`。每次总台启动生成随机 Token，由无缓存的同源 `GET /api/config` 下发，前端仅保存在内存。写请求须携带单个匹配的 `X-Console-Token`，Host 必须是当前监听地址和端口，出现的 Origin 与 Referer 必须分别具有相同的 HTTP 源。拒绝跨站请求。读取配置也要求当前监听源，SSH 隧道的客户端、服务端端口须一致。
+V2 扩展阶段 2 的 GET 路由，保留只读监控。写端点只接受 JSON，限 1 MiB。每次总台启动生成随机 Token，由无缓存的同源 `GET /api/config` 下发，前端仅保存在内存。读取配置与写请求均校验回环 Host。绑定 `127.0.0.1` 时要求使用监听端口，容器绑定 `0.0.0.0` 时允许使用宿主机映射端口。出现的 Origin 与 Referer 必须分别匹配请求 Host 的 HTTP 源，包括主机名和端口。写请求须携带单个匹配的 `X-Console-Token`。拒绝跨站请求。
 
 | 路由 | 请求与成功响应 |
 | --- | --- |
-| `GET /api/config` | 返回 `token`、`mode`、`restart_available`，以及 `deployment`、`rules`、`env`。YAML 文档包含 `editable`、`revision`、`data`，无法读取或编辑时带安全提示。环境项返回白名单内字段与 `revision`，密钥项只含 `is_set`、固定掩码与字段元数据。 |
+| `GET /api/config` | 返回 `token`、`mode`、`restart_available`，以及 `deployment`、`rules`、`env`。冷配置模式还返回 `cold_locked` 和相应部署方式的 `cold_lock_hint`。YAML 文档包含 `editable`、`revision`、`data`，无法读取或编辑时带安全提示。环境项返回白名单内字段与 `revision`，密钥项只含 `is_set`、固定掩码与字段元数据。 |
 | `POST /api/config/deployment` | `{revision, data}`，其中 data 为阶段 1 的完整部署映射。Webhook 的地址和签名密钥输入留空时按同一目标、账号绑定保留旧值。返回 `{saved: true, revision}`。 |
 | `POST /api/config/rules` | `{revision, data}`，其中 data 为包含 customers、sources、rules 的完整规则快照。源端点中的 URL 用空输入加保留提示表示。按同一 source_id 留空保留旧地址。返回 `{saved: true, revision}`。 |
 | `POST /api/config/env` | `{revision, data}`，data 为待更新白名单键值的映射。保留未纳管项和原有行结构。密钥空值或省略保留原值。返回 `{saved: true, revision}`。 |
@@ -98,7 +98,7 @@ V2 扩展阶段 2 的 GET 路由，保留只读监控。写端点只接受 JSON�
 
 使用同库进程互斥保护守护进程和独立 Web 应用。已有守护进程持锁时，独立总台仍可保存文件。依赖升级前的守护进程须正常停止再切换版本。伴随模式下使用现有规则热同步机制发布兼容的规则变更。已经入库的真实会话身份需要保留原别名，切换会话时增加新别名，避免旧任务被转投。需要重启时，在旧引擎完全退出后应用获准的配置版本。应用失败保留原 SQLite 快照，恢复原引擎并在总台显示安全错误。进程已收到重启请求后，同一总台拒绝并发写操作。配置文件与规则库分别使用文件原子替换和 SQLite 事务，避免半写文件及部分入库。
 
-受 systemd 管理时由服务模板设置显式模式，守护进程完成退出清理后返回退出码 75，由 systemd 拉起。前台伴随模式清理资源后用当前 Python 入口重启同一服务。前端在收到 202 后轮询本地 API，等待新进程的启动 Token 再恢复操作。现有 Linux 服务升级后须采用同库互斥的新版守护进程。
+`FWD_CONSOLE_RESTART_MODE` 由进程环境设置。模式 `systemd` 和 `docker` 在守护进程排空、应用配置及释放资源后返回退出码 75，分别由服务单元和 Docker `unless-stopped` 策略拉起。前台伴随模式清理资源后用当前 Python 入口重启同一服务。前端在收到 202 后轮询本地 API，等待新进程的启动 Token 再恢复操作。现有 Linux 服务升级后须采用同库互斥的新版守护进程。
 
 ## 6. 阶段 1 验证
 
@@ -142,7 +142,7 @@ Ubuntu 使用安装入口 `fwd` 或兼容入口 `fwd-cli`。服务用户为 `fwd
 
 ## 10. 冷更改配置与会话选择
 
-`fwd config-ui` 仅绑定 `127.0.0.1`，复用第 5 节的 CSP、同源校验和启动级 Token。服务运行或同库进程持锁时，页面只读；`POST /api/config/chats` 在此状态下只读取已配置的会话标识。`POST /api/config/save-apply` 只接受冷配置模式，校验规则、部署和环境的版本，并持有同库进程锁直到应用完成。使用终端调用 systemd。
+`fwd config-ui` 复用第 4 节的监听配置以及第 5 节的 CSP、同源校验和启动级 Token。同库进程持锁时页面只读。宿主机模式额外查询 systemd 服务状态。Docker 模式依赖共享运行目录内的引擎锁，由操作者从对应 Compose 项目停服。`POST /api/config/chats` 在只读状态下只读取已配置的会话标识。`POST /api/config/save-apply` 只接受冷配置模式，校验规则、部署和环境的版本，并持有同库进程锁直到应用完成。
 
 保存并生效先校验全部候选配置，再私有备份并原子替换各文件，最后在 SQLite 事务中应用规则。已验证的真人号目标选择可追加到 YAML 部署的会话映射。入库异常会恢复已替换文件。`fwd feishu-chats` 和可编辑态的群列表仅读取空闲 Profile 下侧栏当前已渲染的可验证会话，返回 19 位 ID、标题、未确认的会话类型及消息页入口。
 

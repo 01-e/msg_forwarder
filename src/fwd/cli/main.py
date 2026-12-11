@@ -61,7 +61,13 @@ from fwd.adapters.feishu_dom import (
     messenger_url,
     native_id,
 )
-from fwd.adapters.local_console import HOST, PORT, start_console, validate_address
+from fwd.adapters.local_console import (
+    HOST,
+    PORT,
+    WILDCARD_HOST,
+    start_console,
+    validate_address,
+)
 from fwd.adapters.maintenance_io import LocalMaintenanceIO
 from fwd.adapters.media.media_manager import MediaManager
 from fwd.adapters.senders.feishu_app_bot import (
@@ -1535,14 +1541,18 @@ async def _serve_local_console(
             )
             view.configuration = editor
             shutdown.callback(editor.close)
-            worker = shutdown.enter_context(start_console(host, port, view))
+            listener = (
+                start_console(host, port, view, allow_wildcard=True)
+                if host == WILDCARD_HOST else start_console(host, port, view)
+            )
+            worker = shutdown.enter_context(listener)
         except Exception:
             if settings is None:
                 raise ConfigError("Cannot start local console. Check the port and bundled assets.") from None
             structlog.get_logger().warning("Local console could not start; forwarding continues")
             await _daemon(settings)
             return False
-        url = f"http://{host}:{port}/"
+        url = f"http://{HOST}:{port}/"
         typer.echo(f"Local console {url}", err=True)
         browser = asyncio.create_task(_open_console_browser(url)) if open_browser and settings is None else None
         try:
@@ -1560,7 +1570,7 @@ async def _serve_local_console(
 
 
 def _restart_console_process(db: Path, port: int) -> None:
-    if os.environ.get("FWD_CONSOLE_RESTART_MODE") == "systemd":
+    if os.environ.get("FWD_CONSOLE_RESTART_MODE") in {"systemd", "docker"}:
         raise typer.Exit(75)
     args = [
         sys.executable, "-m", "fwd.cli.main", "--db", str(db), "run",
@@ -1578,25 +1588,39 @@ def _restart_console_process(db: Path, port: int) -> None:
 ConsolePort = Annotated[int, typer.Option(min=1, max=65535)]
 
 
+def _console_host(port: int) -> str:
+    host = os.environ.get("FWD_CONSOLE_HOST", HOST)
+    try:
+        validate_address(host, port, allow_wildcard=True)
+    except ValueError as exc:
+        raise typer.BadParameter(str(exc), param_hint="FWD_CONSOLE_HOST") from None
+    return host
+
+
 @app.command()
 def console(
     ctx: typer.Context,
-    host: Annotated[str, typer.Option(help="Loopback address. Only 127.0.0.1 is allowed.")] = HOST,
+    host: Annotated[str | None, typer.Option(help="Explicit loopback address.")] = None,
     port: ConsolePort = PORT,
     open_browser: bool = False,
 ) -> None:
     """View the local forwarding snapshot without starting the engine."""
-    try:
-        validate_address(host, port)
-    except ValueError as exc:
-        raise typer.BadParameter(str(exc), param_hint="--host/--port") from None
+    if host is None:
+        host = _console_host(port)
+    else:
+        try:
+            validate_address(host, port)
+        except ValueError as exc:
+            raise typer.BadParameter(str(exc), param_hint="--host/--port") from None
     _execute(_serve_local_console(host, port, open_browser, db=cast(Path | None, ctx.obj)))
 
 
 @app.command("config-ui")
 def config_ui(ctx: typer.Context, port: ConsolePort = PORT, open_browser: bool = False) -> None:
     """启动只绑定本机的冷更改配置台。"""
-    _execute(_serve_local_console(HOST, port, open_browser, db=cast(Path | None, ctx.obj), cold=True))
+    _execute(_serve_local_console(
+        _console_host(port), port, open_browser, db=cast(Path | None, ctx.obj), cold=True,
+    ))
 
 
 @app.command()
@@ -1609,6 +1633,7 @@ def run(
     """Run the forwarding daemon."""
     if open_browser and not console:
         raise typer.BadParameter("--open-browser requires --console", param_hint="--open-browser")
+    console_host = _console_host(console_port) if console else None
     settings = cast(Settings, ctx.obj)
     if settings.env_file is not None:
         try:
@@ -1639,8 +1664,10 @@ def run(
                 )
                 typer.echo(message, err=True)
                 raise typer.Exit(1) from None
-            if console:
-                restart = _execute(_serve_local_console(HOST, console_port, open_browser, settings=settings))
+            if console_host is not None:
+                restart = _execute(_serve_local_console(
+                    console_host, console_port, open_browser, settings=settings,
+                ))
             else:
                 _execute(_daemon(settings))
     finally:

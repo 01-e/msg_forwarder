@@ -22,6 +22,7 @@ deployment.yml
 deployment.yml.bak
 deployment.yml.lock
 /runtime/
+/deploy/docker/runtime*/
 rules.yaml
 rules.yaml.bak
 rules.yaml.lock

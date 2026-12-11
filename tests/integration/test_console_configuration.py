@@ -14,7 +14,7 @@ from typer.testing import CliRunner
 from fwd.adapters import local_console
 from fwd.adapters.config_files import engine_lock, file_lock
 from fwd.adapters.console_snapshot import applied_rules
-from fwd.cli import console_profiles
+from fwd.cli import console_configuration, console_profiles
 from fwd.cli import main as cli
 from fwd.cli.console_configuration import ConsoleConfiguration, RestartPlan
 from fwd.cli.console_env import effective_env
@@ -125,11 +125,12 @@ def verify_profile_fixture(path, account="1000000000000000003"):
 
 
 def editor(
-    folder, *, startup=None, restart=None, reference="deployment.yaml", overrides=None, cold=False
+    folder, *, startup=None, restart=None, reference="deployment.yaml", overrides=None, cold=False,
+    origin=ORIGIN,
 ):
     db = folder / "fwd.db"
     return ConsoleConfiguration(
-        origin=ORIGIN,
+        origin=origin,
         root=folder,
         db=db,
         reference=reference,
@@ -266,6 +267,49 @@ def test_config_ui_command_binds_only_to_loopback(folder, monkeypatch):
     assert result.exit_code == 0 and served == [("127.0.0.1", 8876, False, None, True)]
     assert runner.invoke(cli.app, ["config-ui", "--host", "0.0.0.0"]).exit_code == 2
     assert len(served) == 1
+
+
+@pytest.mark.parametrize("args", [["run", "--console"], ["config-ui"], ["console"]])
+@pytest.mark.parametrize("host", [None, "0.0.0.0", "192.0.2.1"])
+def test_console_host_process_environment(folder, monkeypatch, args, host):
+    monkeypatch.chdir(folder)
+    monkeypatch.setattr(cli, "_settings", lambda _: cli.Settings(
+        folder / "fwd.db", {"FWD_LOG_PATH": str(folder / "runtime.log")}, cli.Deployment(),
+    ))
+    served = []
+
+    async def fake_serve(address, port, open_browser, **kwargs):
+        served.append(address)
+        return False
+
+    monkeypatch.setattr(cli, "_serve_local_console", fake_serve)
+    if host is None:
+        monkeypatch.delenv("FWD_CONSOLE_HOST", raising=False)
+    else:
+        monkeypatch.setenv("FWD_CONSOLE_HOST", host)
+    result = CliRunner().invoke(cli.app, args)
+    if host == "192.0.2.1":
+        assert result.exit_code == 2 and "FWD_CONSOLE_HOST" in result.output
+        assert not served
+    else:
+        assert result.exit_code == 0, result.output
+        assert served == [host or "127.0.0.1"]
+
+
+def test_docker_cold_lock_hint_uses_compose_and_preserves_engine_lock(folder, monkeypatch):
+    monkeypatch.setattr(console_configuration, "_service_active", lambda: pytest.fail("systemd probe"))
+    configuration = editor(folder, cold=True, overrides={"FWD_CONSOLE_RESTART_MODE": "docker"})
+    before = get(configuration)
+    assert not before["cold_locked"]
+    with file_lock(engine_lock(folder / "fwd.db")):
+        snapshot = get(configuration)
+        assert snapshot["cold_locked"] and not snapshot["rules"]["editable"]
+        assert "docker compose stop fwd" in snapshot["cold_lock_hint"]
+        assert "systemctl" not in snapshot["cold_lock_hint"]
+        with pytest.raises(ConsoleConfigError, match="docker compose stop fwd") as error:
+            configuration.post("/api/config/save-apply", cold_body(before, before["rules"]["data"]))
+        assert error.value.code == "engine_running"
+    assert not get(configuration)["cold_locked"]
 
 
 @pytest.mark.parametrize("problem", ["image", "loop"])
@@ -477,6 +521,43 @@ def test_csrf_rejection_leaves_files_intact(folder, token, headers, host):
     )
     assert status == 403 and (folder / ".env").read_bytes() == before
     assert not (folder / ".env.bak").exists()
+
+
+@pytest.mark.parametrize("host", ["127.0.0.1:8766", "localhost:8766", "localhost:9123"])
+def test_wildcard_listener_allows_mapped_loopback_origin(folder, host):
+    configuration = editor(folder, origin="http://0.0.0.0:8765")
+    request_origin = f"http://{host}"
+    headers = (("Origin", request_origin), ("Referer", request_origin + "/"))
+    status, data = send(configuration, "GET", "/api/config", host=host, extra=headers)
+    assert status == 200 and data["token"] == configuration.token
+    status, data = send(
+        configuration, "POST", "/api/control/restart",
+        {"revisions": {key: data[key]["revision"] for key in ("rules", "deployment", "env")}},
+        host=host, extra=headers, token=configuration.token,
+    )
+    assert status == 409 and data["code"] == "restart_unavailable"
+
+
+@pytest.mark.parametrize(
+    "host, headers, valid_token",
+    [
+        ("0.0.0.0:8766", (), True),
+        ("localhost.attacker.invalid:8766", (), True),
+        ("localhost:65536", (), True),
+        ("localhost:8766", (("Host", "localhost:8766"),), True),
+        ("localhost:8766", (("Origin", "http://localhost:8765"),), True),
+        ("localhost:8766", (("Referer", "http://127.0.0.1:8766/"),), True),
+        ("localhost:8766", (("Sec-Fetch-Site", "cross-site"),), True),
+        ("localhost:8766", (), False),
+    ],
+)
+def test_wildcard_listener_keeps_host_origin_and_token_checks(folder, host, headers, valid_token):
+    configuration = editor(folder, origin="http://0.0.0.0:8765")
+    status, _ = send(
+        configuration, "POST", "/api/control/restart", {},
+        host=host, extra=headers, token=configuration.token if valid_token else None,
+    )
+    assert status == 403
 
 
 def test_get_config_redacts_passwords_urls_and_known_literals(folder):
@@ -793,8 +874,9 @@ async def test_companion_waits_for_engine_shutdown_and_restores_on_apply_error(
     assert bool(config.get_config()["restart_error"]) is fail_commit
 
 
-def test_systemd_restart_exit_status_is_explicit(folder, monkeypatch):
-    monkeypatch.setenv("FWD_CONSOLE_RESTART_MODE", "systemd")
+@pytest.mark.parametrize("mode", ["systemd", "docker"])
+def test_supervised_restart_exit_status_is_explicit(folder, monkeypatch, mode):
+    monkeypatch.setenv("FWD_CONSOLE_RESTART_MODE", mode)
     monkeypatch.setattr(
         cli,
         "_settings",
@@ -810,7 +892,7 @@ def test_systemd_restart_exit_status_is_explicit(folder, monkeypatch):
 
     monkeypatch.setattr(cli, "_serve_local_console", ready)
     monkeypatch.setattr(
-        cli.os, "execv", lambda *args: pytest.fail("systemd should own restart")
+        cli.os, "execv", lambda *args: pytest.fail("The supervisor should own restart")
     )
     result = CliRunner().invoke(cli.app, ["run", "--console"])
     assert result.exit_code == 75

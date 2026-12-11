@@ -59,6 +59,7 @@ _URL = re.compile(r"(?:https?|wss?)://", re.I)
 _SECTIONS = ("deployment", "rules", "env")
 _WEBHOOK_FIELDS = ("webhook_url", "secret")
 _COLD_LOCK_MESSAGE = "运行中（只读锁定）。请先在终端执行 sudo systemctl stop fwd。"
+_DOCKER_COLD_LOCK_MESSAGE = "运行中（只读锁定）。请先在此客户的 Compose 项目中执行 docker compose stop fwd。"
 _PROCESS_SECRET = re.compile(
     r"secret|token|password|passwd|cookie|webhook|(?:^|_)key", re.I
 )
@@ -283,6 +284,8 @@ class ConsoleConfiguration:
         self._build = build
         self._restart = restart
         self._cold = cold
+        self._docker = overrides.get("FWD_CONSOLE_RESTART_MODE") == "docker"
+        self._cold_lock_message = _DOCKER_COLD_LOCK_MESSAGE if self._docker else _COLD_LOCK_MESSAGE
         self._busy = False
         self._restart_error = False
         self._profile_logins = console_profiles.ProfileLogins(root, self._cold_lease)
@@ -400,7 +403,7 @@ class ConsoleConfiguration:
         return {
             "token": self.token,
             "mode": "cold" if self._cold else "companion" if self._restart else "standalone",
-            **({"cold_locked": locked} if self._cold else {}),
+            **({"cold_locked": locked, "cold_lock_hint": self._cold_lock_message} if self._cold else {}),
             "restart_available": self._restart is not None and not self._legacy,
             "restart_error": "Configuration apply failed after shutdown; the preceding engine was restored."
             if self._restart_error
@@ -469,15 +472,15 @@ class ConsoleConfiguration:
             try:
                 custody.enter_context(file_lock(engine_lock(self._db)))
             except LockUnavailable:
-                raise _conflict("engine_running", _COLD_LOCK_MESSAGE) from None
-            if _service_active():
-                raise _conflict("engine_running", _COLD_LOCK_MESSAGE)
+                raise _conflict("engine_running", self._cold_lock_message) from None
+            if not self._docker and _service_active():
+                raise _conflict("engine_running", self._cold_lock_message)
             yield
 
     def _cold_locked(self) -> bool:
         try:
             if not engine_lock(self._db).exists():
-                return _service_active()
+                return not self._docker and _service_active()
             with self._cold_lease():
                 return False
         except (ConsoleConfigError, OSError):
@@ -537,7 +540,7 @@ class ConsoleConfiguration:
                 or (customer is None) == (new_customer is None)):
             raise _bad_request()
         if self._cold_locked():
-            raise _conflict("engine_running", _COLD_LOCK_MESSAGE)
+            raise _conflict("engine_running", self._cold_lock_message)
         env = self._environment(files)
         deployment, rules = self._deployment_doc(files), self._rules_doc(files)
         deployment_path = self._paths["deployment"]

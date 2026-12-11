@@ -72,14 +72,14 @@ def port():
 
 
 @contextmanager
-def serve(folder, port, *, companion=False, cold=False):
+def serve(folder, port, *, companion=False, cold=False, restart_mode="systemd"):
     env = {
         key: value for key, value in os.environ.items()
         if not key.startswith(("FWD_", "FEISHU_", "ADMIN_"))
     }
     env.update(
         PYTHONPATH=str(Path(__file__).resolve().parents[2] / "src"),
-        FWD_CONSOLE_RESTART_MODE="systemd",
+        FWD_CONSOLE_RESTART_MODE=restart_mode,
     )
     args = ["run", "--console", "--console-port"] if companion else ["config-ui" if cold else "console", "--port"]
     process = subprocess.Popen(
@@ -567,7 +567,10 @@ def test_cold_console_single_route_and_copy_reuse_source_and_save_webhook(tmp_pa
         assert next(row for row in applied_rules(db).sources if row.source_id == source.source_id).status == "DISABLED"
 
 
-def test_cold_console_edits_to_one_real_destination_and_locks_an_open_wizard(tmp_path, port, page):
+@pytest.mark.parametrize("restart_mode", ["systemd", "docker"])
+def test_cold_console_edits_to_one_real_destination_and_locks_an_open_wizard(
+    tmp_path, port, page, restart_mode,
+):
     seed_rules(tmp_path)
     deployment = tmp_path / "deployment.yaml"
     deployment.write_text(DEPLOYMENT + """
@@ -584,10 +587,12 @@ feishu_profiles:
     picked = "1000000000000000004"
     manual = "1000000000000000006"
     stub_sidebar(page, {"profile": [(picked, "真人接收群")]})
-    with serve(tmp_path, port, cold=True) as (url, _):
+    with serve(tmp_path, port, cold=True, restart_mode=restart_mode) as (url, _):
         with file_lock(engine_lock(db)):
             page.goto(url)
             expect(page.locator("#cold-state")).to_have_text("运行中 · 只读锁定")
+            command = "docker compose stop fwd" if restart_mode == "docker" else "sudo systemctl stop fwd"
+            expect(page.locator("#cold-lock-hint")).to_contain_text(command)
             expect(page.get_by_role("button", name="保存并生效")).to_be_disabled()
             expect(page.get_by_role("button", name="新建转发线路")).to_be_disabled()
             expect(page.get_by_role("button", name="编辑")).to_be_disabled()
