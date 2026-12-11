@@ -87,6 +87,7 @@ from fwd.adapters.senders.feishu_real_ui import PlaywrightFeishuWebUI
 from fwd.adapters.senders.feishu_webhook import FeishuWebhookSender, WebhookEndpoint
 from fwd.adapters.sources.feishu_web_protocol import PlaywrightFeishuPageProtocol
 from fwd.adapters.sources.feishu_web_source import (
+    DEFAULT_FEISHU_MEMORY_LIMIT_BYTES,
     FeishuPageProtocol,
     FeishuWebSource,
     RecoveryState,
@@ -551,7 +552,7 @@ class Deployment:
         channel: SourceChannel,
         bindings: SourceBindings,
         *,
-        memory_limit_bytes: int = 800_000_000,
+        memory_limit_bytes: int | None = None,
     ) -> SourceAdapter:
         factory = self.sources.get(channel.source_type)
         if factory is not None:
@@ -577,7 +578,7 @@ class Deployment:
                 media=bindings.media,
                 report_state=bindings.session_changed,
                 sequences=bindings,
-                memory_limit_bytes=memory_limit_bytes,
+                memory_limit_bytes=800_000_000 if memory_limit_bytes is None else memory_limit_bytes,
             )
         if channel.source_type == SourceType.FEISHU_CHAT:
             profile = Path(channel.auth_profile_path).resolve()
@@ -616,7 +617,7 @@ class Deployment:
                 media=bindings.media,
                 recovery=bindings,
                 own_account_ids=account_ids,
-                memory_limit_bytes=memory_limit_bytes,
+                memory_limit_bytes=DEFAULT_FEISHU_MEMORY_LIMIT_BYTES if memory_limit_bytes is None else memory_limit_bytes,
             )
         raise ConfigError(f"Missing source factory for {channel.source_type.value}")
 
@@ -631,7 +632,7 @@ class Settings:
 
     def __post_init__(self) -> None:
         raw_limit = self.env.get("FEISHU_MEMORY_LIMIT_BYTES")
-        limit = 800_000_000
+        limit = DEFAULT_FEISHU_MEMORY_LIMIT_BYTES
         if raw_limit is not None:
             try:
                 limit = int(raw_limit)
@@ -1043,7 +1044,9 @@ class Runtime:
             proposed[src.source_id] = (
                 signature,
                 self.settings.deployment.source(
-                    src, self.bindings, memory_limit_bytes=self.settings.memory_limit_bytes
+                    src, self.bindings,
+                    memory_limit_bytes=(self.settings.memory_limit_bytes
+                                        if "FEISHU_MEMORY_LIMIT_BYTES" in self.settings.env else None),
                 ),
             )
         changed = [
