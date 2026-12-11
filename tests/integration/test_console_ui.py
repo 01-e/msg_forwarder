@@ -381,7 +381,8 @@ def test_cold_console_creates_the_first_webhook_route_with_a_discovered_profile(
     source = "1000000000000000001"
     receiver = "1000000000000000002"
     secret_url = "https://example.test/webhook-first-route-fixture"
-    stub_sidebar(page, {"../profiles/source": [(source, "源群")]})
+    archive = [(f"2000000000000000{index:03d}", f"另一个群 {index}") for index in range(120)]
+    stub_sidebar(page, {"../profiles/source": [(source, "源群"), (receiver, "源群"), *archive]})
     with serve(root, port, cold=True) as (url, _):
         page.goto(url)
         page.get_by_role("button", name="新建转发线路").click()
@@ -391,12 +392,27 @@ def test_cold_console_creates_the_first_webhook_route_with_a_discovered_profile(
         wizard_next(wizard)
         expect(wizard.get_by_label("采集账号 Profile 路径")).to_have_value("../profiles/source")
         wizard.get_by_role("button", name="拉取侧边栏群列表").click()
+        expect(wizard.get_by_role("radio")).to_have_count(122)
+        search = wizard.get_by_role("searchbox", name="搜索源群")
+        search.fill(archive[-1][0])
+        expect(wizard.get_by_role("radio")).to_have_count(1)
+        expect(wizard.get_by_role("radio", name="另一个群 119 " + archive[-1][0])).to_be_visible()
+        search.fill(source)
+        expect(wizard.get_by_role("radio")).to_have_count(1)
         wizard.get_by_role("radio", name="源群 " + source).check()
         wizard_next(wizard)
         wizard.get_by_role("button", name="填写新 Webhook 地址").click()
         wizard.get_by_label("目标别名").fill("webhook_01")
         wizard.get_by_label("Webhook 地址").fill(secret_url)
-        wizard.get_by_label("目标群会话 ID").fill(receiver)
+        select = wizard.get_by_label("从已拉取的群选择")
+        expect(select.locator(f'option[value="{source}"]')).to_have_attribute("disabled", "")
+        wizard.get_by_label("目标群会话 ID").fill(source)
+        wizard_next(wizard)
+        expect(wizard.locator("#wizard-error")).to_contain_text("源群与目标群不能是同一个群聊")
+        select.select_option(receiver)
+        wizard.get_by_role("button", name="上一步").click()
+        expect(wizard.get_by_role("radio", name="源群 " + receiver)).to_be_disabled()
+        wizard_next(wizard)
         wizard_next(wizard)
         wizard.get_by_role("button", name="添加线路").click()
         with page.expect_request("**/api/config/save-apply") as request:
@@ -443,16 +459,12 @@ def test_cold_console_deletes_only_unreferenced_customers_and_shows_one_error(tm
         wizard.get_by_label("Webhook 地址").fill("https://open.feishu.cn/open-apis/bot/v2/hook/synthetic-loop")
         wizard.get_by_label("目标群会话 ID").fill("1000000000000000001")
         wizard_next(wizard)
-        wizard.get_by_role("button", name="完成编辑").click()
-        page.get_by_role("button", name="保存并生效").click()
-        expect(page.locator("#config-error")).to_contain_text("检测到转发环路")
+        expect(wizard.locator("#wizard-error")).to_contain_text("源群与目标群不能是同一个群聊")
         expect(page.get_by_role("alert")).to_have_count(1)
         expect(page.locator("#config-toast")).to_be_hidden()
         assert path.read_bytes() == original
 
-        line.get_by_role("button", name="编辑").click()
-        wizard_next(wizard)
-        wizard_next(wizard)
+        wizard.get_by_role("button", name="选择已有目标别名").click()
         wizard.get_by_label("目标别名").select_option("hook")
         wizard_next(wizard)
         wizard.get_by_role("button", name="完成编辑").click()
@@ -764,6 +776,39 @@ def test_rule_list_uses_persisted_names_and_id_fallback(tmp_path, port, page):
         field(page, "sources.0.source_name").fill("")
         field(page, "sources.0.source_name").blur()
         expect(summaries.nth(1).locator("strong")).to_have_text("src_fixture → target_fixture")
+
+
+def test_running_console_filters_same_chat_and_keeps_conflict_off_disk(tmp_path, port, page):
+    seed_rules(tmp_path)
+    path = tmp_path / "rules.yaml"
+    rules = yaml.safe_load(path.read_bytes())
+    source = rules["sources"][0]
+    rules["sources"].append({**source, "source_id": "receiver-source",
+                             "target_endpoint": "1000000000000000002"})
+    path.write_text(yaml.safe_dump(rules), encoding="utf-8")
+    deployment = tmp_path / "deployment.yaml"
+    bindings = yaml.safe_load(deployment.read_bytes())
+    bindings["target_conversations"].append(
+        {"sender_type": "FEISHU_WEBHOOK", "target_id": "self_hook", "conversation_id": source["target_endpoint"]}
+    )
+    deployment.write_text(yaml.safe_dump(bindings), encoding="utf-8")
+    original = path.read_bytes()
+    requests = []
+    page.on("request", lambda req: requests.append(req) if req.url.endswith("/api/config/rules") else None)
+    with serve(tmp_path, port, companion=True) as (url, _):
+        page.goto(url)
+        page.locator(".rule-item summary").first.click()
+        target = field(page, "rules.0.targets.0.target_id")
+        target_list = page.locator("#" + target.get_attribute("list"))
+        expect(target_list.locator('option[value="self_hook"]')).to_have_count(0)
+        expect(field(page, "rules.0.source_id").locator('option[value="receiver-source"]')).to_have_attribute(
+            "disabled", ""
+        )
+        target.fill("self_hook")
+        page.get_by_role("button", name="保存规则", exact=True).click()
+        expect(page.locator("#config-error")).to_contain_text("源群与目标群不能是同一个群聊")
+        assert not requests
+        assert path.read_bytes() == original
 
 
 def test_rule_crud_and_stale_file_keep_the_draft(tmp_path, port, page):
