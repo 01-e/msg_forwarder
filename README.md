@@ -24,7 +24,19 @@ flowchart LR
 | 应用机器人（`FEISHU_APP_BOT`） | 允许应用机器人入群的常规转发 | `post` 单气泡与图片上传 | 支持，受权限和平台限制 | App ID、App Secret、OpenAPI 接收 ID 与实际会话映射 |
 | 真人托管（`FEISHU_REAL_ACCOUNT`） | 外部群、私聊或需要真人身份 | 优先单气泡，必要时先文后图分开发送 | 支持，受网页会话、权限和时限限制 | 专用小号、已登录 Chromium Profile、会话绑定与稳定的回执签名密钥 |
 
-## 5 分钟配置与启动
+## Docker 三步启动
+
+1. 拉取交付镜像，或用 `docker load -i msg-forwarder.tar` 导入。
+2. 复制 `deploy/docker/.env.example` 为 `deploy/docker/.env`，填写镜像名、Compose 项目名、私有运行目录和宿主机回环端口。
+3. 执行以下命令，打开 `http://127.0.0.1:8765/` 或配置的回环端口。
+
+```bash
+docker compose --env-file deploy/docker/.env -f deploy/docker/docker-compose.yml up -d
+```
+
+首次启动会创建私有运行目录和空白模板。总台显示「待机就绪」后，可扫码并同时新建归属客户，也可先新增并保存客户。在账号卡片或线路向导点击「刷新群列表」，按群名或会话 ID 选群。保存线路时点击「保存并热重载」。日常查看日志、SSH 运维和独立 `.env.test` 环境的重置命令见 [Docker 运维手册](deploy/docker/README.md)。
+
+## Ubuntu systemd 与 CLI
 
 将仓库放在使用 systemd 的 Ubuntu 主机 `/srv/msg_forwarder`，执行一次初始化。脚本创建隔离用户和私有目录、安装项目与 Chromium 系统依赖、注册并启动服务。首次启动使用空规则。重复执行保留已有配置和定制的服务文件。
 
@@ -40,7 +52,7 @@ sudo systemctl status fwd.service
 
 - 单目标 Webhook 需同时填写 `FEISHU_DELIVERY_TARGET_ID` 和 `FEISHU_DELIVERY_WEBHOOK_URL`。目标别名必须出现在规则的 `FEISHU_WEBHOOK` 目标中，并在 `deployment.yaml` 的 `target_conversations` 中映射到实际接收群。完全使用部署文件绑定时，两项环境值均留空。
 - 接收外部告警时，可填写管理员 HTTPS Webhook，或填写 SMTP 主机、端口、发件人和收件人。需要 SMTP 认证时同时填写用户名与密码。TLS 模式可填 `implicit` 或 `starttls`，留空时 465 端口使用 `implicit`，其他端口使用 `starttls`。沿用旧模板且只使用本地日志时，也请清空预填的 `ADMIN_SMTP_PORT=587`。
-- 按 [规则模板](examples/rules.example.yaml) 替换源会话 ID、发言人和目标。首次只接一种通道时，从快照中移除其他演示规则。飞书网页源和真人发送各自使用独立、已登录且归 `fwd` 所有的 Chromium Profile。首次运行或总台保存环境配置时会自动补齐 `FEISHU_RECEIPT_HMAC_KEY`。备份私有 `.env` 并跨重启保留此密钥，供真人账号验证已有回执。
+- 按 [规则模板](examples/rules.example.yaml) 替换源会话 ID、发言人和目标。首次只接一种通道时，从快照中移除其他演示规则。飞书网页源和真人发送可共享同一个已验证且归 `fwd` 所有的 Chromium Profile。首次运行或总台保存环境配置时会自动补齐 `FEISHU_RECEIPT_HMAC_KEY`。备份私有 `.env` 并跨重启保留此密钥，供真人账号验证已有回执。
 - 在 [YAML 部署绑定模板](examples/deployment.example.yaml) 填入实际会话身份，并在私有 `.env` 中设定 `FWD_DEPLOYMENT=deployment.yaml`。App Bot 的 OpenAPI `oc_…` 收件 ID 和用于防环的实际会话 ID 分开配置。内置飞书网页源的 `source_conversations` 可省略，填写时须与规则中的真实源会话 ID 一致。相同会话的各通道或别名共用同一个实际会话 ID。
 - 旧部署可继续使用 `FWD_DEPLOYMENT=local_deployment.py` 或模块名 `local_deployment`。小众网站协议、DOM 适配器和其他高级扩展继续使用受信任的 [Python 部署模块](examples/local_deployment.example.py)。
 
@@ -103,10 +115,10 @@ ssh -N -L 127.0.0.1:8765:127.0.0.1:8765 ops@your-server
 
 ### 编辑规则与高级设置
 
-在首页搜索并展开一条规则，或选择「新增规则」。在表单中选择客户和采集源，填写目标群及过滤条件。「客户与采集源」可维护下拉框引用的记录。切换标签会保留草稿。遇到版本冲突时，先记下要保留的修改，再点「重新读取配置」载入磁盘版本。
+随守护进程启动的 YAML 配置总台在首页提供线路向导、客户和账号管理。「保存并热重载」校验文件与会话绑定后提交变更。切换标签会保留草稿。遇到版本冲突时，先记下要保留的修改，再点「重新读取配置」载入磁盘版本。
 
-1. 「保存规则」校验并写入工作目录的 `rules.yaml`，已有文件会在同目录备份为 `.bak`。「应用规则」将已保存的规则发布到运行库。独立模式下，另一守护进程占用同一数据库时仍可保存文件。
-2. 伴随模式可选择「保存并重启」一次完成规则保存和服务重启。已保存全部修改时，也可直接使用顶部「重启服务」。服务先排空旧引擎，再应用已校验的磁盘版本；浏览器会等待新进程恢复。
+1. 「高级设置」中的完整规则表单保留文件保存和手动应用入口。配置文件会在同目录备份为 `.bak`。
+2. 直接编辑部署文件或环境变量后，高级设置可请求优雅重启。浏览器会等待新进程恢复。
 3. 进入「高级设置」维护部署与通道、环境与告警。部署路径取自启动时的 `FWD_DEPLOYMENT`，环境变量存放在工作目录的 `.env`。回执签名密钥留空时保留已有值，缺失时自动生成。管理员 Webhook 和 SMTP 均可选，两者全空时仅记本地日志。旧版 Python 部署可使用上文的 `convert-deployment` 迁移。
 
 总台以启动级 Token 和精确同源校验保护配置请求。SSH 查看配置中心时，客户端与服务端的转发端口需要相同。旧别名引用的会话应保持原身份，换到另一真实会话时新增别名，再修改规则。
@@ -114,23 +126,9 @@ ssh -N -L 127.0.0.1:8765:127.0.0.1:8765 ops@your-server
 用 systemd 托管且需要 Web 配置中心时，在服务的 `ExecStart` 尾部加上 `--console`。模板将重启模式设为 `systemd`，清理完成后由退出码 `75` 请求 systemd 拉起服务。普通前台运行在清理后重新执行同一个 Python 入口。
 
 
-## 冷更改配置台与飞书会话 ID
+## CLI 核对飞书会话 ID
 
-使用与守护进程相同的配置目录和服务账号。沿用前面的 `fwd_cli` 函数，或在配置目录直接调用已安装的 `fwd`。
-
-```bash
-fwd_cli config-ui --port 8876
-```
-
-从操作端建立 SSH 隧道，在浏览器打开 `http://127.0.0.1:8876/`。默认端口为 `8765`，若伴随总台已占用该端口，可使用示例中的备用端口。隧道两端端口须一致。
-
-```bash
-ssh -N -L 127.0.0.1:8876:127.0.0.1:8876 ops@your-server
-```
-
-服务运行中页面只读，「刷新群列表」仅返回该 Profile 已配置的会话 ID 和别名。使用有权限的终端执行 `sudo systemctl stop fwd` 后，可刷新读取飞书侧栏当前能核验的会话，再勾选会话加入源通道或已配置真人账号的目标群。列表的会话类型标为未确认。点击「保存并生效」会先校验，再备份并更新规则文件，应用到 SQLite。完成后在终端执行 `sudo systemctl start fwd`。
-
-只需要核对会话名称和 ID 时，可在 Profile 空闲时运行以下命令。省略 `--json` 输出对照表。
+在 Profile 空闲时，可用 CLI 核对侧栏中可验证的会话名称和 ID。省略 `--json` 可输出对照表。
 
 ```bash
 fwd_cli feishu-chats --profile ../profiles/feishu_source --json

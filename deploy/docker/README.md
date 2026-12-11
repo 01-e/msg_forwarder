@@ -10,7 +10,7 @@
 docker build -t msg-forwarder:local .
 ```
 
-镜像以 `fwd` 用户运行，默认 UID 和 GID 均为 `10001`。如需适配已有目录属主，可传入 `--build-arg FWD_UID=12345 --build-arg FWD_GID=12345`，并在以下建目录命令中使用同一组数字。Playwright Chromium 和中文字体随镜像构建。
+镜像以 `fwd` 用户运行，默认 UID 和 GID 均为 `10001`。如需适配已有私有目录的属主，可在构建时传入 `--build-arg FWD_UID=12345 --build-arg FWD_GID=12345`。Playwright Chromium 和中文字体随镜像构建。
 
 ### 国内服务器加速构建
 
@@ -37,33 +37,32 @@ docker build \
 
 三个构建参数可独立设置，省略的下载项使用各自的官方源。`APT_MIRROR` 填域名，可按服务器网络选择中科大镜像或 `mirrors.aliyun.com`。PyPI 镜像须提供 `/simple` 索引和同级 `/packages/` 文件路径，供锁定的包文件使用。Playwright 镜像须包含当前锁定版本所需的 Chromium、Headless Shell 和 FFmpeg 文件。[Playwright 下载文档](https://playwright.dev/python/docs/browsers#download-from-artifact-repository)
 
-## 初始化并启动第一个客户
+## 三步启动
+
+1. 使用 `docker pull` 拉取交付镜像，或使用 `docker load -i msg-forwarder.tar` 导入离线镜像。
+2. 复制 `deploy/docker/.env.example` 为 `deploy/docker/.env`，填写交付镜像的 `FWD_IMAGE`，并为该客户设置独立的 `CLIENT_NAME`、`FWD_RUNTIME_DIR` 和 `FWD_HOST_PORT`。
+3. 运行以下命令，然后打开 `http://127.0.0.1:8765/`。如果修改了端口，请使用配置中的端口。
 
 ```bash
-cp -n deploy/docker/.env.example deploy/docker/.env.client-a
-sudo install -d -m 0700 -o 10001 -g 10001 deploy/docker/runtime{,/config,/data,/logs,/profiles}
-
-A=(docker compose --env-file deploy/docker/.env.client-a -f deploy/docker/docker-compose.yml)
-"${A[@]}" run --rm -T --no-deps fwd bash /app/scripts/deploy.sh --init-config /app /srv/fwd_runtime/config
+A=(docker compose --env-file deploy/docker/.env -f deploy/docker/docker-compose.yml)
 "${A[@]}" up -d
+```
+
+初始化服务自动建立权限为 `0700` 的运行目录，并生成权限为 `0600` 的 `config/.env`、`config/rules.yaml` 和 `config/deployment.yaml`。已有文件在初始化时按原样保留。守护进程首次生成并持久化回执密钥，空规则时总台显示「待机就绪」。Compose 的 `.env` 负责容器编排，业务凭据存放在运行目录内的私有配置。
+
+远程运维时，在操作电脑运行 `ssh -NT -L 127.0.0.1:8765:127.0.0.1:8765 operator@host`，再打开本机回环地址。使用自定义端口时，将隧道两端均改为该端口。
+
+## 日常运维
+
+- 在「运行与规则」中新增客户。点「扫码登录新账号」并选择归属客户，也可在扫码时同时建立客户。验证过的飞书账号可同时用于采集和代发。
+- 从账号卡片或线路向导点击「刷新群列表」。总台显示最近刷新时间及可核验的会话数量。在线排查时可按群名或 19 位飞书会话 ID 搜索。会话类型标为未确认。
+- 新建或编辑线路，选择源群、目标和过滤条件，再点「保存并热重载」。新配置在同一容器中生效。账号卡片的「重新扫码」可恢复对应 Profile。若使用「高级设置」直接改环境或完整部署配置，按总台提示应用或重启。
+- 「运行记录」包含会话、投递、告警和日志。CLI 可实时查看容器日志。
+
+```bash
 "${A[@]}" ps
-"${A[@]}" logs --tail 50 fwd
+"${A[@]}" logs --tail 100 -f fwd
 ```
-
-初始化生成 `config/.env`、`config/rules.yaml` 和 `config/deployment.yaml`，重复执行会保留已有配置。首次启动自动生成并持久化回执密钥。Compose 的 `.env.client-a` 用于容器编排，业务凭据保存在运行目录下的 `config/.env`。
-
-默认总台地址为 `http://127.0.0.1:8765/`。远程运维可用 SSH 隧道，例如在操作电脑运行 `ssh -NT -L 127.0.0.1:8765:127.0.0.1:8765 operator@host`，再打开本机回环地址。保持每个 Compose 项目的默认独立网络和宿主机回环端口绑定。
-
-初次扫码、选择群或修改账号归属时，先停止该客户的守护进程，再运行冷配置台。完成后按 Ctrl+C 退出临时容器，再启动服务。
-
-```bash
-"${A[@]}" stop fwd
-"${A[@]}" run --rm --no-deps --service-ports fwd python -m fwd.cli.main config-ui
-# 完成配置并退出冷配置台后
-"${A[@]}" up -d
-```
-
-运行总台接受重启请求后，守护进程排空并应用配置，然后以退出码 `75` 结束。Compose 的 `unless-stopped` 策略负责重新启动容器。
 
 ## 新增第二个客户
 
@@ -73,14 +72,25 @@ cp -n deploy/docker/.env.example deploy/docker/.env.client-b
 # CLIENT_NAME=fwd-client-b
 # FWD_HOST_PORT=8766
 # FWD_RUNTIME_DIR=./runtime-client-b
-sudo install -d -m 0700 -o 10001 -g 10001 deploy/docker/runtime-client-b{,/config,/data,/logs,/profiles}
-
 B=(docker compose --env-file deploy/docker/.env.client-b -f deploy/docker/docker-compose.yml)
-"${B[@]}" run --rm -T --no-deps fwd bash /app/scripts/deploy.sh --init-config /app /srv/fwd_runtime/config
 "${B[@]}" up -d
 ```
 
 第二个总台在 `http://127.0.0.1:8766/` 或 `http://localhost:8766/`。相对的 `FWD_RUNTIME_DIR` 以 `docker-compose.yml` 所在目录为基准。
+
+## 隔离测试与重置
+
+测试示例使用项目 `fwd-test`、端口 `8876` 和目录 `deploy/docker/runtime-test`。复制后把 `FWD_IMAGE` 改为待测镜像。
+
+```bash
+cp -n deploy/docker/.env.test.example deploy/docker/.env.test
+T=(docker compose --env-file deploy/docker/.env.test -f deploy/docker/docker-compose.yml)
+"${T[@]}" up -d
+"${T[@]}" exec -T fwd python -m fwd.cli.main reset-runtime --yes
+"${T[@]}" ps
+```
+
+`--yes` 确认永久删除选定实例的规则、凭据和回执密钥、SQLite 历史、日志及扫码登录数据。守护进程排空资源后，以容器内 `fwd` 用户执行清理并重建空白模板。由 Compose 策略拉起容器后，在 `http://127.0.0.1:8876/` 重新开始。执行前核对 Compose 环境文件及运行目录，尤其避免把生产配置用在测试命令中。
 
 ## 升级与回滚
 
@@ -91,7 +101,7 @@ docker build -t msg-forwarder:release-2 .
 "${A[@]}" stop fwd
 backup="/var/backups/fwd-client-a-$(date +%Y%m%d-%H%M%S).tar"
 sudo sh -c 'umask 077; tar -C "$1" -cpf "$2" .' sh deploy/docker/runtime "$backup"
-sed -i 's|^FWD_IMAGE=.*|FWD_IMAGE=msg-forwarder:release-2|' deploy/docker/.env.client-a
+sed -i 's|^FWD_IMAGE=.*|FWD_IMAGE=msg-forwarder:release-2|' deploy/docker/.env
 "${A[@]}" up -d --force-recreate fwd
 "${A[@]}" logs --tail 50 fwd
 ```
@@ -100,7 +110,7 @@ sed -i 's|^FWD_IMAGE=.*|FWD_IMAGE=msg-forwarder:release-2|' deploy/docker/.env.c
 
 ```bash
 "${A[@]}" stop fwd
-sed -i 's|^FWD_IMAGE=.*|FWD_IMAGE=msg-forwarder:local|' deploy/docker/.env.client-a
+sed -i 's|^FWD_IMAGE=.*|FWD_IMAGE=msg-forwarder:local|' deploy/docker/.env
 "${A[@]}" up -d --force-recreate fwd
 ```
 
