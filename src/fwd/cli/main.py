@@ -18,6 +18,7 @@ from collections.abc import (
     Mapping,
     Sequence,
 )
+from concurrent.futures import Future
 from contextlib import (
     AbstractAsyncContextManager,
     AsyncExitStack,
@@ -28,6 +29,7 @@ from contextlib import (
     redirect_stdout,
 )
 from dataclasses import dataclass, field, replace
+from functools import lru_cache
 from importlib import import_module
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
@@ -90,6 +92,7 @@ from fwd.adapters.sources.feishu_web_source import (
     RecoveryState,
     SessionChange,
     SourceError,
+    wait_for_profile,
 )
 from fwd.adapters.sources.niche_web_api import (
     CredentialProvider,
@@ -106,7 +109,7 @@ from fwd.application.ingestion_service import IngestionService, route_identity
 from fwd.application.maintenance_service import MaintenanceService
 from fwd.application.mutation_service import MutationService
 from fwd.application.recovery_scanner import RecoveryScanner
-from fwd.cli import console_profiles, feishu_chats, feishu_login
+from fwd.cli import console_profiles, feishu_chats, feishu_login, runtime_reset
 from fwd.cli.console_configuration import Candidate, ConsoleConfiguration, RestartPlan
 from fwd.cli.console_env import (
     RECEIPT_KEY,
@@ -237,13 +240,15 @@ def configure_logging(
     stream: TextIO | None = None,
     *,
     log_path: Path | None = None,
-    secrets: Sequence[str] = (),
+    secrets: Sequence[str] | Callable[[], tuple[str, ...]] = (),
 ) -> Callable[[], None]:
-    literals = sorted({secret for secret in secrets if secret}, key=len, reverse=True)
-    credentials = re.compile("|".join(map(re.escape, literals))) if literals else None
+    @lru_cache(maxsize=8)
+    def credentials(values: tuple[str, ...]) -> re.Pattern[str] | None:
+        literals = sorted({value for value in values if value}, key=len, reverse=True)
+        return re.compile("|".join(map(re.escape, literals))) if literals else None
 
     def redact(logger: object, method: str, event: EventDict) -> EventDict:
-        return cast(EventDict, _safe(event, credentials))
+        return cast(EventDict, _safe(event, credentials(secrets() if callable(secrets) else tuple(secrets))))
 
     root = logging.getLogger()
     old_handlers, old_level = root.handlers[:], root.level
@@ -924,6 +929,7 @@ class Routes:
                 accounts=deployment.real_accounts, targets=deployment.conversations,
                 retired_targets=deployment.retired_conversations, ui=self.settings.real_ui(self.key),
                 media_root=self.root, memory_limit_bytes=self.settings.memory_limit_bytes,
+                wait_for_profile=wait_for_profile,
             )
             self.resources.push_async_callback(real.close)
             self.shared[kind] = real
@@ -1302,6 +1308,8 @@ def main(
     if ctx.invoked_subcommand in {"console", "config-ui"}:
         ctx.obj = db
         return
+    if ctx.invoked_subcommand == "reset-runtime":
+        return
     try:
         ctx.obj = _settings(db)
     except ConfigError:
@@ -1461,16 +1469,34 @@ def _console_candidate(
 
     admin_alert_config(pending.env)
 
+    def activate() -> None:
+        if startup is not None:
+            startup.deployment = pending.deployment
+            startup.env = pending.env
+            startup.memory_limit_bytes = pending.memory_limit_bytes
+
     return Candidate(ConfigService(
         SQLiteRepositoryStore(db), parse_config_yaml,
         identify_source=pending.deployment.identify_source, identify_target=pending.identify_target,
         validate_snapshot=pending.validate_webhook_binding,
-    ), restart)
+    ), restart, activate if startup is not None else None)
+
+
+@dataclass(frozen=True)
+class _HotApply:
+    apply: Callable[[], int]
+    activate: Callable[[], None]
+    result: Future[int]
+
+    def close(self) -> None:
+        if not self.result.done():
+            self.result.set_exception(ConfigError("The forwarding service is stopping"))
 
 
 async def _serve_companion(
-    settings: Settings, requested: asyncio.Queue[RestartPlan], editor: ConsoleConfiguration,
+    settings: Settings, requested: asyncio.Queue[RestartPlan | _HotApply], editor: ConsoleConfiguration,
     browser_url: str | None,
+    reset: runtime_reset.RuntimeReset | None = None,
 ) -> bool:
     browser = None
     try:
@@ -1481,28 +1507,41 @@ async def _serve_companion(
             waiting = asyncio.create_task(requested.get())
             plan = None
             try:
-                done, _ = await asyncio.wait((engine, waiting), return_when=asyncio.FIRST_COMPLETED)
+                watched = (engine, waiting) if reset is None else (engine, waiting, reset.requested)
+                done, _ = await asyncio.wait(watched, return_when=asyncio.FIRST_COMPLETED)
                 if waiting in done:
                     plan = waiting.result()
                 if engine in done:
                     await engine
                     return False
-                assert plan is not None
+                if reset is not None and reset.requested in done:
+                    editor.cancel_profiles()
                 engine.cancel()
                 try:
                     await engine
                 except asyncio.CancelledError:
                     pass
+                if reset is not None and reset.requested in done:
+                    reset.drained = True
+                    return True
+                assert plan is not None
                 commit = asyncio.create_task(asyncio.to_thread(plan.apply))
                 try:
                     try:
-                        await asyncio.shield(commit)
+                        version = await asyncio.shield(commit)
                     finally:
                         await commit
-                except Exception:
+                except Exception as exc:
+                    if isinstance(plan, _HotApply):
+                        plan.result.set_exception(exc)
+                        continue
                     editor.restart_failed()
                     structlog.get_logger().warning("Console restart apply failed; restoring the preceding engine")
                 else:
+                    if isinstance(plan, _HotApply):
+                        plan.activate()
+                        plan.result.set_result(version)
+                        continue
                     return True
             finally:
                 await _cancel([engine, waiting])
@@ -1520,24 +1559,60 @@ async def _serve_local_console(
     settings: Settings | None = None,
     cold: bool = False,
 ) -> bool:
-    with ExitStack() as shutdown:
+    async with AsyncExitStack() as lifetime:
+        shutdown = ExitStack()
+        lifetime.push_async_callback(asyncio.to_thread, shutdown.close)
         try:
             env = settings.env if settings is not None else _runtime_env()
             if cold:
                 _set_browser_path(env)
             path = settings.db if settings is not None else db or Path(env.get("FWD_DB_PATH", "forwarder.db"))
+            reset = None
+            if (settings is not None and runtime_reset.container_runtime()
+                    and path.resolve().parent == runtime_reset.ROOT / "data"
+                    and _log_path(env).resolve().parent == runtime_reset.ROOT / "logs"):
+                reset = runtime_reset.RuntimeReset()
+                await lifetime.enter_async_context(reset.listen())
             view = _console_snapshot(path, env, settings)
             loop = asyncio.get_running_loop()
-            requested: asyncio.Queue[RestartPlan] = asyncio.Queue()
-            def schedule_restart(plan: RestartPlan) -> None:
-                loop.call_soon_threadsafe(requested.put_nowait, plan)
+            requested: asyncio.Queue[RestartPlan | _HotApply] = asyncio.Queue()
+            closing = False
 
+            def enqueue(plan: RestartPlan | _HotApply) -> None:
+                if closing:
+                    plan.close()
+                else:
+                    requested.put_nowait(plan)
+
+            def schedule_restart(plan: RestartPlan) -> None:
+                loop.call_soon_threadsafe(enqueue, plan)
+
+            def hot_apply(operation: Callable[[], int], activate: Callable[[], None] | None) -> int:
+                assert settings is not None and activate is not None
+
+                def publish() -> None:
+                    activate()
+                    view.update(_console_snapshot(path, settings.env, settings))
+
+                result: Future[int] = Future()
+                loop.call_soon_threadsafe(enqueue, _HotApply(operation, publish, result))
+                return result.result()
+
+            def recover_profile(directory: Path) -> None:
+                assert settings is not None
+                asyncio.run_coroutine_threadsafe(_recover_profile_sessions(settings, directory), loop).result()
+
+            reference = env.get("FWD_DEPLOYMENT")
+            managed = settings is not None and (not reference or Path(reference).suffix.lower() in YAML_SUFFIXES)
             editor = ConsoleConfiguration(
                 origin=f"http://{host}:{port}", root=Path.cwd(), db=path,
-                reference=env.get("FWD_DEPLOYMENT"), overrides=os.environ,
+                reference=reference, overrides=os.environ,
                 build=lambda values, data, previous: _console_candidate(path, values, data, previous, settings),
                 restart=schedule_restart if settings is not None else None,
                 cold=cold,
+                hot_apply=hot_apply if managed else None,
+                browser_loop=loop if managed else None,
+                recover_profile=recover_profile if managed else None,
             )
             view.configuration = editor
             shutdown.callback(editor.close)
@@ -1559,14 +1634,30 @@ async def _serve_local_console(
             if settings is None:
                 await _until_signal(_wait_for_console(worker))
                 return False
-            return await _serve_companion(settings, requested, editor, url if open_browser else None)
+            return await _serve_companion(settings, requested, editor, url if open_browser else None, reset)
         finally:
             if browser is not None:
                 await _cancel([browser])
-            shutdown.close()
-            await asyncio.sleep(0)
+            closing = True
             while not requested.empty():
                 requested.get_nowait().close()
+            await asyncio.to_thread(shutdown.close)
+            if reset is not None and reset.requested.done():
+                ok = False
+                try:
+                    if reset.drained:
+                        for handler in logging.getLogger().handlers:
+                            if isinstance(handler, RotatingFileHandler):
+                                handler.flush()
+                                handler.close()
+                        await asyncio.to_thread(
+                            runtime_reset.reset_files, runtime_reset.ROOT, engine_lock(path),
+                        )
+                        ok = True
+                except (ConfigError, OSError, subprocess.SubprocessError):
+                    typer.echo("Runtime reset failed", err=True)
+                finally:
+                    await reset.complete(ok)
 
 
 def _restart_console_process(db: Path, port: int) -> None:
@@ -1648,10 +1739,14 @@ def run(
             raise typer.Exit(2) from None
         process_key = os.environ.get(RECEIPT_KEY, "")
         settings.env = dict(settings.env) | {RECEIPT_KEY: process_key if process_key.strip() else file_key}
-    secrets = [settings.env.get(name, "") for name in _RUNTIME_SECRET_NAMES]
-    for endpoint in settings.deployment.webhooks.values():
-        secrets.extend((endpoint.webhook_url, endpoint.secret or ""))
-    ctx.call_on_close(configure_logging(log_path=_log_path(settings.env), secrets=secrets))
+    def active_secrets() -> tuple[str, ...]:
+        return (
+            *(settings.env.get(name, "") for name in _RUNTIME_SECRET_NAMES),
+            *(value for endpoint in settings.deployment.webhooks.values()
+              for value in (endpoint.webhook_url, endpoint.secret or "")),
+        )
+
+    ctx.call_on_close(configure_logging(log_path=_log_path(settings.env), secrets=active_secrets))
     restart = False
     try:
         with ExitStack() as lease:
@@ -1692,6 +1787,14 @@ def apply(
         return await _config(ctx.obj.db, ctx.obj).apply(document)
 
     typer.echo(f"Applied config version {_execute(commit())}")
+
+
+@app.command("reset-runtime")
+def reset_runtime(yes: Annotated[bool, typer.Option("--yes")] = False) -> None:
+    """Clear this Docker instance's configuration, data, logs and browser profiles."""
+    if not yes:
+        raise typer.BadParameter("Reset requires --yes", param_hint="--yes")
+    _execute(runtime_reset.request_reset(typer.echo))
 
 
 Scope = Annotated[str | None, typer.Option()]
@@ -1871,6 +1974,27 @@ async def _recover_session(
                         "session_recover", source_id, revision + 1
                     )
         return "ONLINE 已落盘，待守护进程接续" if source_id is not None else "ONLINE"
+
+
+async def _recover_profile_sessions(settings: Settings, directory: Path) -> None:
+    async with SQLiteMaintenanceStore(settings.db).transaction() as repo:
+        sources = [
+            source.source_id for source in await repo.list_sources()
+            if source.source_type == SourceType.FEISHU_CHAT
+            and source.status == EnableStatus.ENABLED
+            and source.auth_profile_path
+            and Path(source.auth_profile_path).resolve() == directory
+            and source.session_status != SessionStatus.ONLINE
+        ]
+        accounts = [
+            account_id for account_id, binding in settings.deployment.real_accounts.items()
+            if binding.user_data_dir == directory
+            and await repo.get_account_session_status(account_id) not in (None, SessionStatus.ONLINE)
+        ]
+    for source_id in sources:
+        await _recover_session(settings, source_id, None)
+    for account_id in accounts:
+        await _recover_session(settings, None, account_id)
 
 
 @app.command("session-recover")
