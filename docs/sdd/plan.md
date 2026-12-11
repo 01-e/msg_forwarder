@@ -228,6 +228,8 @@ CREATE UNIQUE INDEX uq_delivery_destination_task ON delivery_tasks(msg_uid, send
 
 ## 5. 核心链路时序图
 
+Docker 统一总台沿用 §4 的 SQLite 热同步。部署绑定需要更新时，守护进程在原进程内排空运行资源，应用通过验证的配置，并装配运行资源。浏览器运维从守护进程事件循环协调每个 Profile，刷新使用独立标签页，重新登录等到已有租约释放后独占 Profile。容器运行时重置由同一实例的本地 Unix 套接字交接给守护进程，释放运行资源后重建私有目录中的空白配置。
+
 ### 5.1 正常采集、过滤、双模式投递与管理员告警时序
 
 ```mermaid
