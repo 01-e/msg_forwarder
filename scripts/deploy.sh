@@ -2,6 +2,29 @@
 # Initialize an Ubuntu systemd host from its checkout at /srv/msg_forwarder.
 set -euo pipefail
 
+if [[ ${1:-} == --init-runtime ]]; then
+    project=$2
+    runtime=$3
+    uid=$(id -u fwd)
+    for dir in "$runtime" "$runtime"/{config,data,logs,profiles}; do
+        if [[ -L "$dir" || ( -e "$dir" && ! -d "$dir" ) ]]; then
+            echo "运行路径须为普通目录: $dir" >&2
+            exit 1
+        fi
+        if [[ ! -d "$dir" ]]; then
+            install -d -m 0700 -o fwd -g fwd "$dir"
+        elif [[ $(stat -c '%u:%a' "$dir") != "$uid:700" ]]; then
+            if [[ -n $(find "$dir" -mindepth 1 -maxdepth 1 -print -quit) ]]; then
+                echo "已有运行目录须归 fwd 所有且权限为 0700: $dir" >&2
+                exit 1
+            fi
+            chown fwd:fwd -- "$dir"
+            chmod 0700 -- "$dir"
+        fi
+    done
+    exec runuser -u fwd -g fwd -- bash "$project/scripts/deploy.sh" --init-config "$project" "$runtime/config"
+fi
+
 # This branch runs as the service account, including on first installation.
 if [[ ${1:-} == --init-config ]]; then
     shift
