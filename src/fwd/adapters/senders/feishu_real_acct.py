@@ -682,6 +682,7 @@ class FeishuRealAccountSender:
         timeout_s: float = 30.0,
         clock: Callable[[], float] = time.monotonic,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+        wait_for_profile: Callable[[Path], Awaitable[None]] | None = None,
     ) -> None:
         for n in (memory_limit_bytes, idle_check_s, bubble_interval_s, timeout_s):
             if (
@@ -723,6 +724,7 @@ class FeishuRealAccountSender:
         self._timeout = timeout_s
         self._clock = clock
         self._sleep = sleep
+        self._wait_for_profile = wait_for_profile
         self._watcher: asyncio.Task[None] | None = None
         self._closed = False
 
@@ -865,6 +867,8 @@ class FeishuRealAccountSender:
             raise (MutationRejected if mutation else SendRejected)("preflight: route")
         op = _Operation(account)
         async with account.lock:
+            if self._wait_for_profile is not None:
+                await self._wait_for_profile(account.profile.user_data_dir)
             deadline = self._clock() + self._timeout
             try:
                 async with asyncio.timeout(self._timeout):

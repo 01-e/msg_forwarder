@@ -632,6 +632,59 @@ def shared_pool(rig):
     return web.FeishuBrowserPool(rig.factory)
 
 
+@pytest.mark.parametrize("active", [False, True])
+async def test_console_refresh_uses_a_distinct_tab_in_the_profile_pool(rig, monkeypatch, active):
+    pool = shared_pool(rig)
+    monkeypatch.setattr(web, "_default_pool", pool)
+    directory = Path(rig.channel.auth_profile_path)
+    source = await rig.start(sessions=None, pool=pool) if active else None
+    try:
+        async with web.profile_operation(directory, exclusive=False) as page:
+            assert page is not None and (source is None or source._page is not page)
+            assert len(rig.sessions) == 1
+        page.close.assert_awaited_once()
+        if source is not None:
+            assert not rig.sessions[0].close.called
+            await rig.parser.feed(row("during-refresh"))
+            rig.callbacks.on_message.assert_awaited_once()
+    finally:
+        if source is not None:
+            await source.stop()
+    rig.sessions[0].close.assert_awaited_once()
+
+
+async def test_console_login_drains_sender_and_resumes_without_rotation_cooldown(rig, monkeypatch):
+    pool = shared_pool(rig)
+    monkeypatch.setattr(web, "_default_pool", pool)
+    directory = Path(rig.channel.auth_profile_path)
+    sender = web.FeishuBrowserTab(directory)
+    entered, resume = asyncio.Event(), asyncio.Event()
+
+    async def login():
+        async with web.profile_operation(directory, exclusive=True, timeout=2):
+            entered.set()
+            await resume.wait()
+
+    await sender.start(2)
+    maintenance = asyncio.create_task(login())
+    try:
+        await until(lambda: not sender.profile.available.is_set())
+        assert not entered.is_set() and not rig.sessions[0].close.called
+        await sender.release(2)
+        await asyncio.wait_for(entered.wait(), 2)
+        rig.sessions[0].close.assert_awaited_once()
+        waiting = asyncio.create_task(sender.start(2))
+        await asyncio.sleep(0)
+        assert not waiting.done() and len(rig.sessions) == 1
+        resume.set()
+        await asyncio.wait_for(waiting, 2)
+        assert len(rig.sessions) == 2
+    finally:
+        resume.set()
+        await asyncio.wait_for(maintenance, 2)
+        await sender.close(2)
+
+
 async def test_capture_and_sender_tabs_share_context_and_filter_own_messages(rig, tmp_path, monkeypatch):
     pool = shared_pool(rig)
     monkeypatch.setattr(web, "_default_pool", pool)
