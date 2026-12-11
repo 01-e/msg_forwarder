@@ -74,7 +74,7 @@ TARGET = ForwardTarget(
 
 # The fixtures supply the minimum React model surface proven in the selector
 # report. All element structures used by the drivers come from the HTML cuts.
-INSTALL = r"""({layout, messages, actions, group, other, me, author, created, png}) => {
+INSTALL = r"""({layout, messages, actions, group, other, me, author, created, png, english}) => {
     const parse = text => {
         const sample = document.createElement("template");
         sample.innerHTML = text;
@@ -89,6 +89,17 @@ INSTALL = r"""({layout, messages, actions, group, other, me, author, created, pn
     };
     const model = fields => ({_map: new Map(Object.entries(fields))});
     const act = parse(actions);
+    if (english) {
+        const labels = [
+            ['.file-upload-reconfirm-modal .ud__modal__footer__btns button:first-child', "Send"],
+            ['.file-upload-reconfirm-modal .ud__modal__footer__btns button:last-child', "Cancel"],
+            ['[data-menu-id$="-REEDIT"] .message-menu-item-lable', "Edit"],
+            ['[data-menu-id$="-RECALL"] .message-menu-item-lable', "Recall"],
+            ['.reedit__button .ud__button--filled-primary', "Save"],
+            ['.reedit__button .ud__button--outlined', "Cancel"],
+        ];
+        for (const [selector, label] of labels) act.querySelector(selector).textContent = label;
+    }
     const msg = parse(messages);
     const templates = [...msg.querySelectorAll(".messageItem-wrapper")];
     const template = index => templates[index].cloneNode(true);
@@ -410,7 +421,7 @@ async def offline_browser():
 
 
 @pytest_asyncio.fixture(loop_scope="module")
-async def site(offline_browser):
+async def site(offline_browser, request):
     buf = io.BytesIO()
     Image.new("RGB", (2, 2), "red").save(buf, format="PNG")
     png = buf.getvalue()
@@ -441,6 +452,7 @@ async def site(offline_browser):
             "author": AUTHOR,
             "created": CREATED,
             "png": base64.b64encode(png).decode("ascii"),
+            "english": getattr(request, "param", "zh-CN") == "en-US",
         },
     )
     try:
@@ -1282,6 +1294,7 @@ async def test_message_menu_dismisses_unavailable_edit(
     assert await page.get_by_role("menuitem").count() == 0
 
 
+@pytest.mark.parametrize("site", ["zh-CN", "en-US"], indirect=True)
 async def test_prepare_edit_cancels_panel_after_validation_failure(site, tmp_path):
     page, _ = site
     session = PlaywrightFeishuSession(profile(tmp_path), ui(), confirmation_ms=900)
@@ -1311,6 +1324,7 @@ async def test_prepare_edit_cancels_panel_after_validation_failure(site, tmp_pat
     assert await session.confirm(ticket, ME, GROUP) == mid(1)
 
 
+@pytest.mark.parametrize("site", ["zh-CN", "en-US"], indirect=True)
 async def test_native_edit_and_recall_acknowledgements(site, tmp_path):
     page, _ = site
     await page.evaluate("() => fixture.insert(6, 1)")
@@ -1337,7 +1351,11 @@ async def test_native_edit_and_recall_acknowledgements(site, tmp_path):
     assert await page.evaluate("window.messageMenus") == 2
 
 
-@pytest.mark.parametrize("caption", ["", "Image caption"])
+@pytest.mark.parametrize(
+    ("site", "caption"),
+    [("zh-CN", ""), ("en-US", ""), ("zh-CN", "Image caption")],
+    indirect=["site"],
+)
 async def test_filechooser_paths_with_pure_and_mixed_uploads(site, tmp_path, caption):
     page, png = site
     session = PlaywrightFeishuSession(profile(tmp_path), ui(), confirmation_ms=900)

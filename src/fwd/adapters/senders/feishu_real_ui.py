@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import secrets
 from asyncio import CancelledError, sleep, timeout
 from collections.abc import AsyncIterator, Callable
@@ -465,7 +466,7 @@ class PlaywrightFeishuSession(_PersistentBrowser):
                     await upload_modal.wait_for()
                 await self._wait_images(upload_modal, 1)
                 button = upload_modal.locator(".ud__modal__footer__btns").get_by_role(
-                    "button", name="发送", exact=True
+                    "button", name=re.compile(r"^(发送|Send)$", re.IGNORECASE)
                 )
             async with _draft_step("locating the submit control"):
                 await button.wait_for()
@@ -641,11 +642,9 @@ class PlaywrightFeishuSession(_PersistentBrowser):
             raise RuntimeError("Cannot confirm message menu hit target")
         await trigger.click(button="right", position=position)
         await menu.first.wait_for()
-        name, suffix = (
-            ("编辑消息", "REEDIT") if action == "edit" else ("撤回", "RECALL")
-        )
+        suffix = "REEDIT" if action == "edit" else "RECALL"
         control = (
-            self.page.get_by_role("menuitem", name=name, exact=True)
+            self.page.get_by_role("menuitem")
             .and_(self.page.locator(f'{_MENU}[data-menu-id$="-{suffix}"]'))
             .filter(visible=True)
         )
@@ -680,7 +679,7 @@ class PlaywrightFeishuSession(_PersistentBrowser):
                     draft, panel.locator(_DIRECT_IMAGE), bubble, expected=text
                 )
             save = panel.locator(".reedit__button").get_by_role(
-                "button", name="保存", exact=True
+                "button", name=re.compile(r"^(保存|Save)$", re.IGNORECASE)
             )
             if await save.count() != 1 or not await save.is_enabled():
                 raise WebDenied()
@@ -688,7 +687,7 @@ class PlaywrightFeishuSession(_PersistentBrowser):
             with suppress(PlaywrightError):
                 if await panel.count() == 1:
                     cancel = panel.locator(".reedit__button").get_by_role(
-                        "button", name="取消", exact=True
+                        "button", name=re.compile(r"^(取消|Cancel)$", re.IGNORECASE)
                     )
                     await cancel.click(timeout=1000)
                     await panel.wait_for(state="hidden", timeout=1000)
