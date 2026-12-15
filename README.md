@@ -2,6 +2,8 @@
 
 一个面向 Linux 的单机消息转发服务。它监听飞书会话，按客户规则把内容转发到指定飞书目标。可通过站点适配器接入 HTTP、WebSocket 或浏览器网页源。规则、任务和投递状态保存在 SQLite WAL 中，管理员通过 CLI 应用配置、查看积压和处理死信。
 
+**第一次部署？** 从 [《从零拉取源码并部署到服务器》](deploy/docker/from-source.md) 开始。按六个阶段连接 Ubuntu、安装 Docker、拉取源码、构建镜像，再通过 SSH 在自己电脑上打开管理后台。含国内服务器加速和后续更新步骤。
+
 ```mermaid
 flowchart LR
     S["采集源<br/>飞书会话 · 站点适配器"] --> E["转发引擎<br/>标准化 · 过滤 · SQLite 队列"]
@@ -25,6 +27,8 @@ flowchart LR
 | 真人托管（`FEISHU_REAL_ACCOUNT`） | 外部群、私聊或需要真人身份 | 优先单气泡，必要时先文后图分开发送 | 支持，受网页会话、权限和时限限制 | 专用小号、已登录 Chromium Profile、会话绑定与稳定的回执签名密钥 |
 
 ## Docker 三步启动
+
+以下步骤适用于已有交付镜像的用户。只有源码时请看 [从源码部署指南](deploy/docker/from-source.md)。远程访问请先建立 SSH 隧道，**不要向公网开放 8765 端口**。
 
 1. 拉取交付镜像，或用 `docker load -i msg-forwarder.tar` 导入。
 2. 复制 `deploy/docker/.env.example` 为 `deploy/docker/.env`，填写镜像名、Compose 项目名、私有运行目录和宿主机回环端口。
