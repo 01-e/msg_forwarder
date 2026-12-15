@@ -14,7 +14,7 @@ from typer.testing import CliRunner
 from fwd.adapters import local_console
 from fwd.adapters.config_files import engine_lock, file_lock
 from fwd.adapters.console_snapshot import applied_rules
-from fwd.cli import console_configuration, console_profiles
+from fwd.cli import console_configuration, console_profiles, feishu_chats
 from fwd.cli import main as cli
 from fwd.cli.console_configuration import ConsoleConfiguration, RestartPlan
 from fwd.cli.console_env import effective_env
@@ -147,6 +147,41 @@ def get(configuration):
     status, data = send(configuration, "GET", "/api/config")
     assert status == 200
     return data
+
+
+@pytest.mark.parametrize("existing_account", [None, "1000000000000000008"])
+async def test_companion_refresh_reuses_loop_while_engine_lock_is_held(folder, monkeypatch, existing_account):
+    profile = folder / "profile"
+    verify_profile_fixture(profile, existing_account)
+    loop = asyncio.get_running_loop()
+    chat_id, account = "1000000000000000001", "1000000000000000003"
+
+    async def read_visible(directory, home, *, managed, verified):
+        assert asyncio.get_running_loop() is loop
+        assert directory == profile and managed
+        verified(home, account)
+        return [{"chat_id": chat_id, "name": "fixture", "chat_type": "unknown", "home_url": home}]
+
+    monkeypatch.setattr(feishu_chats, "read_visible", read_visible)
+    db = folder / "fwd.db"
+    configuration = ConsoleConfiguration(
+        origin=ORIGIN, root=folder, db=db, reference="deployment.yaml", overrides={},
+        build=lambda values, env, previous: cli._console_candidate(db, values, env, previous, None),
+        hot_apply=lambda operation, _: operation(), browser_loop=loop,
+    )
+    config = get(configuration)
+    with file_lock(engine_lock(db)):
+        status, data = await asyncio.to_thread(
+            send, configuration, "POST", "/api/config/chats",
+            {"profile": "profile", "customer_id": "demo"}, token=config["token"],
+        )
+    marker = console_profiles.verified_profile(profile)
+    if existing_account is None:
+        assert status == 200 and data["sender_verified"]
+        assert data["chats"][0]["chat_id"] == chat_id and data["chat_count"] == 1
+        assert data["refreshed_at_ms"] > 0 and marker.account == account
+    else:
+        assert status == 422 and marker.account == existing_account
 
 
 def save(configuration, new, name, data):

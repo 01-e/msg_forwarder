@@ -656,16 +656,21 @@ class PlaywrightFeishuPageProtocol:
         seen: dict[int, _Snapshot] = {}
         snapshots: dict[int, MessageSnapshot] = {}
         done = False
+        at_top = False
+        stalled = 0
+        previous_range: tuple[int, int] | None = None
         await viewport.evaluate("el => { el.scrollTop = el.scrollHeight; }")
         try:
             for _ in range(160):
                 await page.wait_for_timeout(60)
+                positions: list[int] = []
+                seen_count = len(seen)
                 for row in await self._rows(page):
                     pos, stamp = row["position"], row["created"]
                     if (
                         pos is None
                         or pos > end_position
-                        or pos < first
+                        or pos < 1
                         or stamp is None
                     ):
                         continue
@@ -673,6 +678,7 @@ class PlaywrightFeishuPageProtocol:
                         pos == end_position and bound_id and row["id"] != bound_id
                     ):
                         raise SourceError("feishu_history_changed")
+                    positions.append(pos)
                     seen[pos] = row
                     if (
                         start_ms <= stamp <= end_ms
@@ -688,9 +694,21 @@ class PlaywrightFeishuPageProtocol:
                     ):
                         done = True
                         break
-                await viewport.evaluate(
-                    "el => { el.scrollTop -= Math.max(1, Math.floor(el.clientHeight * .75)); }"
-                )
+                visible_range = (min(positions), max(positions)) if positions else None
+                if (visible_range is not None and len(seen) == seen_count
+                        and (at_top or visible_range == previous_range)):
+                    stalled += 1
+                else:
+                    stalled = 0
+                if stalled >= 2:
+                    # A sparse or offset window can still contain a verified tail.
+                    done = end_position in seen
+                    break
+                previous_range = visible_range
+                at_top = await viewport.evaluate("""el => {
+                    el.scrollTop -= Math.max(1, Math.floor(el.clientHeight * .75));
+                    return el.scrollTop <= 0;
+                }""")
         finally:
             if await self.probe(page) == "ready":
                 await viewport.evaluate("el => { el.scrollTop = el.scrollHeight; }")

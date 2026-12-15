@@ -522,7 +522,7 @@ def test_settings_rejects_invalid_browser_memory_limit(world, value):
 def test_settings_applies_explicit_browser_memory_limit(world):
     env = world.env | {"FEISHU_MEMORY_LIMIT_BYTES": "1250000000"}
     settings = cli.Settings(world.db, env, world.deployment)
-    assert world.memory_limit_bytes == 800_000_000
+    assert world.memory_limit_bytes == 1_610_612_736
     assert settings.memory_limit_bytes == 1_250_000_000
 
 

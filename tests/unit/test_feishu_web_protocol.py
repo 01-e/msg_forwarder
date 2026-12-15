@@ -35,6 +35,7 @@ from fwd.adapters.senders.feishu_real_ui import (
     PlaywrightFeishuSession,
     PlaywrightFeishuWebUI,
 )
+from fwd.adapters.sources import feishu_web_source
 from fwd.adapters.sources.feishu_web_protocol import PlaywrightFeishuPageProtocol
 from fwd.adapters.sources.feishu_web_source import (
     Edit,
@@ -546,6 +547,56 @@ def ui():
 
 def profile(tmp_path):
     return AccountProfile(user_data_dir=tmp_path / "browser", expected_account_id=ME)
+
+
+@pytest.mark.parametrize("tail_visible", [True, False])
+@pytest.mark.parametrize("scroll_top", [0, 48])
+async def test_sparse_history_at_the_top_requires_a_verified_tail(site, tail_visible, scroll_top):
+    page, _ = site
+    await page.evaluate("""tailVisible => {
+        fixture.insert(0, 5);
+        fixture.insert(0, 9);
+        if (!tailVisible) fixture.rows().lastElementChild.remove();
+    }""", tail_visible)
+    protocol = PlaywrightFeishuPageProtocol()
+    await protocol.open_chat(page, GROUP)
+    viewport = page.locator(SCROLLER)
+    await viewport.evaluate(
+        "(el, top) => Object.defineProperty(el, 'scrollTop', {get: () => top, set: () => {}})",
+        scroll_top,
+    )
+    history = protocol.history(page, start_ms=CREATED, end_ms=CREATED + 10)
+    if tail_visible:
+        assert [row.native_msg_id async for row in history] == [mid(5), mid(9)]
+    else:
+        with pytest.raises(SourceError, match="feishu_history_coverage_unverified"):
+            await anext(history)
+
+
+async def test_console_refresh_closes_its_real_browser_tabs(site, tmp_path, monkeypatch):
+    worker_page, _ = site
+    context = worker_page.context
+    session = SimpleNamespace(
+        start=AsyncMock(), page=AsyncMock(return_value=worker_page),
+        new_page=context.new_page, close=AsyncMock(return_value=True),
+    )
+    pool = feishu_web_source.FeishuBrowserPool(SimpleNamespace(create=lambda _: session))
+    monkeypatch.setattr(feishu_web_source, "_default_pool", pool)
+    worker = feishu_web_source.FeishuBrowserTab(tmp_path)
+    await worker.start(5)
+    await worker.release(5)
+    try:
+        async with feishu_web_source.profile_operation(tmp_path, exclusive=False, timeout=5) as page:
+            assert page is not None
+            await page.set_content('<button onclick="window.open(\'about:blank\')">Open</button>')
+            async with page.expect_popup() as pending:
+                await page.get_by_role("button").click()
+            popup = await pending.value
+            assert len(context.pages) == 3 and not popup.is_closed()
+        assert context.pages == [worker_page]
+        assert page.is_closed() and popup.is_closed()
+    finally:
+        await worker.close(5)
 
 
 async def test_samples_selectors_switch_parse_and_browser_media(site, tmp_path):

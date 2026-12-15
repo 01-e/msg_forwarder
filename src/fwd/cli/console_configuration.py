@@ -7,6 +7,7 @@ import secrets
 import sqlite3
 import subprocess
 import sys
+import time
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import AbstractContextManager, ExitStack, contextmanager
 from dataclasses import dataclass
@@ -27,7 +28,13 @@ from fwd.adapters.config_files import (
 )
 from fwd.adapters.console_snapshot import _redactor, applied_rules
 from fwd.adapters.db.sqlite_repos import SQLiteRepositoryStore
-from fwd.adapters.feishu_dom import DEFAULT_MESSENGER, landed_messenger, native_id
+from fwd.adapters.feishu_dom import (
+    DEFAULT_MESSENGER,
+    GENERIC_ORIGINS,
+    feishu_origin,
+    landed_messenger,
+    native_id,
+)
 from fwd.application.config_service import ConfigError, ConfigService, ConfigSnapshot
 from fwd.cli import console_profiles, feishu_chats
 from fwd.cli.console_env import (
@@ -69,6 +76,7 @@ _PROCESS_SECRET = re.compile(
 class Candidate:
     rules: ConfigService
     requires_restart: bool
+    activate: Callable[[], None] | None = None
 
 
 @dataclass(frozen=True)
@@ -263,6 +271,9 @@ class ConsoleConfiguration:
         build: _Build,
         restart: Callable[[RestartPlan], None] | None = None,
         cold: bool = False,
+        hot_apply: Callable[[Callable[[], int], Callable[[], None] | None], int] | None = None,
+        browser_loop: asyncio.AbstractEventLoop | None = None,
+        recover_profile: Callable[[Path], None] | None = None,
     ) -> None:
         self.origin = origin
         self.token = secrets.token_urlsafe(24)
@@ -276,7 +287,7 @@ class ConsoleConfiguration:
         self._paths: dict[str, Path | None] = {
             "deployment": root / Path(reference)
             if reference and not self._legacy
-            else root / "deployment.yaml" if cold and not reference else None,
+            else root / "deployment.yaml" if (cold or hot_apply) and not reference else None,
             "rules": root / "rules.yaml",
             "env": root / ".env",
         }
@@ -284,15 +295,22 @@ class ConsoleConfiguration:
         self._build = build
         self._restart = restart
         self._cold = cold
+        self._hot_apply = hot_apply
+        self._browser_loop = browser_loop
+        self._recover_profile = recover_profile
+        self._chat_stats: dict[str, dict[str, int]] = {}
         self._docker = overrides.get("FWD_CONSOLE_RESTART_MODE") == "docker"
         self._cold_lock_message = _DOCKER_COLD_LOCK_MESSAGE if self._docker else _COLD_LOCK_MESSAGE
         self._busy = False
         self._restart_error = False
-        self._profile_logins = console_profiles.ProfileLogins(root, self._cold_lease)
+        self._profile_logins = console_profiles.ProfileLogins(root, self._cold_lease, browser_loop)
         self._parser = ConfigService(SQLiteRepositoryStore(db), parse_config_yaml)
 
     def close(self) -> None:
         self._profile_logins.close()
+
+    def cancel_profiles(self) -> None:
+        self._profile_logins.cancel()
 
     def _files(self) -> dict[str, bytes | None]:
         return {
@@ -316,11 +334,11 @@ class ConsoleConfiguration:
         return deployment_document(_text(files["deployment"]) or "{}", path)
 
     def _rules_doc(self, files: Mapping[str, bytes | None]) -> dict[str, Any]:
-        if files["rules"] is None:
-            return {"customers": [], "sources": [], "rules": []}
         rules = _text(files["rules"])
-        self._parser.parse(rules)
         raw = parse_config_yaml(rules)
+        if raw is None:
+            return {"customers": [], "sources": [], "rules": []}
+        self._parser.parse(rules)
         assert isinstance(raw, dict)
         return raw
 
@@ -403,6 +421,7 @@ class ConsoleConfiguration:
         return {
             "token": self.token,
             "mode": "cold" if self._cold else "companion" if self._restart else "standalone",
+            "managed": (self._cold or self._hot_apply is not None) and not self._legacy,
             **({"cold_locked": locked, "cold_lock_hint": self._cold_lock_message} if self._cold else {}),
             "restart_available": self._restart is not None and not self._legacy,
             "restart_error": "Configuration apply failed after shutdown; the preceding engine was restored."
@@ -468,6 +487,9 @@ class ConsoleConfiguration:
 
     @contextmanager
     def _cold_lease(self) -> Iterator[None]:
+        if self._hot_apply is not None:
+            yield
+            return
         with ExitStack() as custody:
             try:
                 custody.enter_context(file_lock(engine_lock(self._db)))
@@ -526,7 +548,10 @@ class ConsoleConfiguration:
             self._root, sources, {path: name for name, path in senders.items()}, owners, active_sources, active_senders,
         )
         return ConfigReply(HTTPStatus.OK, {
-            "profiles": [row for row in profiles if not _contains_secret(row, credentials)],
+            "profiles": [
+                {**row, **self._chat_stats.get(str(row["path"]), {})}
+                for row in profiles if not _contains_secret(row, credentials)
+            ],
             "sender_paths": {name: console_profiles.relative_profile(path, self._root)
                              for name, path in senders.items() if not _contains_secret([name, str(path)], credentials)},
             "home_configured": bool(deployment.get("feishu_home_url") or env.get("FEISHU_WEB_HOME_URL")),
@@ -569,11 +594,18 @@ class ConsoleConfiguration:
                 self._verify(self._files(), files)
                 assert isinstance(customer, str)
                 actual = landed_messenger(actual)
+                prior = console_profiles.verified_profile(directory)
+                if prior and self._hot_apply is not None:
+                    if prior.account is not None and prior.account != account:
+                        raise FieldError("已登记 Profile 的实际登录账号与原账号不一致")
+                    if feishu_origin(prior.home) not in GENERIC_ORIGINS and prior.home != actual:
+                        raise FieldError("重新扫码后的租户入口与已登记入口不一致")
                 self._assign_cold_profile(deployment, rules, directory, customer)["home_url"] = actual
                 accounts = deployment.setdefault("real_accounts", {})
                 sender = next((alias for alias, path in self._sender_profiles(deployment).items()
                                if path == directory.resolve()), None)
-                if sender is not None and account is not None and accounts[sender]["expected_account_id"] != account:
+                if (sender is not None and (account is not None or self._hot_apply is not None)
+                        and accounts[sender]["expected_account_id"] != account):
                     raise FieldError("已登记 Profile 的实际登录账号与原账号不一致")
                 if sender is None and account is not None:
                     alias = name if name not in accounts else name + "-" + secrets.token_hex(6)
@@ -592,11 +624,39 @@ class ConsoleConfiguration:
 
                 def record() -> int:
                     console_profiles.record_login(directory, actual, account)
+                    if self._hot_apply is not None:
+                        try:
+                            return asyncio.run(candidate.rules.apply(rules_text))
+                        except Exception:
+                            if prior is None:
+                                console_profiles.forget_login(directory)
+                            else:
+                                console_profiles.record_login(directory, prior.home, prior.account)
+                            raise
                     return 0
 
-                apply_config_files(updates, record)
+                if self._hot_apply is None:
+                    apply_config_files(updates, record)
+                else:
+                    rules_text = _yaml(rules)
+                    proposed = dict(files)
+                    for key, path in self._paths.items():
+                        for changed, _, content in updates:
+                            if changed == path:
+                                proposed[key] = content
+                    candidate = self._candidate(proposed, rules_text)
+                    def commit() -> int:
+                        return apply_config_files(updates, record)
 
-        job = self._profile_logins.start(name, entry or DEFAULT_MESSENGER, save_profile)
+                    if candidate.requires_restart:
+                        self._hot_apply(commit, candidate.activate)
+                    else:
+                        commit()
+            if self._recover_profile is not None and account is not None:
+                self._recover_profile(directory)
+
+        known = console_profiles.verified_profile(selected)
+        job = self._profile_logins.start(name, entry or (known.home if known else DEFAULT_MESSENGER), save_profile)
         return ConfigReply(HTTPStatus.ACCEPTED, {"job": job, "customer_id": customer})
 
     def _assign_cold_profile(
@@ -783,6 +843,8 @@ class ConsoleConfiguration:
             raise _bad_request()
         profile = (self._root / profile_input).resolve()
         deployment = self._deployment_doc(files)
+        if self._hot_apply is not None and owner is None:
+            raise FieldError("请选择归属客户")
         if owner is not None:
             path = self._paths["deployment"]
             owners = console_profiles.profile_owners(
@@ -805,13 +867,28 @@ class ConsoleConfiguration:
                 home = console_profiles.profile_home(
                     pinned, verified, deployment.get("feishu_home_url") or env.get("FEISHU_WEB_HOME_URL"),
                 )
+
+                def verify_login(actual: str, account: str | None) -> None:
+                    if self._browser_loop is not None and verified is not None:
+                        if account is None or verified == (actual, account):
+                            return
+                        if verified.account is not None and verified.account != account:
+                            raise FieldError("当前飞书登录账号与该 Profile 的已登记账号不一致")
+                    console_profiles.record_login(profile, actual, account)
+
                 try:
-                    chats = asyncio.run(feishu_chats.read_visible(
-                        profile, home,
-                        verified=lambda actual, account: console_profiles.record_login(profile, actual, account),
-                    ))
+                    if self._browser_loop is None:
+                        chats = asyncio.run(feishu_chats.read_visible(
+                            profile, home, verified=verify_login,
+                        ))
+                    else:
+                        chats = asyncio.run_coroutine_threadsafe(
+                            feishu_chats.read_visible(profile, home, verified=verify_login, managed=True),
+                            self._browser_loop,
+                        ).result()
                 except feishu_chats.ProfileLoginRequired:
-                    console_profiles.forget_login(profile)
+                    if self._browser_loop is None:
+                        console_profiles.forget_login(profile)
                     raise FieldError("飞书账号需要登录，请使用配置台的扫码登录") from None
         except ConsoleConfigError as exc:
             if exc.code != "engine_running":
@@ -819,8 +896,11 @@ class ConsoleConfiguration:
             return ConfigReply(HTTPStatus.OK, {
                 "scope": "configured", "accounts": accounts, "chats": self._configured_chats(profile, files),
             })
+        stats = {"refreshed_at_ms": time.time_ns() // 1_000_000, "chat_count": len(chats)}
+        self._chat_stats[console_profiles.relative_profile(profile, self._root)] = stats
         return ConfigReply(HTTPStatus.OK, {
             "scope": "visible", "accounts": accounts,
+            **stats,
             "sender_verified": bool((verified := console_profiles.verified_profile(profile)) and verified.account),
             "chats": [{**chat, "name": redact(chat["name"])} for chat in chats],
         })
@@ -881,7 +961,10 @@ class ConsoleConfiguration:
                 raise FieldError("配置超过 1 MiB")
             candidate = self._candidate(proposed, text)
             self._validate_cold_ownership(old, rules, deployment, owners)
-            version = apply_config_files(updates, lambda: asyncio.run(candidate.rules.apply(text)))
+            def commit() -> int:
+                return apply_config_files(updates, lambda: asyncio.run(candidate.rules.apply(text)))
+
+            version = self._hot_apply(commit, candidate.activate) if self._hot_apply and candidate.requires_restart else commit()
         return ConfigReply(HTTPStatus.OK, {"saved": True, "applied": True, "version": version})
 
     def _save(
@@ -988,7 +1071,7 @@ class ConsoleConfiguration:
             raise _conflict("restart_pending", "A restart is already in progress.")
         try:
             files = self._files()
-            if self._cold:
+            if self._cold or (self._hot_apply is not None and not self._legacy):
                 if path == "/api/config/save-apply":
                     return self._cold_save(body, files)
                 if path == "/api/config/chats":
@@ -1005,7 +1088,11 @@ class ConsoleConfiguration:
                     return ConfigReply(HTTPStatus.OK, self._profile_logins.status(
                         body["job"], cancel=path.endswith("/cancel"),
                     ))
-                raise _bad_request()
+                if self._cold:
+                    if path in {"/api/config/deployment", "/api/config/env"}:
+                        with self._cold_lease():
+                            return self._save(path.rsplit("/", 1)[-1], body, files)
+                    raise _bad_request()
             if path in ("/api/config/save-apply", "/api/config/chats") or path.startswith("/api/config/profile"):
                 raise _bad_request()
             if path == "/api/control/restart":

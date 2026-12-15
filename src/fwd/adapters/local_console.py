@@ -10,6 +10,7 @@ from contextlib import contextmanager
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
+from socketserver import ThreadingMixIn
 from threading import Event, Lock, Thread
 from time import time_ns
 from typing import Protocol, cast
@@ -297,7 +298,7 @@ class _Handler(BaseHTTPRequestHandler):
             self.send_error(HTTPStatus.NOT_FOUND)
 
 
-class _Server(HTTPServer):
+class _Server(ThreadingMixIn, HTTPServer):
     allow_reuse_address = os.name != "nt"
     timeout = 0.15
     request_queue_size = 8
@@ -313,7 +314,7 @@ class _Server(HTTPServer):
         self.assets = assets
         self.stopping = Event()
         self._active_lock = Lock()
-        self._active: socket.socket | None = None
+        self._active: set[socket.socket] = set()
         super().__init__((host, port), _Handler)
 
     def process_request(
@@ -323,16 +324,21 @@ class _Server(HTTPServer):
     ) -> None:
         client = cast(socket.socket, request)
         with self._active_lock:
-            if self.stopping.is_set():
+            if self.stopping.is_set() or len(self._active) >= self.request_queue_size:
                 self.shutdown_request(client)
                 return
-            self._active = client
+            self._active.add(client)
             client.settimeout(1.0)
+        super().process_request(client, client_address)
+
+    def process_request_thread(
+        self, request: socket.socket | tuple[bytes, socket.socket], client_address: tuple[str, int],
+    ) -> None:
         try:
-            super().process_request(request, client_address)
+            super().process_request_thread(request, client_address)
         finally:
             with self._active_lock:
-                self._active = None
+                self._active.discard(cast(socket.socket, request))
 
     def handle_error(
         self,
@@ -352,9 +358,9 @@ class _Server(HTTPServer):
     def stop(self) -> None:
         with self._active_lock:
             self.stopping.set()
-            if self._active is not None:
+            for client in self._active:
                 try:
-                    self._active.shutdown(socket.SHUT_RDWR)
+                    client.shutdown(socket.SHUT_RDWR)
                 except OSError:
                     pass
 

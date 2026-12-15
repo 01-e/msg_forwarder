@@ -13,6 +13,7 @@ import threading
 import time
 import traceback
 from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from functools import wraps
 from importlib import import_module
@@ -40,6 +41,7 @@ if TYPE_CHECKING:
     from playwright.async_api import BrowserContext, ElementHandle, Playwright
 
 _psutil = import_module("psutil")
+DEFAULT_FEISHU_MEMORY_LIMIT_BYTES = 1_610_612_736
 _HOUR_MS = 3_600_000
 _MEMORY_WARMUP_S = 90.0
 _MEMORY_ROTATION_COOLDOWN_S = 300.0
@@ -488,7 +490,7 @@ class _BrowserGeneration(_Private):
 
     async def wait_for_rotation(self) -> None:
         reason = await asyncio.shield(self.retired)
-        if reason != "memory_restart":
+        if reason not in {"memory_restart", "profile_maintenance"}:
             raise _Fault(reason)
 
     async def page(self) -> Page:
@@ -517,6 +519,9 @@ class _BrowserProfile(_Private):
         # runs outside this lock and each observer owns its own page.
         self.navigation = asyncio.Lock()
         self.sending = asyncio.Lock()
+        self.operator = asyncio.Lock()
+        self.available = asyncio.Event()
+        self.available.set()
         self.generation: _BrowserGeneration | None = None
         self.start_failure: tuple[int, str] = (0, "")
         self.isolated = False
@@ -525,7 +530,10 @@ class _BrowserProfile(_Private):
     async def acquire(self, timeout: float) -> _BrowserGeneration:
         revision = self.start_failure[0]
         while True:
+            await self.available.wait()
             async with self.lock:
+                if not self.available.is_set():
+                    continue
                 if self.isolated:
                     raise _Fault("browser_exit_unconfirmed")
                 if self.start_failure[0] != revision:
@@ -607,6 +615,72 @@ class FeishuBrowserPool(_Private):
 
 
 _default_pool = FeishuBrowserPool()
+
+
+async def wait_for_profile(directory: Path) -> None:
+    profile = _default_pool._entries.get(directory.resolve())
+    if profile is not None:
+        await profile.available.wait()
+
+
+@asynccontextmanager
+async def profile_operation(
+    directory: Path, *, exclusive: bool, timeout: float = 30,
+) -> AsyncIterator[Page | None]:
+    """Coordinate a console operation with the collector and sender profile leases."""
+    profile = _default_pool.attach(directory)
+    try:
+        async with profile.operator:
+            if exclusive:
+                try:
+                    async with profile.lock:
+                        profile.available.clear()
+                        current = profile.generation
+                        if current is not None:
+                            current.retire("profile_maintenance")
+                            if not current.leases:
+                                await _finish(profile._shutdown(current, timeout))
+                    if current is not None:
+                        async with asyncio.timeout(timeout):
+                            await current.closed.wait()
+                    if profile.isolated:
+                        raise SourceError("browser_exit_unconfirmed")
+                    yield None
+                finally:
+                    profile.available.set()
+            else:
+                while True:
+                    current = await profile.acquire(timeout)
+                    page = None
+                    popups: list[Page] = []
+
+                    def remember_popup(popup: Page) -> None:
+                        popups.append(popup)
+
+                    async def open_page() -> None:
+                        nonlocal page
+                        page = await current.page()
+                        page.on("popup", remember_popup)
+
+                    async def close_pages() -> None:
+                        tabs = (*popups, page) if page is not None else tuple(popups)
+                        async with asyncio.timeout(timeout):
+                            await asyncio.gather(*(tab.close() for tab in tabs if not tab.is_closed()))
+
+                    try:
+                        async with profile.navigation:
+                            if not current.retired.done():
+                                await _finish(open_page())
+                        if page is not None:
+                            yield page
+                            return
+                    finally:
+                        try:
+                            await _finish(close_pages())
+                        finally:
+                            await _finish(profile.release(current, timeout))
+    finally:
+        await _finish(_default_pool.detach(profile, timeout))
 
 
 class FeishuBrowserTab:
@@ -809,7 +883,7 @@ class FeishuWebSource(_Private):
         own_account_ids: frozenset[str] = frozenset(),
         memory: ContextMemoryProbe | None = None,
         media_origins: tuple[str, ...] = (),
-        memory_limit_bytes: int = 800_000_000,
+        memory_limit_bytes: int = DEFAULT_FEISHU_MEMORY_LIMIT_BYTES,
         memory_check_s: float = 30.0,
         poll_interval_s: float = 0.5,
         timeout_s: float = 30.0,
@@ -1098,16 +1172,29 @@ class FeishuWebSource(_Private):
                 self._skipped = state.skipped
                 if state.offline_since_ms is not None:
                     self._offline = state.offline_since_ms
-                if self._offline is not None:
-                    await self._recover(
-                        page, state.last_watermark_ms, recovered, self._offline
+                try:
+                    if self._offline is not None:
+                        await self._recover(page, state.last_watermark_ms, recovered, self._offline)
+                    elif self._rotation_at is not None:
+                        # A planned rotation preserves the last confirmed watermark.
+                        await self._recover(page, state.last_watermark_ms or self._rotation_at, recovered, None)
+                except SourceError as exc:
+                    if str(exc) != "feishu_history_coverage_unverified":
+                        raise
+                    structlog.get_logger().warning(
+                        "Feishu history coverage unverified; rebuilding live baseline",
+                        source_id=self._channel.source_id,
+                        reason="feishu_history_coverage_unverified",
                     )
-                elif self._rotation_at is not None:
-                    # Recover the planned blind interval without starting an outage
-                    # clock or classifying it as skipped downtime.
-                    await self._recover(
-                        page, state.last_watermark_ms or self._rotation_at, recovered, None
-                    )
+                    previous = observer
+                    async with asyncio.timeout(self._timeout):
+                        observer = await self._parser.observe(page)
+                        try:
+                            buffered = await previous.poll()
+                        finally:
+                            await previous.close()
+                    for event in buffered:
+                        await self._handoff(page, event)
                 await asyncio.sleep(0)
                 for watch in reversed(watches):
                     if watch.done():

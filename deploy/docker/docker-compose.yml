@@ -1,6 +1,14 @@
 name: ${CLIENT_NAME:-fwd-client}
 
 services:
+  init-runtime:
+    image: ${FWD_IMAGE:-msg-forwarder:local}
+    user: "0:0"
+    working_dir: /app
+    network_mode: none
+    command: ["bash", "/app/scripts/deploy.sh", "--init-runtime", "/app", "/srv/fwd_runtime"]
+    volumes:
+      - "${FWD_RUNTIME_DIR:-./runtime}:/srv/fwd_runtime"
   fwd:
     image: ${FWD_IMAGE:-msg-forwarder:local}
     init: true
@@ -8,6 +16,9 @@ services:
     restart: unless-stopped
     stop_grace_period: 60s
     mem_limit: ${FWD_MEM_LIMIT:-2560m}
+    depends_on:
+      init-runtime:
+        condition: service_completed_successfully
     ports:
       - "127.0.0.1:${FWD_HOST_PORT:-8765}:8765"
     volumes:

@@ -80,4 +80,4 @@ WORKDIR /srv/fwd_runtime/config
 USER fwd:fwd
 EXPOSE 8765
 ENTRYPOINT ["/bin/sh", "-c", "umask 077; exec \"$@\"", "fwd"]
-CMD ["python", "-m", "fwd.cli.main", "run", "--console"]
+CMD ["bash", "-c", "bash /app/scripts/deploy.sh --init-config /app /srv/fwd_runtime/config && exec python -m fwd.cli.main run --console"]

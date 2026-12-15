@@ -6,6 +6,7 @@ from importlib import import_module
 from pathlib import Path
 
 from playwright.async_api import Error as PlaywrightError
+from playwright.async_api import Page
 
 from fwd.adapters.config_files import LockUnavailable, file_lock
 from fwd.adapters.feishu_dom import MESSENGER, feishu_origin
@@ -13,7 +14,11 @@ from fwd.adapters.sources.feishu_web_protocol import (
     PlaywrightFeishuPageProtocol,
     VisibleChat,
 )
-from fwd.adapters.sources.feishu_web_source import PlaywrightSession, SourceError
+from fwd.adapters.sources.feishu_web_source import (
+    PlaywrightSession,
+    SourceError,
+    profile_operation,
+)
 from fwd.application.config_service import ConfigError
 from fwd.cli.feishu_login import messenger_account
 
@@ -24,9 +29,9 @@ class ProfileLoginRequired(ConfigError):
     """The trusted Feishu page is showing a login screen."""
 
 
-def profile_busy(directory: Path) -> bool:
+def profile_busy(directory: Path, *, check_marker: bool = True) -> bool:
     singleton = directory / "SingletonLock"
-    if singleton.is_symlink() or singleton.exists():
+    if check_marker and (singleton.is_symlink() or singleton.exists()):
         return True
     psutil = import_module("psutil")
     for process in psutil.process_iter(["cmdline"], ad_value=None):
@@ -43,11 +48,12 @@ def profile_busy(directory: Path) -> bool:
 
 async def read_visible(
     profile: Path, home: str | None, *, verified: Callable[[str, str | None], None] | None = None,
+    managed: bool = False,
 ) -> list[VisibleChat]:
     directory = profile.resolve()
     if not directory.is_dir():
         raise ConfigError("找不到已登录的 Chromium Profile 目录")
-    if await asyncio.to_thread(profile_busy, directory):
+    if not managed and await asyncio.to_thread(profile_busy, directory):
         raise ConfigError(_BUSY)
     if not home:
         raise ConfigError("请先配置 FEISHU_WEB_HOME_URL")
@@ -55,24 +61,30 @@ async def read_visible(
         protocol = PlaywrightFeishuPageProtocol(home)
     except ValueError:
         raise ConfigError("飞书消息页入口格式不正确") from None
-    session = PlaywrightSession(directory)
+    async def scan(page: Page) -> list[VisibleChat]:
+        chats = await protocol.list_visible_chats(page)
+        if verified is not None:
+            actual = feishu_origin(page.url) + MESSENGER
+            try:
+                account = await messenger_account(page, actual)
+            except (ValueError, PlaywrightError):
+                account = None
+            verified(actual, account)
+        return chats
+
     try:
+        if managed:
+            async with asyncio.timeout(90), profile_operation(directory, exclusive=False) as page:
+                assert page is not None
+                return await scan(page)
         with file_lock(directory / ".fwd-chat-list.lock"):
             if await asyncio.to_thread(profile_busy, directory):
                 raise ConfigError(_BUSY)
+            session = PlaywrightSession(directory)
             try:
                 async with asyncio.timeout(60):
                     await session.start()
-                    page = await session.page()
-                    chats = await protocol.list_visible_chats(page)
-                    if verified is not None:
-                        actual = feishu_origin(page.url) + MESSENGER
-                        try:
-                            account = await messenger_account(page, actual)
-                        except (ValueError, PlaywrightError):
-                            account = None
-                        verified(actual, account)
-                    return chats
+                    return await scan(await session.page())
             finally:
                 async with asyncio.timeout(30):
                     if not await session.close():
@@ -86,6 +98,6 @@ async def read_visible(
     except TimeoutError:
         raise ConfigError("读取飞书会话超时，请检查本机网络和浏览器状态") from None
     except Exception:
-        if await asyncio.to_thread(profile_busy, directory):
+        if not managed and await asyncio.to_thread(profile_busy, directory):
             raise ConfigError(_BUSY) from None
         raise

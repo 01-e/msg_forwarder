@@ -155,6 +155,7 @@ class Dispatcher:
         self._started = monotonic()
         self._last_send: dict[_Lane, float] = {}
         self._workers: dict[_Lane, asyncio.Task[None]] = {}
+        self._draining = False
 
     async def _schedule(self) -> None:
         for key, worker in tuple(self._workers.items()):
@@ -186,6 +187,7 @@ class Dispatcher:
         """Discover new work while other accounts are waiting or sending."""
         if poll_interval <= 0:
             raise ValueError("poll_interval must be positive")
+        self._draining = False
         try:
             while True:
                 # Finish opening/closing the current store transaction on shutdown.
@@ -196,6 +198,7 @@ class Dispatcher:
                     await scan
                 await self._sleep(poll_interval)
         finally:
+            self._draining = True
             await asyncio.gather(*self._workers.values())
 
     async def _prepare(self, key: _Lane, task_id: int) -> _Attempt | float | None:
@@ -267,9 +270,13 @@ class Dispatcher:
 
     async def _consume(self, key: _Lane, ids: Sequence[int]) -> None:
         for task_id in ids:
+            if self._draining:
+                return
             work = await self._prepare(key, task_id)
             while isinstance(work, float):
                 await self._sleep(work)
+                if self._draining:
+                    return
                 work = await self._prepare(key, task_id)
             if work is not None:
                 await self._deliver(key, work)

@@ -632,7 +632,7 @@ async def test_tamper_and_history(w):
 
 @pytest.mark.parametrize("delta,opens", [(-1, 1), (0, 1), (1, 2)])
 async def test_rss_boundary(w, delta, opens):
-    w.rss = 800_000_000 + delta
+    w.rss = 1_610_612_736 + delta
     await w.sender.send(A, message())
     assert w.a.events.count("launch") == opens and len(w.samples) == 2
     if delta > 0:
@@ -647,7 +647,7 @@ async def test_rss_boundary(w, delta, opens):
 @pytest.mark.parametrize("background", [False, True])
 async def test_idle_restart(w, background):
     assert await w.sender.check_account_online("a")
-    w.rss = 800_000_001
+    w.rss = 1_610_612_737
     reopened = asyncio.Event()
 
     async def observe(step):
@@ -668,7 +668,7 @@ async def test_busy_recycle_and_isolation(w):
 
     async def busy(step):
         if step == "wait:ack/1":
-            w.rss = 800_000_001
+            w.rss = 1_610_612_737
             await w.sender.run_idle_memory_check()
             w.rss = 0
             assert "close" not in w.a.events
@@ -684,7 +684,7 @@ async def test_busy_recycle_and_isolation(w):
 
 
 async def test_reopen_failure_and_cancelled_partial_start(w):
-    w.rss = 800_000_001
+    w.rss = 1_610_612_737
 
     async def fail_reopen(step):
         if step == "page" and "close" in w.a.events:
@@ -712,7 +712,7 @@ async def test_probe_failure_redaction(w, capsys, caplog):
     logs = capsys.readouterr().out + caplog.text
     assert "memory sample unavailable" in logs
     assert all(s not in logs for s in (BODY, BASE, DIRTY, str(w.root)))
-    w.rss = 800_000_001
+    w.rss = 1_610_612_737
     await w.sender.run_idle_memory_check()
     assert w.a.events.count("launch") == 2
 
@@ -1147,7 +1147,7 @@ async def test_after_last_remote_confirmation(w, cancel):
             if cancel:
                 raise asyncio.CancelledError
             w.a.flags.add("login")
-            return 800_000_001
+            return 1_610_612_737
         return 0
 
     sender = w.make(memory_probe=SimpleNamespace(rss=after_ack))
