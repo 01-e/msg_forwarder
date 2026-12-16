@@ -105,4 +105,4 @@ FA-T0 提交后等待人工确认，再进入契约和实现任务。以下任�
 | FA-T6 回环服务 | `src/fwd/adapters/local_console.py`、`src/fwd/cli/fleet_admin.py`、`tests/integration/test_fleet_admin.py` | FA-01、FA-02、FA-07。复用回环校验，验证 Host、端口、Origin、Referer、跨站标记、令牌、配置版本、路由隔离及原总台兼容性。 |
 | FA-T7 网页 | `src/fwd/adapters/fleet_admin.{html,css,js}` | FA-02 至 FA-06。用模拟数据检查空列表、异常和多客户卡片，逐项走通开户、镜像设置、跳转、启停、更新与删除确认。 |
 | FA-T8 双平台入口 | `start_fleet_admin.bat`、`scripts/start_fleet_admin.sh`、`tests/integration/test_fleet_launch.py` | FA-01、FA-07。检查工作目录、带空格路径、依赖缺失、端口冲突、重复启动、后台日志和失败退出。 |
-| FA-T9 验证与交付 | `tests/e2e/test_fleet_admin.py`、`deploy/docker/README.md` | FA-01 至 FA-07。自动化验证两个隔离客户的完整流程，交付《咸鱼客户 3 步开户操作说明》。分别记录 Windows Docker Desktop 和 Ubuntu 的临时实例实测，核对挂载权限、重启后配置留存、升级与下线。未实测项明确标记，提交差异供人工验收。 |
+| FA-T9 验证与交付 | `tests/e2e/test_fleet_admin_e2e.py`、`deploy/docker/README.md` | FA-01 至 FA-07。自动化验证两个隔离客户的完整流程，交付《咸鱼客户 3 步开户操作说明》。分别记录 Windows Docker Desktop 和 Ubuntu 的临时实例实测，核对挂载权限、重启后配置留存、升级与下线。未实测项明确标记，提交差异供人工验收。 |
