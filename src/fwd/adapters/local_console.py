@@ -7,6 +7,7 @@ import re
 import socket
 from collections.abc import Iterator
 from contextlib import contextmanager
+from dataclasses import dataclass
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
@@ -73,6 +74,12 @@ class ConfigEditor(Protocol):
     def post(self, path: str, body: dict[str, object]) -> ConfigReply: ...
 
 
+@dataclass(frozen=True)
+class FleetRoutes:
+    configuration: ConfigEditor
+    post_routes: frozenset[str]
+
+
 def _json_object(items: list[tuple[str, object]]) -> dict[str, object]:
     values = dict(items)
     if len(items) != len(values):
@@ -124,13 +131,16 @@ class _Handler(BaseHTTPRequestHandler):
     def parse_request(self) -> bool:
         if not super().parse_request():
             return False
-        editor = cast(_Server, self.server).snapshot.configuration
+        view = cast(_Server, self.server).snapshot
+        editor = view.configuration
+        fleet = isinstance(view, FleetRoutes)
+        routes = view.post_routes if isinstance(view, FleetRoutes) else _POST_ROUTES
         if self.command != "GET" and (
-            self.command != "POST" or self.path not in _POST_ROUTES or editor is None
+            self.command != "POST" or self.path not in routes or editor is None
         ):
             self.send_error(HTTPStatus.METHOD_NOT_ALLOWED)
             return False
-        configuration_route = self.command == "POST" or self.path == "/api/config"
+        configuration_route = fleet or self.command == "POST" or self.path == "/api/config"
         hosts = self.headers.get_all("Host", [])
         origins = self.headers.get_all("Origin", [])
         authority = _LOOPBACK_AUTHORITY.fullmatch(hosts[0]) if len(hosts) == 1 else None
@@ -138,7 +148,7 @@ class _Handler(BaseHTTPRequestHandler):
             authority is None
             or (authority[1] is not None and int(authority[1]) > 65535)
             or (origins and origins != [f"http://{hosts[0]}"])
-            or self.headers.get("Sec-Fetch-Site") == "cross-site"
+            or "cross-site" in self.headers.get_all("Sec-Fetch-Site", [])
         ):
             if configuration_route:
                 self._json(
@@ -158,7 +168,8 @@ class _Handler(BaseHTTPRequestHandler):
                 referers = self.headers.get_all("Referer", [])
                 # The container sees its internal port, while the browser uses the published port.
                 valid_origin = (
-                    listener.hostname == WILDCARD_HOST or int(authority[1] or 80) == listener.port
+                    (not fleet and listener.hostname == WILDCARD_HOST)
+                    or int(authority[1] or 80) == listener.port
                 ) and (
                     not referers
                     or len(referers) == 1 and self._origin(referers[0]) == request_origin
@@ -270,9 +281,11 @@ class _Handler(BaseHTTPRequestHandler):
             self.send_error(HTTPStatus.NOT_FOUND)
             return
         server = cast(_Server, self.server)
-        if request.path == "/api/config" and server.snapshot.configuration is not None:
+        view = server.snapshot
+        route = "/api/fleet" if isinstance(view, FleetRoutes) else "/api/config"
+        if request.path == route and view.configuration is not None:
             try:
-                self._json(HTTPStatus.OK, server.snapshot.configuration.get_config())
+                self._json(HTTPStatus.OK, view.configuration.get_config())
             except ConsoleConfigError as error:
                 self._config_response(error)
             except Exception:
@@ -280,9 +293,9 @@ class _Handler(BaseHTTPRequestHandler):
                     HTTPStatus.SERVICE_UNAVAILABLE,
                     {"code": "unavailable", "error": "Configuration unavailable"},
                 )
-        elif request.path == "/api/snapshot":
+        elif request.path == "/api/snapshot" and not isinstance(view, FleetRoutes):
             try:
-                payload = server.snapshot.read(
+                payload = view.read(
                     now_ms=time_ns() // 1_000_000,
                     stopped=server.stopping.is_set,
                 )
@@ -307,7 +320,7 @@ class _Server(ThreadingMixIn, HTTPServer):
         self,
         host: str,
         port: int,
-        snapshot: ConsoleSnapshot,
+        snapshot: ConsoleSnapshot | FleetRoutes,
         assets: dict[str, tuple[str, bytes]],
     ) -> None:
         self.snapshot = snapshot
@@ -367,12 +380,15 @@ class _Server(ThreadingMixIn, HTTPServer):
 
 @contextmanager
 def start_console(
-    host: str, port: int, snapshot: ConsoleSnapshot, *, allow_wildcard: bool = False
+    host: str, port: int, snapshot: ConsoleSnapshot | FleetRoutes, *, allow_wildcard: bool = False
 ) -> Iterator[Thread]:
-    validate_address(host, port, allow_wildcard=allow_wildcard)
+    fleet = isinstance(snapshot, FleetRoutes)
+    validate_address(host, port, allow_wildcard=allow_wildcard and not fleet)
     root = Path(__file__).parent
     assets = {
-        url: (content_type, root.joinpath(filename).read_bytes())
+        url: (content_type, root.joinpath(
+            filename.replace("local_console", "fleet_admin") if fleet else filename
+        ).read_bytes())
         for url, (filename, content_type) in _ASSETS.items()
     }
     with _Server(host, port, snapshot, assets) as server:
