@@ -111,3 +111,7 @@ const sourceCreatedMs = message.getCreateTime()
 | 虚拟列表 | 同会话滚动前后，重叠消息的实体 `position` 保留，滚出视窗可卸载旧行。底部最后一个已加载实体的位置与会话模型的 `lastVisibleMessagePosition` 相等。延迟重定位会改变滚动偏移。 |
 
 发送可用客户端 `cid` 关联临时与稳定行，编辑可按原稳定 ID 核验版本推进。服务器端持久化与跨构建稳定性未验证。本次只保留相对耗时和匿名化字段形态。
+
+## 2026-12-17 隔离副本侧栏实采（仅保留结构）
+
+以只读挂载的 Profile 复制到临时内存目录，打开已登记消息入口，未点击会话、发送或退出登录。侧栏 .scroller.feed-main-list.a11y_feed_main_list.lark_feedMainList 高 660，内容高 1622，单行约 62，挂载数量随渲染变化（13、21）。[data-feed-id] .a11y_feed_card_item 的 React 上溯 4 层 value.feedId 与容器一致。卡片 .avatarWithBadge 上溯 5 层 preview.id 同值，preview.name 为标题，不读摘要。preview.chatType 为 2 的群观察到 chatMode 1 和 3 两种模式，1 的单聊包含 isBot 为 true 的「机器人」。另有 isBot 为 false 的助手，标题含「助手」且 .ud__tag__content 标记「官方」。其他实测字段有 isAgentBot、isNexusAgentBot。助手卡片有 [data-icon=EditContinueOutlined] 和 preview.parsedDraft 字段。判型只作显示，不作为发送依据。
