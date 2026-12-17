@@ -303,3 +303,40 @@ def test_owner_inference_claim_and_cross_customer_validation(tmp_path):
         assert (tmp_path / "rules.yaml").read_bytes() == before
     finally:
         config.close()
+
+
+def test_companion_first_scan_persists_implicit_owner_and_relogin_reuses_profile(tmp_path, monkeypatch):
+    root = tmp_path / "config"
+    root.mkdir()
+    (root / "deployment.yaml").write_text("{}\n", encoding="utf-8")
+    (root / ".env").write_text("FWD_DEPLOYMENT=deployment.yaml\n", encoding="utf-8")
+    config = editor(root)
+    config._hot_apply = lambda commit, _: commit()
+    entries = []
+
+    async def login(directory, home, publish):
+        entries.append((directory, home))
+        publish(PNG)
+        return HOME, ACCOUNT
+
+    monkeypatch.setattr(feishu_login, "login_web", login)
+    monkeypatch.setattr(feishu_chats, "profile_busy", lambda _: False)
+    try:
+        assert get(config)["single_customer"] == ""
+        status, first = request(config, "profile-login", {})
+        assert status == 202
+        wait_for(config, first["job"], "succeeded")
+        owner = first["customer_id"]
+        assert get(config)["single_customer"] == owner
+        directory, initial = entries[0]
+        assert initial == "https://www.feishu.cn/next/messenger/"
+        assert directory.parent == tmp_path / "profiles" and directory.name.startswith("feishu_")
+        status, second = request(config, "profile-login", {"relogin": directory.name})
+        assert status == 202 and second["customer_id"] == owner
+        wait_for(config, second["job"], "succeeded")
+        assert entries[1] == (directory, HOME)
+        assert [row["customer_id"] for row in get(config)["rules"]["data"]["customers"]] == [owner]
+        profiles = request(config, "profiles", {})[1]["profiles"]
+        assert len(profiles) == 1 and profiles[0]["logged_in"] and profiles[0]["customer_id"] == owner
+    finally:
+        config.close()
