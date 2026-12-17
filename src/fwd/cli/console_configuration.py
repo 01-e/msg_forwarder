@@ -1107,8 +1107,17 @@ class ConsoleConfiguration:
         if self._busy:
             raise _conflict("restart_pending", "A restart is already in progress.")
         try:
+            managed = self._cold or (self._hot_apply is not None and not self._legacy)
+            # Polling in-memory jobs must not hold Windows read handles while
+            # the login worker atomically replaces the deployment and rules.
+            if managed and path in {"/api/config/profile-login/status", "/api/config/profile-login/cancel"}:
+                if set(body) != {"job"} or not isinstance(body["job"], str):
+                    raise _bad_request()
+                return ConfigReply(HTTPStatus.OK, self._profile_logins.status(
+                    body["job"], cancel=path.endswith("/cancel"),
+                ))
             files = self._files()
-            if self._cold or (self._hot_apply is not None and not self._legacy):
+            if managed:
                 if path == "/api/config/save-apply":
                     return self._cold_save(body, files)
                 if path == "/api/config/chats":
@@ -1119,12 +1128,6 @@ class ConsoleConfiguration:
                     return self._cold_login(body, files)
                 if path == "/api/config/profile-claim":
                     return self._cold_claim(body, files)
-                if path in {"/api/config/profile-login/status", "/api/config/profile-login/cancel"}:
-                    if set(body) != {"job"} or not isinstance(body["job"], str):
-                        raise _bad_request()
-                    return ConfigReply(HTTPStatus.OK, self._profile_logins.status(
-                        body["job"], cancel=path.endswith("/cancel"),
-                    ))
                 if self._cold:
                     if path in {"/api/config/deployment", "/api/config/env"}:
                         with self._cold_lease():

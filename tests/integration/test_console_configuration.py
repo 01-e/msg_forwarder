@@ -1317,3 +1317,13 @@ def test_automatic_login_uses_only_business_owner_or_first_success(folder, monke
     assert login({})[1]["customer_id"].startswith("customer_")
     assert started[1][0] != started[0][0]
     assert not path.exists()  # Cancelled login creates no customer.
+
+
+@pytest.mark.parametrize("action", ["status", "cancel"])
+def test_qr_job_poll_does_not_open_files_during_login_commit(folder, monkeypatch, action):
+    configuration = editor(folder, cold=True)
+    path = "/api/config/profile-login/" + action
+    monkeypatch.setattr(configuration, "_files", lambda: pytest.fail("configuration read during login commit"))
+    assert send(configuration, "POST", path, {"job": "missing"})[0] == 403
+    assert send(configuration, "POST", path, {}, token=configuration.token)[0] == 400
+    assert send(configuration, "POST", path, {"job": "missing"}, token=configuration.token)[0] == 404
