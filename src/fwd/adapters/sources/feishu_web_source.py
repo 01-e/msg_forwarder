@@ -703,19 +703,24 @@ class FeishuBrowserTab:
         await profile.sending.acquire()
         try:
             current = await profile.acquire(timeout)
+            # A recovering source may navigate the shared app and invalidate an
+            # in-flight editor. Serialize opening pages with the entire send,
+            # while leaving live observation on established tabs independent.
+            try:
+                await profile.navigation.acquire()
+            except BaseException:
+                await _finish(profile.release(current, timeout))
+                raise
         except BaseException:
             profile.sending.release()
             raise
         self.current = current
         try:
             if self.generation is not current or self.page is None or self.page.is_closed():
-                # A source recovering from a redirect may adopt a newly opened
-                # page. Do not create a sender page during that discovery.
-                async with profile.navigation:
-                    if current.retired.done():
-                        raise SourceError("browser generation retired")
-                    self.page = await current.page()
-                    self.generation = current
+                if current.retired.done():
+                    raise SourceError("browser generation retired")
+                self.page = await current.page()
+                self.generation = current
             return self.page
         except Exception:
             current.retire("session_interrupted")
@@ -730,6 +735,7 @@ class FeishuBrowserTab:
         if profile is None or current is None:
             return
         self.current = None
+        profile.navigation.release()
         try:
             await _finish(profile.release(current, timeout))
         finally:
@@ -1209,7 +1215,13 @@ class FeishuWebSource(_Private):
             await self._stream(page, observer, watches)
         except Exception as exc:
             reason = str(exc) if isinstance(exc, _Fault) else _diagnose(exc)[0]
-            if current.leases == 1 or self._page is not None or reason == "login_required":
+            # A navigation destroys this document's JSHandle, not the browser.
+            # Close only this tab and let _listen recover from the saved watermark.
+            page_reload = (
+                self._page is not None and isinstance(exc, PlaywrightError)
+                and "Execution context was destroyed" in str(exc)
+            )
+            if not page_reload and (current.leases == 1 or self._page is not None or reason == "login_required"):
                 current.retire(reason)
             raise
         finally:

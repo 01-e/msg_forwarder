@@ -1734,3 +1734,32 @@ async def test_real_services_format_filter_edit_recall_and_media(rig, tmp_path, 
             await src.stop()
             assert not client.is_closed
     assert not list(tmp_path.iterdir())
+
+
+async def test_live_page_navigation_keeps_sender_and_recovers_after_assistant_reply(rig, tmp_path, monkeypatch):
+    pool = shared_pool(rig)
+    monkeypatch.setattr(web, "_default_pool", pool)
+    source = await rig.start(sessions=None, pool=pool, own_account_ids=frozenset({"own"}))
+    original = source._page
+    sender = web.FeishuBrowserTab(tmp_path / "profile")
+    try:
+        target = await sender.start(2)
+        await rig.parser.feed(row("before"))
+        observer = rig.parser.edges[0]
+        observer.poll = AsyncMock(side_effect=async_api.Error(
+            "JSHandle.evaluate: Execution context was destroyed, most likely because of a navigation"
+        ))
+        await until(lambda: RECONNECT in rig.statuses)
+        original.close.assert_awaited_once()
+        assert len(rig.parser.edges) == 1 and not target.close.called
+        await sender.release(2)
+        await until(lambda: rig.statuses == [ONLINE, RECONNECT, ONLINE])
+        assert source._page is not original and rig.parser.requests
+        assert await sender.start(2) is target
+        await rig.parser.feed(row("own", sender_id="own"), row("after"))
+        assert [call.args[0].native_msg_id for call in rig.callbacks.on_message.await_args_list] == [
+            "before", "after",
+        ]
+        assert len(rig.sessions) == 1 and not rig.sessions[0].close.called
+    finally:
+        await sender.close(2)
