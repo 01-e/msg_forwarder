@@ -519,8 +519,9 @@ const coldDraft = () => configState.drafts.rules;
 const deployment = () => configState.model.deployment.data || {};
 const coldEditable = () => Boolean(inColdMode() && configState.model.rules.editable &&
   !configState.model.cold_locked && !configState.busy && !chatPicker.loading);
+const singleInstance = () => typeof configState.model?.single_customer === "string";
 const canSaveCold = () => coldEditable() &&
-  (configState.dirty.has("rules") || coldDraft().rules?.length === 0);
+  (configState.dirty.has("rules") || (!singleInstance() && coldDraft().rules?.length === 0));
 const isEnabled = row => Boolean(row && row.status !== "DISABLED");
 
 function rememberChatNames(chats) {
@@ -566,7 +567,6 @@ function customerOptions(customers) {
   return customers.map(row => [row.customer_id, row.customer_name + (isEnabled(row) ? "" : " · 已停用")]);
 }
 
-const singleInstance = () => typeof configState.model?.single_customer === "string";
 const accountLabel = name => singleInstance() && /^feishu_[a-f0-9]{24}$/.test(name)
   ? "飞书账号 " + name.slice(-5) : name;
 const typedChatLabel = chat => {
@@ -838,8 +838,10 @@ function updateFlow(dirty) {
       ready && hasLines ? "good" : "neutral");
     create.disabled ||= !ready;
     byId("apply-progress").textContent = dirty ? "点击保存后立即生效" : hasLines ? "已保存" : "配置线路后保存";
-    byId("line-step").append(create);
-    byId("apply-actions").append(byId("cold-dirty"), save);
+    if (create.parentElement !== byId("line-step")) {
+      byId("line-step").append(create);
+      byId("apply-actions").append(byId("cold-dirty"), save);
+    }
   } else if (save.parentElement !== byId("line-toolbar")) {
     byId("line-toolbar").append(create, save);
     byId("line-step").after(byId("cold-dirty"));

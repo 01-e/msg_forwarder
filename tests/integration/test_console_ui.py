@@ -913,6 +913,7 @@ def test_running_console_starts_empty_and_hot_applies_first_configuration(tmp_pa
         expect(page.locator("#customer-new")).to_be_hidden()
         expect(page.locator("#cold-new")).to_be_disabled()
         expect(page.locator("#line-progress")).to_have_text("请先扫码登录")
+        expect(page.locator("#apply-step #cold-save")).to_be_disabled()
         page.route("**/api/config/profile-login", lambda route: route.fulfill(status=400, json={"error": "offline"}))
         with page.expect_request("**/api/config/profile-login") as request:
             page.locator("#cold-login").click()
@@ -964,9 +965,29 @@ def test_running_console_account_refresh_reports_count_and_searches_conversation
         expect(page.locator("#wizard-back")).to_be_hidden()
         expect(page.locator("#wizard-steps [aria-current]")).to_have_text("从哪收")
         page.locator("#wizard-close").click()
-        page.on("dialog", lambda dialog: dialog.accept())
         page.locator(".cold-line-actions").get_by_role("button", name="删除").click()
         expect(page.locator("#apply-step #cold-dirty")).to_be_visible()
         page.locator("#apply-step #cold-save").click()
         expect(page.locator("#config-toast")).to_contain_text("规则库版本")
         expect(page.locator("#cold-dirty")).to_be_hidden()
+        expect(page.locator("#apply-step #cold-save")).to_be_disabled()
+
+
+def test_companion_preserves_explicit_management_for_multiple_owners(tmp_path, port, page):
+    # Profile discovery also scans the config directory's siblings.
+    tmp_path = tmp_path / "config"
+    tmp_path.mkdir()
+    seed_rules(tmp_path)
+    rules = yaml.safe_load((tmp_path / "rules.yaml").read_bytes())
+    rules["customers"].append({"customer_id": "other", "customer_name": "第二客户", "status": "ENABLED"})
+    (tmp_path / "rules.yaml").write_text(yaml.safe_dump(rules), encoding="utf-8")
+    deployment = yaml.safe_load((tmp_path / "deployment.yaml").read_bytes())
+    deployment["feishu_profiles"] = {"other": {"customer_id": "other", "user_data_dir": "other"}}
+    (tmp_path / "deployment.yaml").write_text(yaml.safe_dump(deployment), encoding="utf-8")
+    with serve(tmp_path, port, companion=True) as (url, _):
+        page.goto(url)
+        expect(page.locator("#customer-new")).to_be_enabled()
+        expect(page.locator("#customer-profiles h3")).to_have_text(["Fixture", "第二客户"])
+        page.locator("#cold-login").click()
+        expect(page.locator("#profile-login-customer")).to_be_visible()
+        expect(page.locator("#profile-login-name")).to_be_visible()
