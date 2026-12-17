@@ -36,7 +36,7 @@ def _conflict() -> ConsoleConfigError:
 
 def _bad() -> ConsoleConfigError:
     return ConsoleConfigError(
-        HTTPStatus.BAD_REQUEST, "request", "请检查填写内容和确认的项目名。"
+        HTTPStatus.BAD_REQUEST, "request", "请检查填写内容和客户显示名称。"
     )
 
 
@@ -171,13 +171,12 @@ class Fleet:
                 purge = value_purge
                 if "purge_data" in body:
                     keys.add("purge_data")
-                if purge:
-                    if _field(body, "confirm_name") != name:
-                        raise _bad()
-                    keys.add("confirm_name")
+                keys.add("confirm_name")
             if action not in ACTIONS or set(body) != keys:
                 raise _bad()
-            self._verify(name, revision)
+            verified, _ = self._verify(name, revision)
+            if action == "delete" and _field(body, "confirm_name") != verified.get("FLEET_DISPLAY_NAME", name):
+                raise ConsoleConfigError(HTTPStatus.BAD_REQUEST, "request", "输入的客户名称与登记名称不一致。")
         else:
             raise _bad()
         with self._lock:

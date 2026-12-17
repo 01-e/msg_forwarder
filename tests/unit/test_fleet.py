@@ -93,7 +93,7 @@ def test_lifecycle(fleet):
     assert submit(fleet, ACTION, action="update", image="third:v3") == "done"
     after, other = fleet.get_config()["clients"]
     assert other == b and after["port"] == a["port"] and after["image"] == "third:v3"
-    assert submit(fleet, ACTION, action="delete") == "done"
+    assert submit(fleet, ACTION, action="delete", confirm_name=a["display_name"]) == "done"
     assert fleet.registry.runtime(a["client_name"]).exists()
     assert (
         submit(
@@ -101,7 +101,7 @@ def test_lifecycle(fleet):
             ACTION,
             action="delete",
             purge_data=True,
-            confirm_name=b["client_name"],
+            confirm_name=b["display_name"],
         )
         == "done"
     )
@@ -117,9 +117,9 @@ def test_recovery_and_confirmation(fleet):
     assert submit(fleet, ACTION, action="start") == "done"
     card = fleet.get_config()["clients"][0]
     for fields in [
-        {"purge_data": "true"},
+        {"purge_data": "true", "confirm_name": card["display_name"]},
         {"purge_data": True, "confirm_name": "wrong"},
-        {"path": "other"},
+        {"path": "other", "confirm_name": card["display_name"]},
     ]:
         with pytest.raises(ConsoleConfigError):
             submit(fleet, ACTION, action="delete", **fields)
@@ -133,7 +133,7 @@ def test_recovery_and_confirmation(fleet):
             ACTION,
             action="delete",
             purge_data=True,
-            confirm_name=card["client_name"],
+            confirm_name=card["display_name"],
         )
         == "failed"
     )
@@ -152,3 +152,22 @@ def test_concurrent_and_stale(fleet):
     with pytest.raises(ConsoleConfigError):
         submit(fleet, ACTION, action="start")
     assert len(fleet.get_config()["clients"]) == 1
+
+
+@pytest.mark.parametrize("purge", [False, True])
+def test_delete_requires_exact_registered_display_name(fleet, purge):
+    assert submit(fleet, display_name="张三商贸") == "done"
+    card = fleet.get_config()["clients"][0]
+    folder = fleet.registry.runtime(card["client_name"])
+    for fields in [
+        {},
+        {"confirm_name": card["client_name"]},
+        {"confirm_name": "张三商贸 "},
+        {"confirm_name": "别名", "display_name": "别名"},
+    ]:
+        with pytest.raises(ConsoleConfigError):
+            submit(fleet, ACTION, action="delete", purge_data=purge, **fields)
+    assert fleet.get_config()["clients"] == [card]
+    assert not any(action == "delete" for _, action in fleet.engine.calls)
+    assert submit(fleet, ACTION, action="delete", purge_data=purge, confirm_name="张三商贸") == "done"
+    assert folder.exists() is not purge
