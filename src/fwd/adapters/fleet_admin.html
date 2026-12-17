@@ -72,21 +72,27 @@
 <dialog id="modal" aria-labelledby="title">
   <form id="confirm">
     <h2 id="title"></h2>
-    <p id="details"></p>
-    <div id="upgrade" hidden>
-      <label for="newImage">目标镜像（含版本）</label>
-      <input id="newImage" maxlength="384" spellcheck="false">
-      <small>更新会短暂中断转发，端口和目录保持不变。请仅使用可信镜像。</small>
-    </div>
-    <div id="remove" hidden>
-      <label><input type="checkbox" id="purge"> 同时清除客户数据</label>
-      <small id="retain">默认保留客户数据并归档配置，留存目录不会自动复用。</small>
-      <div id="challenge" hidden>
-        <p class="danger">将永久清除配置、登录状态、转发记录和日志。此操作不可撤销。</p>
-        <label for="typed">请完整输入上方项目名</label><input id="typed" autocomplete="off" spellcheck="false">
+    <div class="modal-body">
+      <p id="details"></p>
+      <div id="upgrade" hidden>
+        <label for="newImage">目标镜像（含版本）</label>
+        <input id="newImage" maxlength="384" spellcheck="false">
+        <small>更新会短暂中断转发，端口和目录保持不变。请仅使用可信镜像。</small>
       </div>
+      <div id="remove" hidden>
+        <dl class="delete-summary">
+          <div><dt>客户名称</dt><dd id="deleteName"></dd></div>
+          <div><dt>端口</dt><dd id="deletePort"></dd></div>
+          <div><dt>数据目录</dt><dd id="deletePath"></dd></div>
+        </dl>
+        <label for="purge"><input type="checkbox" id="purge"> 同时清除客户数据</label>
+        <small id="retain">默认保留数据并归档配置，留存的目录不会自动复用。</small>
+        <p id="purgeWarning" class="danger" role="alert" hidden>将永久清除配置、登录状态、转发记录和日志。此操作不可撤销。</p>
+        <label for="typed">输入客户名称以确认删除</label>
+        <input id="typed" autocomplete="off" spellcheck="false" aria-describedby="deleteName">
+      </div>
+      <p id="problem" role="alert" hidden></p>
     </div>
-    <p id="problem" role="alert" hidden></p>
     <div class="buttons"><button id="cancel" type="button">取消</button><button id="accept" class="primary">确认</button></div>
   </form>
 </dialog>

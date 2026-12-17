@@ -178,21 +178,30 @@ async function send(path,body) {
   }
 }
 function confirmState() {
-  const purge=modal?.act==="delete" && $("purge").checked;
-  $("challenge").hidden=!purge;
+  const deleting=modal?.act==="delete";
+  const purge=deleting && $("purge").checked;
+  $("purgeWarning").hidden=!purge;
   $("retain").hidden=purge;
-  $("accept").disabled=submitting || (purge && $("typed").value!==modal.c.client_name);
+  $("accept").disabled=submitting || (deleting && $("typed").value!==modal.c.display_name);
   $("accept").textContent=purge?"永久删除":modal?captions[modal.act]:"知道了";
 }
 function openDialog(c,act) {
   if (submitting) return;
   modal=c?{c,act}:null;
   $("title").textContent=c?captions[act]:"咸鱼客户 3 步开户操作说明";
-  $("details").textContent=c?[c.display_name+" · 端口 "+c.port,c.client_name,
-    act==="delete"?c.runtime:act==="update"?"当前镜像 "+(c.actual_image||c.image):
+  const deleting=act==="delete";
+  $("details").hidden=deleting;
+  $("details").textContent=deleting?"":c?[c.display_name+" · 端口 "+c.port,c.client_name,
+    act==="update"?"当前镜像 "+(c.actual_image||c.image):
     act==="start"?"确认启动此客户的转发服务？":"操作会中断此客户的转发服务，不会修改客户业务状态。"].join("\n"):
-    "1. 确认 Docker 已连接，核对上方默认镜像。\n\n2. 输入客户名称，点击「新增客户」。系统分配端口并启动独立实例。\n\n3. 等待总台就绪，点击「打开转发总台」，登记客户、扫码登录并配置转发线路。\n\n远程操作还需将对应的客户端口转发到本机同号端口。";
-  $("remove").hidden=act!=="delete";
+    "1. 确认 Docker 已连接，核对上方默认镜像。\n\n2. 输入客户名称，点击「新增客户」。系统分配端口并启动独立实例。\n\n3. 等待总台就绪，点击「打开转发总台」，扫码登录、配置转发线路并保存生效。\n\n远程操作还需将对应的客户端口转发到本机同号端口。";
+  $("remove").hidden=!deleting;
+  if (deleting) {
+    $("deleteName").textContent=c.display_name;
+    $("deletePort").textContent=c.port;
+    $("deletePath").textContent=c.runtime;
+    $("typed").placeholder=c.display_name;
+  }
   $("upgrade").hidden=act!=="update";
   $("newImage").value=act==="update"?c.image:"";
   $("newImage").required=act==="update";
@@ -203,15 +212,17 @@ function openDialog(c,act) {
   message("problem");
   confirmState();
   $("modal").showModal();
+  $("confirm").querySelector(".modal-body").scrollTop=0;
 }
 $("confirm").onsubmit=e=>{
   e.preventDefault();
+  if ($("accept").disabled) return;
   if (!modal) return $("modal").close();
   const {c,act}=modal;
   const data={action:act,client_name:c.client_name,revision:c.revision};
   if (act==="update") data.image=$("newImage").value.trim();
-  if (act==="delete" && $("purge").checked) {
-    data.purge_data=true;
+  if (act==="delete") {
+    data.purge_data=$("purge").checked;
     data.confirm_name=$("typed").value;
   }
   send("/action",data);
