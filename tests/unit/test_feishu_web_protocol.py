@@ -54,7 +54,7 @@ from fwd.domain.models import (
     SourceMessage,
     SourceType,
 )
-from fwd.ports.sender_adapter import SendOutcomeUnknown
+from fwd.ports.sender_adapter import SendOutcomeUnknown, SendRejected, SendRetryable
 
 pytestmark = pytest.mark.asyncio(loop_scope="module")
 
@@ -376,6 +376,7 @@ INSTALL = r"""({layout, messages, actions, group, other, me, author, created, pn
             bound = pos;
             boundId = idFor(pos);
             activate(selected, false);
+            if (mode === "assistant") insert(6, pos + 1, {author, text: "Auto reply"});
         }, 85);
     }
 
@@ -838,7 +839,7 @@ async def test_observation_certifies_edits_recall_and_recycled_rows(site):
 
 
 @pytest.mark.parametrize(
-    "mode", ["correlated", "stable-only", "wrong-cid", "in-place", "no-success", "two-local"]
+    "mode", ["assistant", "interrupted", "operator", "correlated", "stable-only", "wrong-cid", "in-place", "no-success", "two-local"]
 )
 async def test_native_send_requires_correlated_replacement(site, tmp_path, mode):
     page, _ = site
@@ -870,7 +871,34 @@ async def test_native_send_requires_correlated_replacement(site, tmp_path, mode)
         msg_type=MessageType.TEXT,
     )
     try:
-        if mode != "correlated":
+        if mode in ("assistant", "interrupted", "operator"):
+            first = _decode(KEY, TARGET, await sender.send(TARGET, payload))
+            assert first.ids == [mid(1)]
+            draft = page.locator(".chatEditor [contenteditable=true]")
+            if mode == "assistant":
+                assert await page.get_by_text("Auto reply", exact=True).count() == 1
+            else:
+                original = session.ticket
+
+                async def interrupted():
+                    await original()
+                    if mode == "operator":
+                        await draft.evaluate("el => el.textContent = 'Manual draft'")
+                    raise TimeoutError()
+
+                session.ticket = interrupted
+                with pytest.raises(SendRetryable, match="draft"):
+                    await sender.send(TARGET, replace(payload, raw_text="Unsubmitted"))
+                session.ticket = original
+                if mode == "operator":
+                    with pytest.raises(SendRejected, match="draft"):
+                        await sender.send(TARGET, payload)
+                    assert await draft.inner_text() == "Manual draft"
+                    return
+                assert await draft.inner_text() == ""
+            next_receipt = await sender.send(TARGET, replace(payload, raw_text="Next message"))
+            assert _decode(KEY, TARGET, next_receipt).ids == [mid(3 if mode == "assistant" else 2)]
+        elif mode != "correlated":
             with pytest.raises(SendOutcomeUnknown):
                 await sender.send(TARGET, payload)
         else:
@@ -1723,3 +1751,18 @@ async def test_sidebar_preview_reads_virtual_groups_users_and_assistant_without_
     assert await page.evaluate("window.clicks") == 0
     await protocol.open_chat(page, ids[-1])
     assert await page.evaluate("window.clicks") == 1
+
+
+async def test_autosaved_draft_after_navigation_recovers_only_in_own_chat(site, tmp_path):
+    page, _ = site
+    session = PlaywrightFeishuSession(profile(tmp_path), ui())
+    session.page = page
+    target = ConversationTarget(url=HOME, conversation_id=GROUP)
+    await session.open_conversation(target)
+    await session.prepare(Bubble("Unsubmitted", ()))
+    await session.open_conversation(ConversationTarget(url=HOME, conversation_id=OTHER_GROUP))
+    with pytest.raises(WebDenied, match="existing draft"):
+        await session.prepare(Bubble("Another chat", ()))
+    await session.open_conversation(target)
+    await session.prepare(Bubble("Next message", ()))
+    assert await page.locator(".chatEditor [contenteditable=true]").inner_text() == "Next message"

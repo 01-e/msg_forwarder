@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import re
 import secrets
 from asyncio import CancelledError, sleep, timeout
@@ -262,6 +263,7 @@ class PlaywrightFeishuSession(_PersistentBrowser):
         self.ui = ui
         self._chat = ""
         self._draft: _Draft | None = None
+        self._unsubmitted: dict[str, bytes] = {}
         self._confirmation: _Confirmation | None = None
         self._recall_control: tuple[str, Locator] | None = None
         self._confirmation_ms = confirmation_ms
@@ -400,6 +402,33 @@ class PlaywrightFeishuSession(_PersistentBrowser):
         if expected and await draft.evaluate(_INLINE_CAPTION) != expected:
             raise WebDenied("mixed draft verification failed")
 
+    @staticmethod
+    def _fingerprint(text: str) -> bytes:
+        return hashlib.sha256(_normalize_newlines(text).rstrip("\n").encode()).digest()
+
+    async def abort_draft(self) -> None:
+        """Only discard our exact unsubmitted plain text on the verified account and chat."""
+        chat = self._chat
+        expected = self._unsubmitted.get(chat)
+        if expected is None:
+            return
+        await self._bound()
+        await self._discard_confirmation()
+        draft = self._root().locator(EDITOR).locator(DRAFT)
+        if await draft.count() != 1:
+            return
+        if await draft.locator("img").count() or await self.page.locator(_UPLOAD_MODAL).filter(visible=True).count():
+            self._unsubmitted.pop(chat, None)
+            return
+        text = await draft.evaluate(r"""el => el.innerText.replace(/[\u200b-\u200d\u2060\ufeff]/g, "")""")
+        if text and self._fingerprint(text) == expected:
+            await self._bound()
+            await draft.press("Control+a", timeout=1000)
+            await draft.press("Backspace", timeout=1000)
+            await draft.locator(_PLACEHOLDER).wait_for(state="attached", timeout=1000)
+        self._unsubmitted.pop(chat, None)
+        self._draft = None
+
     async def prepare(self, bubble: Bubble) -> None:
         conversation = await self._bound()
         if not (await inspect_chat(self.page))["chatable"]:
@@ -418,6 +447,9 @@ class PlaywrightFeishuSession(_PersistentBrowser):
         editor = self._root().locator(EDITOR)
         draft = editor.locator(DRAFT)
         upload_modal = self.page.locator(_UPLOAD_MODAL).filter(visible=True)
+        # A previous navigation may have interrupted cleanup. A new session
+        # cannot establish ownership and must leave any existing draft intact.
+        await self.abort_draft()
         if (
             await draft.count() != 1
             or await draft.locator(_PLACEHOLDER).count() != 1
@@ -447,6 +479,8 @@ class PlaywrightFeishuSession(_PersistentBrowser):
         try:
             if text:
                 draft_touched = True
+                if not bubble.files:
+                    self._unsubmitted[conversation] = self._fingerprint(text)
                 await self._set_text(draft, text, clear=False)
             if not bubble.files:
                 button = editor.locator(SEND)
@@ -472,7 +506,14 @@ class PlaywrightFeishuSession(_PersistentBrowser):
                 await button.wait_for()
             if await button.count() != 1 or not await button.is_enabled():
                 raise WebDenied()
-        except (Exception, CancelledError):
+        except (Exception, CancelledError) as exc:
+            if text and not bubble.files and not isinstance(exc, WebDenied):
+                # Timeout or navigation can replace the editor. A locator may
+                # now point at a different draft, so only clear an exact match.
+                with suppress(Exception, CancelledError):
+                    async with timeout(2):
+                        await self.abort_draft()
+                raise
             with suppress(Exception, CancelledError):
                 if await upload_modal.count() == 1:
                     await upload_modal.locator(".ud__modal__close").click(timeout=1000)
@@ -490,6 +531,7 @@ class PlaywrightFeishuSession(_PersistentBrowser):
                         await draft.locator(_PLACEHOLDER).wait_for(
                             state="attached", timeout=1000
                         )
+                        self._unsubmitted.pop(conversation, None)
             elif standalone_upload:
                 with suppress(PlaywrightError, CancelledError):
                     if await self.page.locator(_MORE_IMAGE).filter(visible=True).count() == 1:
@@ -537,6 +579,7 @@ class PlaywrightFeishuSession(_PersistentBrowser):
     async def publish(self, bubble: Bubble) -> None:
         if self._draft is None or self._draft.bubble != bubble:
             raise WebDenied()
+        self._unsubmitted.pop(self._chat, None)
         await self._publish(edit=False)
 
     async def confirm(self, ticket: str, account: str, conversation: str) -> str:
