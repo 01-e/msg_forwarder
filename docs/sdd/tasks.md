@@ -106,3 +106,15 @@ FA-T0 提交后等待人工确认，再进入契约和实现任务。以下任�
 | FA-T7 网页 | `src/fwd/adapters/fleet_admin.{html,css,js}` | FA-02 至 FA-06。用模拟数据检查空列表、异常和多客户卡片，逐项走通开户、镜像设置、跳转、启停、更新与删除确认。 |
 | FA-T8 双平台入口 | `start_fleet_admin.bat`、`scripts/start_fleet_admin.sh`、`tests/integration/test_fleet_launch.py` | FA-01、FA-07。检查工作目录、带空格路径、依赖缺失、端口冲突、重复启动、后台日志和失败退出。 |
 | FA-T9 验证与交付 | `tests/e2e/test_fleet_admin_e2e.py`、`deploy/docker/README.md` | FA-01 至 FA-07。自动化验证两个隔离客户的完整流程，交付《咸鱼客户 3 步开户操作说明》。分别记录 Windows Docker Desktop 和 Ubuntu 的临时实例实测，核对挂载权限、重启后配置留存、升级与下线。未实测项明确标记，提交差异供人工验收。 |
+
+## 飞书单实例增量（spec §10、plan §8）
+
+逐项检查 Ruff、mypy 和全量 pytest，使用独立快照分批提交并统一验收。
+1. FC-S 规格与任务。spec.md、plan.md、tasks.md。
+2. FC-C 契约与样本。部署契约、AGENTS.md、飞书 selector_report.md。
+3. FC-A 账号归属与登录。console_configuration.py 和对应集成测试。
+4. FC-U 三步引导。local_console.html、local_console.js、test_console_ui.py。
+5. FC-L 虚拟列表和定位。feishu_dom.py、feishu_web_protocol.py、test_feishu_web_protocol.py。
+6. FC-R 采集重连与代发隔离。feishu_web_source.py 和 test_feishu_web_source.py。
+7. FC-D 草稿与回执。feishu_real_ui.py、feishu_real_acct.py 和 test_feishu_web_protocol.py。
+8. FC-V 交付说明与验证。部署 README、验收清单，必要时补充专项测试。
