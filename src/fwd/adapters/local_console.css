@@ -198,7 +198,6 @@ dialog {
   --gutter: 22px;
   color: var(--ink); width: min(680px, calc(100% - 24px)); max-height: 85vh; overflow: hidden;
   padding: 0; background: var(--paper); border: 1px solid var(--line); border-radius: 14px;
-  box-shadow: 0 20px 60px #17255426;
 }
 dialog[open] { display: flex; flex-direction: column; }
 dialog::backdrop { background: #1f293766; }

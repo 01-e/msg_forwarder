@@ -25,6 +25,7 @@ button:active:enabled,a[href]:active { transform:translateY(1px); }
 :focus-visible { outline:3px solid #1c98c0; outline-offset:2px; }
 input:not([type=checkbox]) { width:100%; min-width:0; height:42px; border:1px solid #c7d4db; padding:0 12px; background:#fcfdfe; }
 input[type=checkbox] { width:17px; height:17px; accent-color:#b12635; vertical-align:middle; }
+.primary, .red { transition:transform .14s; }
 .primary { color:#fff; background:var(--green); border-color:var(--green); }
 .primary:enabled:hover { background:#005844; border-color:#005844; }
 .panel,dialog { background:white; border:1px solid var(--edge); border-radius:15px; padding:24px; box-shadow:0 2px 4px #102d3605; }
@@ -75,7 +76,6 @@ dd,code,h2,p { overflow-wrap:anywhere; }
 #warning { margin-bottom:16px; }
 dialog {
   width:min(490px,94%); max-height:85vh; padding:0; color:inherit; overflow:hidden;
-  box-shadow:0 20px 60px #102d3626;
 }
 dialog[open], #confirm { display:flex; flex-direction:column; min-height:0; }
 dialog::backdrop { background:#0a202d73; }
