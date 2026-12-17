@@ -60,14 +60,14 @@
           <div id="customer-profiles"></div>
         </section>
         <dialog id="customer-dialog" aria-labelledby="customer-title">
-          <form method="dialog" class="profile-login-fields">
-            <h2 id="customer-title">新增客户</h2>
+          <header class="wizard-head"><h2 id="customer-title">新增客户</h2></header>
+          <form id="customer-form" method="dialog" class="profile-login-fields">
             <label class="config-field"><span>客户名称</span><input id="customer-name" required maxlength="200" autocomplete="off"></label>
-            <div class="actions">
-              <button id="customer-cancel" class="action-btn" type="button">取消</button>
-              <button class="action-btn primary-btn" type="submit">添加客户</button>
-            </div>
           </form>
+          <footer class="wizard-foot">
+            <button id="customer-cancel" class="action-btn" type="button">取消</button>
+            <button class="action-btn primary-btn" type="submit" form="customer-form">添加客户</button>
+          </footer>
         </dialog>
         <header class="section-head cold-heading">
           <div class="title-line"><h2 id="cold-title">转发线路</h2><span id="cold-count" class="muted"></span></div>

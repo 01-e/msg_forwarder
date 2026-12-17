@@ -569,10 +569,19 @@ function customerOptions(customers) {
 
 const accountLabel = name => singleInstance() && /^feishu_[a-f0-9]{24}$/.test(name)
   ? "飞书账号 " + name.slice(-5) : name;
-const typedChatLabel = chat => {
-  const kind = {group: "群聊", topic: "讨论 / 话题群", direct: "单聊", bot: "机器人 / 助手"}[chat.chat_type];
-  return kind ? chat.name + " · " + kind : chat.name;
-};
+const chatKinds = new Map([
+  ["group", "群聊"], ["topic", "讨论组 / 话题群"], ["bot", "机器人 / 助手"], ["direct", "单聊"],
+]);
+
+function chatInfo(chat) {
+  const info = element("span", undefined, "chat-info");
+  const heading = element("span", undefined, "chat-heading");
+  const badge = element("span", chatKinds.get(chat.chat_type) || "未判型", "chat-kind");
+  badge.dataset.kind = chatKinds.has(chat.chat_type) ? chat.chat_type : "unknown";
+  heading.append(element("strong", chat.name), badge);
+  info.append(heading, element("small", chat.note || chat.chat_id, "chat-id"));
+  return info;
+}
 
 function openProfileLogin(profile, customer) {
   if (!coldEditable()) return;
@@ -1040,7 +1049,11 @@ function renderCustomerProfiles() {
           const filter = () => {
             const query = normalizedChatName(search.querySelector("input").value);
             const matches = chats.filter(chat => normalizedChatName(chat.name + " " + chat.chat_id).includes(query));
-            list.replaceChildren(...matches.map(chat => element("li", typedChatLabel(chat) + " · " + chat.chat_id)));
+            list.replaceChildren(...matches.map(chat => {
+              const item = element("li");
+              item.append(chatInfo(chat));
+              return item;
+            }));
           };
           search.addEventListener("input", filter);
           detail.append(search, list);
@@ -1127,14 +1140,18 @@ function wizardSelect(caption, value, options, update) {
 function chatSearch(caption) {
   const search = element("input");
   search.type = "search";
-  search.placeholder = "输入群名或会话 ID";
+  search.placeholder = "输入会话名称或 ID";
   return wizardField(caption, search);
 }
 
 function chatChoices(records, selected, group, change, opposite) {
-  const panel = element("div");
+  const panel = element("div", undefined, "chat-picker");
   const field = chatSearch(group === "wizard-source-choice" ? "搜索源群" : "搜索目标群");
   const search = field.querySelector("input");
+  const filters = element("div", undefined, "chat-filters");
+  filters.setAttribute("role", "group");
+  filters.setAttribute("aria-label", "会话类型");
+  let active = "all";
   const list = element("div", undefined, "chat-options");
   const entries = [];
   for (const chat of records) {
@@ -1142,27 +1159,43 @@ function chatChoices(records, selected, group, change, opposite) {
     const input = element("input");
     input.type = "radio";
     input.name = group;
+    input.value = chat.chat_id;
     input.checked = selected?.chat_id === chat.chat_id;
     input.disabled = sameChat(chat, opposite);
     input.setAttribute("aria-label", chat.name + " " + (chat.note || chat.chat_id));
     input.addEventListener("change", () => {
       if (coldEditable() && input.checked) change(chat);
     });
-    const name = element("span");
-    name.append(element("strong", typedChatLabel(chat)), element("small", chat.note || chat.chat_id, "cold-id"));
-    label.append(input, name);
-    entries.push([label, normalizedChatName(chat.name + " " + chat.chat_id)]);
+    label.append(input, chatInfo(chat));
+    entries.push({label, kind: chat.chat_type, key: normalizedChatName(chat.name + " " + chat.chat_id)});
+    list.append(label);
   }
   const empty = element("p", "没有匹配的会话。", "field-help");
   const filter = () => {
     const query = normalizedChatName(search.value);
-    const matching = entries.filter(([, key]) => key.includes(query)).map(([label]) => label);
-    list.replaceChildren(...matching);
-    empty.hidden = !entries.length || matching.length > 0;
+    let matches = 0;
+    for (const {label, kind, key} of entries) {
+      label.hidden = (active !== "all" && active !== kind) || !key.includes(query);
+      if (!label.hidden) matches++;
+    }
+    empty.hidden = !entries.length || matches > 0;
+    list.scrollTop = 0;
+    for (const button of filters.children) {
+      button.setAttribute("aria-pressed", String(active === button.dataset.kind));
+    }
   };
+  for (const [kind, title] of [["all", "全部"], ["group", "群聊"], ["topic", "讨论组"],
+    ["bot", "机器人"], ["direct", "单聊"]]) {
+    const button = configButton(title, "chat-filter", () => {
+      active = kind;
+      filter();
+    });
+    button.dataset.kind = kind;
+    filters.append(button);
+  }
   search.addEventListener("input", filter);
   filter();
-  panel.append(field, list, empty);
+  panel.append(field, filters, list, empty);
   return panel;
 }
 
@@ -1186,7 +1219,7 @@ function openWizard(originalRule = null, copy = false) {
   const legacyTargets = rule?.targets.length > 1 ? rule.targets : [];
   const target = rule?.targets[0];
   chatPicker.wizard = {
-    step: singleInstance() ? 1 : 0, rule, profile, sourceManualId: "",
+    step: singleInstance() ? 1 : 0, rule, profile,
     chats: [], selected: original, original, message: "",
     legacyTargets, legacyIndex: "", target: legacyTargets.length ? null : newTarget(target?.sender_type, target),
     customer: originalRule?.customer_id || configState.model.single_customer || "",
@@ -1291,7 +1324,6 @@ function sourceStep(wizard) {
     }
     area.replaceChildren(chatChoices(records.values(), wizard.selected, "wizard-source-choice", chat => {
       wizard.selected = chat;
-      wizard.sourceManualId = manualInput.value = "";
       wizardError();
     }, wizardTargetGroup(wizard.target)));
     status.textContent = wizard.message || refreshSummary(profileByPath(wizard.profile));
@@ -1302,7 +1334,6 @@ function sourceStep(wizard) {
     wizard.profile = value;
     wizard.chats = [];
     wizard.selected = null;
-    wizard.sourceManualId = "";
     wizard.message = "";
   };
   const selected = options.find(([path]) => profileKey(path) === profileKey(wizard.profile))?.[0] || "";
@@ -1310,21 +1341,12 @@ function sourceStep(wizard) {
       setProfile(value);
       renderWizard();
     });
-  const manual = wizardInput("手动输入源群 ID", wizard.sourceManualId, value => {
-    wizard.sourceManualId = value;
-    wizard.selected = nativeChat.test(value.trim()) ? {chat_id: value.trim(), name: value.trim()} : null;
-    refreshList();
-    wizardError(wizardConflict(wizard) ? sameChatMessage : "");
-  }, {placeholder: "19 位飞书会话 ID"});
-  const manualInput = manual.querySelector("input");
-  manualInput.inputMode = "numeric";
-  manualInput.disabled = !wizard.profile;
   const refresh = configButton("刷新群列表", "action-btn", () => discoverChats(wizard, wizard.profile, refreshList));
   const status = element("p", undefined, "field-help");
   status.setAttribute("role", "status");
   browser.append(choice);
   if (!options.length) browser.append(element("p", "请先扫码登录飞书账号。", "field-help"));
-  browser.append(refresh, status, area, manual);
+  browser.append(refresh, status, area);
   refreshList();
   return browser;
 }
@@ -1376,34 +1398,21 @@ function webhookFields(target, wizard) {
       {placeholder: "从飞书群自定义机器人设置中复制", secret: true});
     const chat = wizardInput("目标群会话 ID", target.conversationId, value => {
       target.conversationId = value;
-      if (select) select.value = value;
+      for (const input of fields.querySelectorAll('input[name="wizard-webhook-choice"]')) {
+        input.checked = input.value === value.trim();
+      }
       wizardError(wizardConflict(wizard) ? sameChatMessage : "");
     }, {placeholder: "19 位会话 ID，已有映射时可留空"});
     const chatInput = chat.querySelector("input");
     chatInput.inputMode = "numeric";
-    let select;
     fields.append(alias, url);
     const availableChats = customerProfiles(wizard.customer).flatMap(row => cachedChats.get(profileKey(row.path)) || []);
     const verifiedChats = [...new Map(availableChats.map(row => [row.chat_id, row])).values()];
     if (verifiedChats.length) {
-      const known = wizardSelect("从已拉取的群选择", target.conversationId, verifiedChats
-        .map(row => [row.chat_id, row.name + " · " + row.chat_id, sameChat(source, row)]), value => {
-          if (value) {
-            target.conversationId = chatInput.value = value;
-            wizardError();
-          }
-        });
-      select = known.querySelector("select");
-      const filter = chatSearch("搜索目标群");
-      const search = filter.querySelector("input");
-      search.addEventListener("input", () => {
-        const query = normalizedChatName(search.value);
-        for (const option of select.options) {
-          option.hidden = Boolean(option.value && !option.selected &&
-            !normalizedChatName(option.textContent).includes(query));
-        }
-      });
-      fields.append(filter, known);
+      fields.append(chatChoices(verifiedChats, {chat_id: target.conversationId}, "wizard-webhook-choice", row => {
+        target.conversationId = chatInput.value = row.chat_id;
+        wizardError();
+      }, source));
     }
     fields.append(chat);
   } else {
@@ -1554,7 +1563,7 @@ function customerStep(wizard) {
   return wizardSelect("归属客户", wizard.customer, customerOptions(coldDraft().customers), value => {
     if (value !== wizard.customer) {
       wizard.customer = value;
-      wizard.profile = wizard.sourceManualId = wizard.message = "";
+      wizard.profile = wizard.message = "";
       wizard.chats = [];
       wizard.selected = null;
       if (wizard.target?.type === REAL_ACCOUNT) wizard.target = newTarget(REAL_ACCOUNT);
@@ -1588,6 +1597,7 @@ function renderWizard() {
   fields.id = "wizard-form-fields";
   fields.append([customerStep, sourceStep, targetsStep, filtersStep][wizard.step](wizard));
   byId("wizard-fields").replaceChildren(fields);
+  byId("wizard-fields").scrollTop = 0;
   [...byId("wizard-steps").children].forEach((step, index) => {
     if (index === wizard.step) step.setAttribute("aria-current", "step");
     else step.removeAttribute("aria-current");
@@ -1675,7 +1685,7 @@ function advanceWizard() {
   const wizard = chatPicker.wizard;
   try {
     if (wizard.step === 0 && !wizard.customer) throw new Error("请选择归属客户。");
-    if (wizard.step === 1 && !wizard.selected) throw new Error("请选择一个源群或填写 19 位源群 ID。");
+    if (wizard.step === 1 && !wizard.selected) throw new Error("请从列表中选择一个源会话。");
     if (wizard.step > 0 && wizardConflict(wizard)) throw new Error(sameChatMessage);
     if (wizard.step === 2) resolveWizardTarget(wizard.target);
     if (wizard.step === 3) {
