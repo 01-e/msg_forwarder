@@ -118,3 +118,13 @@ FA-T0 提交后等待人工确认，再进入契约和实现任务。以下任�
 6. FC-R 采集重连与代发隔离。feishu_web_source.py 和 test_feishu_web_source.py。
 7. FC-D 草稿与回执。feishu_real_ui.py、feishu_real_acct.py 和 test_feishu_web_protocol.py。
 8. FC-V 交付说明与验证。部署 README、验收清单，必要时补充专项测试。
+
+## 控制台实机验收增量（spec §9、§11）
+
+按批提交，最后统一运行全量检查和 Chromium 截图。
+1. UI-S 更新 spec、plan 和 tasks。
+2. UI-C 同步部署契约、AGENTS 和验收清单。
+3. UI-D 修改 application/fleet.py 和 test_fleet.py，按显示名校验删除。
+4. UI-F 修改 fleet_admin.html、css、js，分层确认和固定操作栏。
+5. UI-L 修改 local_console.html、css、js，统一按钮、弹窗、会话行与筛选，移除源 ID 手填。
+6. UI-V 更新 test_fleet_admin_e2e.py、test_console_ui.py 和 Docker README，验收交互、布局及安全边界。
