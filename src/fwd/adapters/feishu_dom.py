@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
 import re
 from typing import TYPE_CHECKING, TypedDict, cast
 from urllib.parse import urlsplit
 
 if TYPE_CHECKING:
-    from playwright.async_api import Page
+    from playwright.async_api import Locator, Page
 
 MESSENGER = "/next/messenger/"
 DEFAULT_MESSENGER = "https://www.feishu.cn" + MESSENGER
@@ -244,6 +245,61 @@ async def inspect_chat(page: Page) -> ChatEvidence:
     return cast(ChatEvidence, await page.evaluate(script("", "return evidence();")))
 
 
+FEED_CARD = "[data-feed-id] .a11y_feed_card_item"
+SIDEBAR_VIEWPORT = """
+selector => {
+    const candidates = new Map();
+    for (const card of document.querySelectorAll(selector)) {
+        if (!card.getClientRects().length || getComputedStyle(card).visibility !== "visible") continue;
+        for (let parent = card.parentElement; parent && parent !== document.body;
+             parent = parent.parentElement) {
+            if (parent === document.documentElement) break;
+            const overflow = getComputedStyle(parent).overflowY;
+            if (/^(auto|scroll|overlay)$/.test(overflow) &&
+                    parent.clientHeight > 0 && parent.scrollHeight > parent.clientHeight) {
+                candidates.set(parent, (candidates.get(parent) || 0) + 1);
+                break;
+            }
+        }
+    }
+    return [...candidates].sort((left, right) => right[1] - left[1])[0]?.[0] ?? null;
+}
+"""
+SIDEBAR_STEP = """
+(el, top) => {
+    if (!el.isConnected) return null;
+    el.scrollTop = top + Math.max(1, Math.floor(el.clientHeight * 0.75));
+    return el.scrollTop;
+}
+"""
+SIDEBAR_MAX_ROUNDS = 160
+SIDEBAR_IDLE_ROUNDS = 4
+
+
+async def _mount_feed(page: Page, feed: Locator) -> None:
+    """Find an off-screen card even when the virtual list unmounts old slots."""
+    if await feed.count():
+        return
+    await page.locator(FEED_CARD).first.wait_for(state="visible")
+    viewport = await page.evaluate_handle(SIDEBAR_VIEWPORT, FEED_CARD)
+    try:
+        if not await viewport.evaluate("el => !!el"):
+            return
+        await viewport.evaluate("el => { el.scrollTop = 0; }")
+        cursor = idle = 0
+        for _ in range(SIDEBAR_MAX_ROUNDS):
+            await asyncio.sleep(0.25 if idle else 0.12)
+            if await feed.count():
+                return
+            top = await viewport.evaluate(SIDEBAR_STEP, cursor)
+            idle = idle + 1 if top == cursor else 0
+            if top is None or idle >= SIDEBAR_IDLE_ROUNDS:
+                return
+            cursor = top
+    finally:
+        await viewport.dispose()
+
+
 async def select_chat(page: Page, chat_id: str) -> None:
     """Activate only a uniquely resolved numeric sidebar item."""
     if not native_id(chat_id):
@@ -258,6 +314,7 @@ async def select_chat(page: Page, chat_id: str) -> None:
         return
     if current["chat"] != chat_id:
         feed = page.locator(f'[data-feed-id="{chat_id}"] .a11y_feed_card_item')
+        await _mount_feed(page, feed)
         await feed.wait_for(state="visible")
         if await feed.count() != 1:
             raise ValueError("ambiguous Feishu feed")

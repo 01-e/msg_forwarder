@@ -12,10 +12,15 @@ from playwright.async_api import Error as PlaywrightError
 from playwright.async_api import TimeoutError as PlaywrightTimeoutError
 
 from fwd.adapters.feishu_dom import (
+    FEED_CARD,
     GENERIC_ORIGINS,
     LOGIN,
     MESSENGER,
     SCROLLER,
+    SIDEBAR_IDLE_ROUNDS,
+    SIDEBAR_MAX_ROUNDS,
+    SIDEBAR_STEP,
+    SIDEBAR_VIEWPORT,
     TITLE,
     RowEvidence,
     feishu_origin,
@@ -46,44 +51,30 @@ if TYPE_CHECKING:
     from playwright.async_api import JSHandle, Locator, Page
 
 
-_FEED_CARD = "[data-feed-id] .a11y_feed_card_item"
-_SIDEBAR_VIEWPORT = """
-selector => {
-    const candidates = new Map();
-    for (const card of document.querySelectorAll(selector)) {
-        if (!card.getClientRects().length || getComputedStyle(card).visibility !== "visible") continue;
-        for (let parent = card.parentElement; parent && parent !== document.body;
-             parent = parent.parentElement) {
-            if (parent === document.documentElement) break;
-            const overflow = getComputedStyle(parent).overflowY;
-            if (/^(auto|scroll|overlay)$/.test(overflow) &&
-                    parent.clientHeight > 0 && parent.scrollHeight > parent.clientHeight) {
-                candidates.set(parent, (candidates.get(parent) || 0) + 1);
-                break;
-            }
-        }
-    }
-    return [...candidates].sort((left, right) => right[1] - left[1])[0]?.[0] ?? null;
-}
-"""
-_FEED_IDS = """
-cards => cards.map(card => card.closest('[data-feed-id]').getAttribute('data-feed-id'))
-"""
-_SIDEBAR_STEP = """
-(el, top) => {
-    if (!el.isConnected) return null;
-    el.scrollTop = top + Math.max(1, Math.floor(el.clientHeight * 0.75));
-    return el.scrollTop;
-}
-"""
-_SIDEBAR_MAX_ROUNDS = 160
-_SIDEBAR_IDLE_ROUNDS = 4
+_FEED_ROWS = script("cards", """
+return cards.map(card => {
+    const id = card.closest('[data-feed-id]').getAttribute('data-feed-id');
+    const preview = fiberProps(card.querySelector('.avatarWithBadge'), 5)?.preview;
+    if (!preview) return {chat_id: id, name: "", chat_type: "unknown"};
+    if (preview.id !== id || fiberProps(card, 4)?.value?.feedId !== id ||
+        typeof preview.name !== 'string') return null;
+    const tags = [...card.querySelectorAll('.ud__tag__content')].map(n => n.innerText.trim());
+    const bot = preview.isBot || preview.isAgentBot || preview.isNexusAgentBot ||
+        tags.includes("机器人") || (tags.includes("官方") && preview.name.includes("助手"));
+    const kind = bot ? "bot" : preview.chatType === 1 ? "direct" :
+        preview.chatType === 2 ? (preview.chatMode === 3 ? "topic" : "group") : "unknown";
+    return {chat_id: id, name: preview.name, chat_type: kind};
+}).filter(Boolean);
+""")
 
 
-class VisibleChat(TypedDict):
+class _FeedRow(TypedDict):
     chat_id: str
     name: str
-    chat_type: Literal["unknown"]
+    chat_type: Literal["unknown", "direct", "group", "topic", "bot"]
+
+
+class VisibleChat(_FeedRow):
     home_url: str
 
 
@@ -410,19 +401,19 @@ class PlaywrightFeishuPageProtocol:
         return True
 
     async def list_visible_chats(self, page: Page) -> list[VisibleChat]:
-        """Scan the sidebar and verify each mounted conversation against its header."""
+        """Read mounted feed models without opening chats or requiring an editor."""
         if not await self._land_messenger(page, navigate=True):
             raise SourceError("login_required")
         origin = feishu_origin(page.url)
         initial = await inspect_chat(page)
         if initial["login"]:
             raise SourceError("login_required")
-        cards = page.locator(_FEED_CARD).filter(visible=True)
+        cards = page.locator(FEED_CARD).filter(visible=True)
         try:
             await cards.first.wait_for(timeout=2000)
         except PlaywrightTimeoutError:
             pass
-        viewport = await page.evaluate_handle(_SIDEBAR_VIEWPORT, _FEED_CARD)
+        viewport = await page.evaluate_handle(SIDEBAR_VIEWPORT, FEED_CARD)
         position = cast(float | None, await viewport.evaluate("el => el?.scrollTop ?? null"))
         cursor = position
         seen: set[str] = set()
@@ -436,7 +427,7 @@ class PlaywrightFeishuPageProtocol:
                 cursor = 0
             try:
                 async with asyncio.timeout(45):
-                    for _ in range(_SIDEBAR_MAX_ROUNDS):
+                    for _ in range(SIDEBAR_MAX_ROUNDS):
                         if cursor is not None:
                             await asyncio.sleep(0.25 if stalled else 0.12)
                         if feishu_origin(page.url) != origin:
@@ -447,11 +438,11 @@ class PlaywrightFeishuPageProtocol:
                         if cursor is None:
                             stop = "no_scroll" if position is None else "viewport_detached"
                             break
-                        next_top = cast(float | None, await viewport.evaluate(_SIDEBAR_STEP, cursor))
+                        next_top = cast(float | None, await viewport.evaluate(SIDEBAR_STEP, cursor))
                         stalled = next_top == cursor
                         cursor = next_top
-                        idle = 0 if new else idle + 1
-                        if idle >= _SIDEBAR_IDLE_ROUNDS:
+                        idle = idle + 1 if stalled and not new else 0
+                        if idle >= SIDEBAR_IDLE_ROUNDS:
                             stop = "no_new_chats"
                             break
             except TimeoutError:
@@ -479,10 +470,26 @@ class PlaywrightFeishuPageProtocol:
     async def _sidebar_batch(
         page: Page, cards: Locator, origin: str, seen: set[str], chats: list[VisibleChat],
     ) -> bool:
-        identifiers = cast(list[str], await cards.evaluate_all(_FEED_IDS))
+        rows = cast(list[_FeedRow], await cards.evaluate_all(_FEED_ROWS))
         new = False
-        for chat_id in dict.fromkeys(identifiers):
+        fallback: dict[str, None] = {}
+        for row in rows:
+            chat_id = row["chat_id"]
             if chat_id in seen or not native_id(chat_id):
+                continue
+            name = " ".join(row["name"].split())
+            if not name:
+                fallback[chat_id] = None
+                continue
+            seen.add(chat_id)
+            new = True
+            chats.append({"chat_id": chat_id, "name": name, "chat_type": row["chat_type"],
+                          "home_url": origin + MESSENGER})
+        # Older layouts have no preview. Only these need header verification.
+        if any(row["name"] for row in rows):
+            return new
+        for chat_id in fallback:
+            if chat_id in seen:
                 continue
             feed = page.locator(f'[data-feed-id="{chat_id}"] .a11y_feed_card_item')
             if await feed.count() != 1:

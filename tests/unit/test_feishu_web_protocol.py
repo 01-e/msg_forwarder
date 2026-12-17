@@ -1673,3 +1673,53 @@ async def test_cli_builtin_feishu_binding_and_hmac_threshold(tmp_path):
             deployment.real_accounts[TARGET.sender_account_id], sender._ui
         )
         assert isinstance(session, PlaywrightFeishuSession)
+
+
+async def test_sidebar_preview_reads_virtual_groups_users_and_assistant_without_clicks(site):
+    page, _ = site
+    protocol = PlaywrightFeishuPageProtocol()
+    await protocol.open_chat(page, GROUP)
+    ids = [f"1000000000000000{i:03d}" for i in range(21, 45)]
+    await page.evaluate(
+        """ids => {
+            const feed = document.querySelector("aside");
+            feed.style.cssText = "height:160px; overflow-y:auto; position:relative";
+            window.clicks = 0;
+            const bind = (node, depth, value) => {
+                let fiber = {memoizedProps: value};
+                while (depth--) fiber = {return: fiber};
+                node.__reactFiber$test = fiber;
+            };
+            const render = () => {
+                const start = Math.floor(feed.scrollTop / 40);
+                const spacer = document.createElement("div");
+                spacer.style.height = (ids.length * 40) + "px";
+                spacer.append(document.createElement("span"));
+                feed.replaceChildren(spacer);
+                ids.slice(start, start + 4).forEach((id, offset) => {
+                    const i = start + offset, kind = i % 6;
+                    const slot = document.createElement("div");
+                    slot.dataset.feedId = id;
+                    slot.style.cssText = "position:absolute;top:" + (i * 40) + "px";
+                    slot.innerHTML = '<button class="a11y_feed_card_item"><span class="avatarWithBadge"></span>' +
+                        '<span class="ud__tag__content"></span></button>';
+                    const card = slot.firstElementChild;
+                    const preview = {id, name: kind === 4 ? "飞书助手" : "Chat " + i,
+                        chatType: [2, 2, 1, 1, 2, null][kind], chatMode: kind === 1 ? 3 : 1, isBot: kind === 3};
+                    if (kind === 4) card.lastElementChild.textContent = "官方";
+                    bind(card, 4, {value: {feedId: id}});
+                    bind(card.firstElementChild, 5, {preview});
+                    card.onclick = () => { window.clicks++; fixture.activate(id, true); };
+                    feed.append(slot);
+                });
+            };
+            render();
+            feed.addEventListener("scroll", render);
+        }""", ids,
+    )
+    chats = await protocol.list_visible_chats(page)
+    assert [row["chat_id"] for row in chats] == ids
+    assert [row["chat_type"] for row in chats] == ["group", "topic", "direct", "bot", "bot", "unknown"] * 4
+    assert await page.evaluate("window.clicks") == 0
+    await protocol.open_chat(page, ids[-1])
+    assert await page.evaluate("window.clicks") == 1
