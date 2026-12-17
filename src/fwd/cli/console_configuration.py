@@ -422,6 +422,8 @@ class ConsoleConfiguration:
             "token": self.token,
             "mode": "cold" if self._cold else "companion" if self._restart else "standalone",
             "managed": (self._cold or self._hot_apply is not None) and not self._legacy,
+            "single_customer": self._single_customer(deployment, rules)
+            if deployment_issue is None and rules_issue is None else None,
             **({"cold_locked": locked, "cold_lock_hint": self._cold_lock_message} if self._cold else {}),
             "restart_available": self._restart is not None and not self._legacy,
             "restart_error": "Configuration apply failed after shutdown; the preceding engine was restored."
@@ -557,7 +559,43 @@ class ConsoleConfiguration:
             "home_configured": bool(deployment.get("feishu_home_url") or env.get("FEISHU_WEB_HOME_URL")),
         })
 
+    def _single_customer(self, deployment: dict[str, Any], rules: dict[str, Any]) -> str | None:
+        """None means explicit ownership is required. Empty means first successful login."""
+        if self._hot_apply is None or self._legacy:
+            return None
+        customers = {row["customer_id"] for row in rules["customers"]}
+        owners = {row["customer_id"] for row in rules["rules"]}
+        owners.update(row["customer_id"] for row in deployment.get("feishu_profiles", {}).values())
+        candidates = owners or customers
+        if not candidates:
+            return ""
+        if len(candidates) == 1 and candidates <= customers:
+            return str(next(iter(candidates)))
+        return None
+
     def _cold_login(self, body: dict[str, object], files: dict[str, bytes | None]) -> ConfigReply:
+        deployment, rules = self._deployment_doc(files), self._rules_doc(files)
+        if not body or set(body) == {"relogin"}:
+            owner = self._single_customer(deployment, rules)
+            if owner is None:
+                raise _bad_request()
+            if body:
+                existing = body["relogin"]
+                if not isinstance(existing, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}", existing):
+                    raise _bad_request()
+                directory = (self._root.parent / "profiles" / existing).resolve()
+                path = self._paths["deployment"]
+                if not owner or path is None or console_profiles.profile_owners(
+                    self._root, path.parent, deployment, rules
+                ).get(directory) != owner:
+                    raise _bad_request()
+                body = {"name": existing, "customer_id": owner}
+            else:
+                body = {"name": "feishu_" + secrets.token_hex(12)}
+                if owner:
+                    body["customer_id"] = owner
+                else:
+                    body["new_customer"] = "默认客户"
         name, entry = body.get("name"), body.get("home")
         customer, new_customer = body.get("customer_id"), body.get("new_customer")
         if (set(body) - {"name", "home", "customer_id", "new_customer"}
@@ -567,7 +605,6 @@ class ConsoleConfiguration:
         if self._cold_locked():
             raise _conflict("engine_running", self._cold_lock_message)
         env = self._environment(files)
-        deployment, rules = self._deployment_doc(files), self._rules_doc(files)
         deployment_path = self._paths["deployment"]
         if deployment_path is None:
             raise FieldError("扫码前请将部署配置迁移到 YAML")

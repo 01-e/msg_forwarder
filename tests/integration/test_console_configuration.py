@@ -1285,3 +1285,35 @@ def test_env_save_allows_each_complete_channel_independently(folder, webhook, sm
     values = effective_env((folder / ".env").read_text(encoding="utf-8"), {})
     assert bool(values.get("ADMIN_FEISHU_WEBHOOK_URL")) == webhook
     assert bool(values.get("ADMIN_SMTP_HOST")) == smtp
+
+
+def test_automatic_login_uses_only_business_owner_or_first_success(folder, monkeypatch):
+    configuration = editor(folder)
+    configuration._hot_apply = lambda operation, _: operation()
+    started = []
+    monkeypatch.setattr(configuration._profile_logins, "start", lambda *args: started.append(args) or "job")
+    path = folder / "rules.yaml"
+    path.write_text(RULES.replace("customers:", "customers:\n  - {customer_id: spare, customer_name: Empty, status: ENABLED}"),
+                    encoding="utf-8")
+    config = get(configuration)
+    assert config["single_customer"] == "demo"
+
+    def login(body):
+        return send(configuration, "POST", "/api/config/profile-login", body, token=config["token"])
+
+    assert login({})[1]["customer_id"] == "demo"
+    assert started[0][0].startswith("feishu_")
+    assert started[0][1] == "https://www.feishu.cn/next/messenger/"
+    assert login({"relogin": "unregistered"})[0] == 400
+    assert len(get(configuration)["rules"]["data"]["customers"]) == 2
+    (folder / "deployment.yaml").write_text(
+        "feishu_profiles: {second: {user_data_dir: other, customer_id: spare}}\n", encoding="utf-8"
+    )
+    assert get(configuration)["single_customer"] is None
+    assert login({})[0] == 400
+    (folder / "deployment.yaml").write_text("{}\n", encoding="utf-8")
+    path.unlink()
+    assert get(configuration)["single_customer"] == ""
+    assert login({})[1]["customer_id"].startswith("customer_")
+    assert started[1][0] != started[0][0]
+    assert not path.exists()  # Cancelled login creates no customer.
