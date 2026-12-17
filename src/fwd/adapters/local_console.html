@@ -22,7 +22,7 @@
             <span id="cold-state" class="pill neutral" role="status">读取服务状态中</span>
             <span id="cold-version" class="muted">配置版本 —</span>
           </div>
-          <div class="actions">
+          <div class="actions" id="line-toolbar">
             <button id="cold-new" class="action-btn" type="button" disabled>+ 新建转发线路</button>
             <button id="cold-save" class="action-btn" type="button" disabled>保存并热重载</button>
           </div>
@@ -50,7 +50,8 @@
       <section id="cold-ops" aria-labelledby="cold-title" hidden>
         <section class="profile-management" aria-labelledby="profile-management-title">
           <header class="section-head cold-heading">
-            <h2 id="profile-management-title">客户与飞书账号管理</h2>
+            <div class="title-line"><h2 id="profile-management-title">客户与飞书账号管理</h2>
+              <span id="login-step" class="pill neutral" hidden></span></div>
             <div class="actions">
               <button id="customer-new" class="action-btn" type="button" disabled>+ 新增客户</button>
               <button id="cold-login" class="action-btn" type="button" disabled>+ 扫码登录新账号</button>
@@ -70,10 +71,19 @@
         </dialog>
         <header class="section-head cold-heading">
           <div class="title-line"><h2 id="cold-title">转发线路</h2><span id="cold-count" class="muted"></span></div>
+          <div id="line-step" class="actions" hidden><span id="line-progress" class="pill neutral"></span></div>
           <span id="cold-dirty" class="pill caution" role="status" hidden>有未保存的修改</span>
         </header>
         <p id="cold-lock-hint" class="notice" hidden></p>
         <div id="cold-lines" class="cold-lines"></div>
+        <section class="panel" id="apply-step" hidden>
+          <header class="section-head cold-heading">
+            <div class="title-line"><h2>3 · 保存并热重载</h2>
+              <span id="apply-progress" class="muted" role="status"></span>
+            </div>
+            <div class="actions" id="apply-actions"></div>
+          </header>
+        </section>
         <details id="cold-advanced" class="panel">
           <summary>客户、采集源与账号高级管理</summary>
           <div class="detail-body">

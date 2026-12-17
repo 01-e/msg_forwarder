@@ -910,12 +910,25 @@ def test_running_console_starts_empty_and_hot_applies_first_configuration(tmp_pa
         expect(page.locator("#cold-state")).to_have_text("待机就绪")
         expect(page.get_by_role("link", name="运行记录")).to_be_visible()
         expect(page.get_by_role("button", name="扫码登录新账号")).to_be_enabled()
-        page.get_by_role("button", name="新增客户").click()
-        page.get_by_role("textbox", name="客户名称").fill("启动测试客户")
-        page.get_by_role("button", name="添加客户").click()
-        expect(page.get_by_role("heading", name="启动测试客户")).to_be_visible()
-        page.get_by_role("button", name="保存并热重载").click()
-        expect(page.locator("#config-toast")).to_contain_text("规则库版本 1")
+        expect(page.locator("#customer-new")).to_be_hidden()
+        expect(page.locator("#cold-new")).to_be_disabled()
+        expect(page.locator("#line-progress")).to_have_text("请先扫码登录")
+        page.route("**/api/config/profile-login", lambda route: route.fulfill(status=400, json={"error": "offline"}))
+        with page.expect_request("**/api/config/profile-login") as request:
+            page.locator("#cold-login").click()
+        assert request.value.post_data_json == {}
+        for name in ("customer", "customer-name", "name", "home"):
+            expect(page.locator("#profile-login-" + name)).to_be_hidden()
+        page.locator("#profile-login-close").click()
+        initial = page.request.get(url + "/api/config").json()
+        data = initial["rules"]["data"]
+        data["customers"].append({"customer_id": "first", "customer_name": "启动测试客户", "status": "ENABLED"})
+        result = page.request.post(
+            url + "/api/config/save-apply", headers={"X-Console-Token": initial["token"]},
+            data={"data": data, "revisions": {key: initial[key]["revision"] for key in ("rules", "env", "deployment")},
+                  "webhooks": []},
+        )
+        assert result.ok and result.json()["version"] == 1
         db = tmp_path / "forwarder.db"
         assert [row.customer_name for row in applied_rules(db).customers] == ["启动测试客户"]
         config = page.request.get(url + "/api/config").json()
@@ -940,8 +953,20 @@ def test_running_console_account_refresh_reports_count_and_searches_conversation
     with serve(tmp_path, port, companion=True) as (url, _):
         page.goto(url)
         card = page.locator(".customer-profile").filter(has_text="profile")
-        card.get_by_role("button", name="刷新群列表").click()
+        card.get_by_role("button", name="刷新会话列表").click()
         expect(card).to_contain_text("2 个可核验会话")
         card.get_by_text("查看会话").click()
         card.get_by_role("searchbox").fill("1000000000000000002")
         expect(card.get_by_role("listitem")).to_have_text(["已核验目标群 · 1000000000000000002"])
+        expect(page.locator("#login-step")).to_have_text("已登录")
+        expect(page.locator("#customer-profiles h3")).to_have_count(0)
+        page.locator("#cold-new").click()
+        expect(page.locator("#wizard-back")).to_be_hidden()
+        expect(page.locator("#wizard-steps [aria-current]")).to_have_text("从哪收")
+        page.locator("#wizard-close").click()
+        page.on("dialog", lambda dialog: dialog.accept())
+        page.locator(".cold-line-actions").get_by_role("button", name="删除").click()
+        expect(page.locator("#apply-step #cold-dirty")).to_be_visible()
+        page.locator("#apply-step #cold-save").click()
+        expect(page.locator("#config-toast")).to_contain_text("规则库版本")
+        expect(page.locator("#cold-dirty")).to_be_hidden()

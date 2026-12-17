@@ -566,6 +566,14 @@ function customerOptions(customers) {
   return customers.map(row => [row.customer_id, row.customer_name + (isEnabled(row) ? "" : " · 已停用")]);
 }
 
+const singleInstance = () => typeof configState.model?.single_customer === "string";
+const accountLabel = name => singleInstance() && /^feishu_[a-f0-9]{24}$/.test(name)
+  ? "飞书账号 " + name.slice(-5) : name;
+const typedChatLabel = chat => {
+  const kind = {group: "群聊", topic: "讨论 / 话题群", direct: "单聊", bot: "机器人 / 助手"}[chat.chat_type];
+  return kind ? chat.name + " · " + kind : chat.name;
+};
+
 function openProfileLogin(profile, customer) {
   if (!coldEditable()) return;
   profilePicker.login = {token: configState.model.token, job: "", busy: false};
@@ -578,11 +586,25 @@ function openProfileLogin(profile, customer) {
   if (customer) byId("profile-login-customer").value = customer;
   byId("profile-login-advanced").open = false;
   showProfileLogin("", "");
+  for (const id of ["profile-login-name", "profile-login-customer"]) {
+    byId(id).closest("label").hidden = singleInstance();
+  }
+  byId("profile-login-advanced").hidden = singleInstance();
   byId("profile-login").showModal();
+  if (singleInstance()) void startProfileLogin();
 }
 
 function profileLoginControls() {
   const customer = byId("profile-login-customer").value;
+  const start = byId("profile-login-start");
+  start.hidden = Boolean(singleInstance() && profilePicker.login?.busy);
+  if (singleInstance()) {
+    byId("profile-login-customer-name-row").hidden = true;
+    start.textContent = "重新生成二维码";
+    start.disabled = Boolean(profilePicker.login?.busy);
+    return;
+  }
+  start.textContent = "生成二维码";
   const newCustomer = customer === newProfileCustomer;
   byId("profile-login-customer-name-row").hidden = !newCustomer;
   byId("profile-login-start").disabled = Boolean(profilePicker.login?.busy) || !customer ||
@@ -616,8 +638,8 @@ async function startProfileLogin() {
   const home = byId("profile-login-home").value.trim();
   const customer = byId("profile-login-customer").value;
   const newCustomer = byId("profile-login-customer-name").value.trim();
-  if (!customer || (customer === newProfileCustomer && !newCustomer)) return;
-  if (!/^[a-z0-9][a-z0-9_-]{0,63}$/i.test(name)) {
+  if (!singleInstance() && (!customer || (customer === newProfileCustomer && !newCustomer))) return;
+  if (!singleInstance() && !/^[a-z0-9][a-z0-9_-]{0,63}$/i.test(name)) {
     showProfileLogin("请输入账号标识，可使用字母、数字、下划线和连字符。", "");
     return;
   }
@@ -630,7 +652,8 @@ async function startProfileLogin() {
   showProfileLogin("正在启动 Chromium…", "");
   try {
     const owner = customer === newProfileCustomer ? {new_customer: newCustomer} : {customer_id: customer};
-    const response = await configRequest("/api/config/profile-login", {...owner, name, ...(home ? {home} : {})}, login.token);
+    const payload = singleInstance() ? (name ? {relogin: name} : {}) : {...owner, name, ...(home ? {home} : {})};
+    const response = await configRequest("/api/config/profile-login", payload, login.token);
     login.job = response.job;
     if (profilePicker.login !== login) {
       cancelProfileJob(login);
@@ -661,7 +684,7 @@ async function startProfileLogin() {
       if (profilePicker.login !== login) return;
       byId("profile-login").close();
       renderCold();
-      configToast("飞书登录成功，已保存 Profile。");
+      configToast(singleInstance() ? "登录成功，可刷新会话或新建转发线路。" : "飞书登录成功，已保存 Profile。");
       return;
     }
   } catch (error) {
@@ -762,7 +785,7 @@ function routeAccounts(rule, source) {
   const collect = path && (profilePicker.profiles.find(row => profileKey(row.path) === profileKey(path))?.name ||
     profileKey(path).split("/").at(-1));
   const send = [...new Set((rule.targets || []).map(target => target.sender_account_id).filter(Boolean))];
-  return [collect && "收 " + collect, send.length && "发 " + send.join("、")].filter(Boolean).join(" · ");
+  return [collect && "收 " + accountLabel(collect), send.length && "发 " + send.map(accountLabel).join("、")].filter(Boolean).join(" · ");
 }
 
 function endpoint(label, name, note) {
@@ -793,6 +816,36 @@ function coldSwitch(on, caption, accessibleName, change, available = true) {
   return label;
 }
 
+function updateFlow(dirty) {
+  const single = singleInstance();
+  const login = byId("cold-login");
+  const create = byId("cold-new");
+  const save = byId("cold-save");
+  const ready = single && customerProfiles(configState.model.single_customer).length > 0;
+  const hasLines = Boolean(coldDraft().rules?.length);
+  byId("profile-management-title").textContent = single ? "1 · 扫码登录飞书账号" : "客户与飞书账号管理";
+  byId("cold-title").textContent = single ? "2 · 配置转发线路" : "转发线路";
+  byId("cold-advanced").querySelector("summary").textContent = single ?
+    "采集源与账号高级管理" : "客户、采集源与账号高级管理";
+  byId("customer-new").hidden = single;
+  byId("wizard-steps").firstElementChild.hidden = single;
+  for (const id of ["login-step", "line-step", "apply-step"]) byId(id).hidden = !single;
+  login.classList.toggle("primary-btn", single && !ready);
+  create.classList.toggle("primary-btn", ready && !hasLines && !dirty);
+  if (single) {
+    setPill(byId("login-step"), ready ? "已登录" : "待扫码", ready ? "good" : "neutral");
+    setPill(byId("line-progress"), !ready ? "请先扫码登录" : hasLines ? "已配置" : "待配置",
+      ready && hasLines ? "good" : "neutral");
+    create.disabled ||= !ready;
+    byId("apply-progress").textContent = dirty ? "点击保存后立即生效" : hasLines ? "已保存" : "配置线路后保存";
+    byId("line-step").append(create);
+    byId("apply-actions").append(byId("cold-dirty"), save);
+  } else if (save.parentElement !== byId("line-toolbar")) {
+    byId("line-toolbar").append(create, save);
+    byId("line-step").after(byId("cold-dirty"));
+  }
+}
+
 function updateColdControls() {
   const model = configState.model;
   const locked = model.cold_locked;
@@ -813,6 +866,7 @@ function updateColdControls() {
   byId("customer-new").disabled = !coldEditable();
   save.textContent = model.mode === "companion" ? "保存并热重载" : "保存并生效";
   byId("cold-dirty").hidden = !dirty;
+  updateFlow(dirty);
   byId("cold-reload").disabled = configState.busy || chatPicker.loading;
 }
 
@@ -839,7 +893,7 @@ function coldLine(rule, source, customer) {
   const {title, route} = ruleLabels(rule, source);
   const origin = endpoint("线路", title, sourceNote(source));
   if (title !== route) origin.append(element("span", route));
-  if (customer) origin.append(element("small", customer.customer_name, "muted"));
+  if (customer && !singleInstance()) origin.append(element("small", customer.customer_name, "muted"));
   const accounts = routeAccounts(rule, source);
   if (accounts) origin.append(element("small", accounts, "muted"));
   const flow = element("div", undefined, "cold-flow");
@@ -934,8 +988,8 @@ function coldManagement(draft) {
     return row(sourceName(source), sourceNote(source) + (active ? "" : " · 闲置"), controls);
   });
   const accounts = Object.entries(deployment().real_accounts || {}).map(([alias, account]) =>
-    row(alias, account.user_data_dir));
-  return [group("客户", customers, "暂无客户"), group("采集源", sources, "暂无采集源"),
+    row(accountLabel(alias), account.user_data_dir));
+  return [...(singleInstance() ? [] : [group("客户", customers, "暂无客户")]), group("采集源", sources, "暂无采集源"),
     group("真人发送账号", accounts, "暂无已配置账号")];
 }
 
@@ -947,13 +1001,13 @@ const profileByPath = path => profilePicker.profiles.find(profile => profileKey(
 
 function renderCustomerProfiles() {
   const customers = coldDraft().customers || [];
-  const groups = [...customers, {customer_id: null, customer_name: "待认领账号"}];
+  const groups = singleInstance() ? customers.filter(row => row.customer_id === configState.model.single_customer) : [...customers, {customer_id: null, customer_name: "待认领账号"}];
   const sections = [];
   for (const customer of groups) {
     const profiles = profilePicker.profiles.filter(row => (row.customer_id || null) === customer.customer_id);
     if (!customer.customer_id && !profiles.length) continue;
     const section = element("section", undefined, "customer-profile-group");
-    section.append(element("h3", customer.customer_name));
+    if (!singleInstance()) section.append(element("h3", customer.customer_name));
     const grid = element("div", undefined, "customer-profile-grid");
     for (const profile of profiles) {
       const card = element("article", undefined, "panel customer-profile");
@@ -962,12 +1016,12 @@ function renderCustomerProfiles() {
       setPill(session, profile.logged_in ? "已验证登录" : "登录待确认", profile.logged_in ? "good" : "caution");
       const role = profile.collecting ? (profile.sending ? "采集+代发" : "采集中") : (profile.sending ? "代发中" : "空闲");
       state.append(session, element("span", role, "muted"));
-      card.append(element("strong", profile.name), state);
+      card.append(element("strong", accountLabel(profile.name)), state);
       if (customer.customer_id) {
         const actions = element("div", undefined, "actions");
         const status = element("span", [refreshSummary(profile), profile.refreshMessage].filter(Boolean).join(" · "), "muted");
         status.setAttribute("role", "status");
-        const refresh = coldButton("刷新群列表", () =>
+        const refresh = coldButton(singleInstance() ? "刷新会话列表" : "刷新群列表", () =>
           discoverChats({}, profile.path, () => {}, customer.customer_id));
         refresh.disabled ||= !profile.logged_in;
         actions.append(refresh);
@@ -984,7 +1038,7 @@ function renderCustomerProfiles() {
           const filter = () => {
             const query = normalizedChatName(search.querySelector("input").value);
             const matches = chats.filter(chat => normalizedChatName(chat.name + " " + chat.chat_id).includes(query));
-            list.replaceChildren(...matches.map(chat => element("li", chat.name + " · " + chat.chat_id)));
+            list.replaceChildren(...matches.map(chat => element("li", typedChatLabel(chat) + " · " + chat.chat_id)));
           };
           search.addEventListener("input", filter);
           detail.append(search, list);
@@ -1013,7 +1067,7 @@ function renderCustomerProfiles() {
     sections.push(section);
   }
   byId("customer-profiles").replaceChildren(...(sections.length ? sections : [
-    element("p", "扫码登录时可同时新建客户。", "field-help"),
+    element("p", singleInstance() ? "使用飞书手机端扫码，登录后刷新会话列表。" : "扫码登录时可同时新建客户。", "field-help"),
   ]));
 }
 
@@ -1093,7 +1147,7 @@ function chatChoices(records, selected, group, change, opposite) {
       if (coldEditable() && input.checked) change(chat);
     });
     const name = element("span");
-    name.append(element("strong", chat.name), element("small", chat.note || chat.chat_id, "cold-id"));
+    name.append(element("strong", typedChatLabel(chat)), element("small", chat.note || chat.chat_id, "cold-id"));
     label.append(input, name);
     entries.push([label, normalizedChatName(chat.name + " " + chat.chat_id)]);
   }
@@ -1130,10 +1184,10 @@ function openWizard(originalRule = null, copy = false) {
   const legacyTargets = rule?.targets.length > 1 ? rule.targets : [];
   const target = rule?.targets[0];
   chatPicker.wizard = {
-    step: 0, rule, profile, sourceManualId: "",
+    step: singleInstance() ? 1 : 0, rule, profile, sourceManualId: "",
     chats: [], selected: original, original, message: "",
     legacyTargets, legacyIndex: "", target: legacyTargets.length ? null : newTarget(target?.sender_type, target),
-    customer: originalRule?.customer_id || "",
+    customer: originalRule?.customer_id || configState.model.single_customer || "",
     name: rule?.rule_name || "",
     filters: Object.fromEntries(filterFields.map(([name]) => [name, [...(originalRule?.[name] || [])]])),
     images: !originalRule || webhookOnly(originalRule) || (originalRule.allow_image ?? true),
@@ -1191,7 +1245,7 @@ async function discoverChats(state, profile, update, customer) {
       if (nativeChat.test(chat.chat_id)) chatPicker.discovered.set(chat.chat_id, chat);
     }
     rememberChatNames(state.chats);
-    state.message = state.chats.length ? "已读取 " + state.chats.length + " 个可见会话，类型未确认。" : "侧边栏暂无可读取的会话。";
+    state.message = state.chats.length ? "已读取 " + state.chats.length + " 个会话。" : "侧边栏暂无可读取的会话。";
   } catch (error) {
     state.message = error.message;
   } finally {
@@ -1208,7 +1262,7 @@ async function discoverChats(state, profile, update, customer) {
 
 function sourceStep(wizard) {
   const browser = element("div", undefined, "chat-browser");
-  const options = customerProfiles(wizard.customer).map(row => [row.path, row.name]);
+  const options = customerProfiles(wizard.customer).map(row => [row.path, accountLabel(row.name)]);
   if (!options.some(([path]) => profileKey(path) === profileKey(wizard.profile))) {
     wizard.profile = options.length === 1 ? options[0][0] : "";
     if (wizard.selected?.source?.source_type === "FEISHU_CHAT") wizard.selected = null;
@@ -1267,7 +1321,7 @@ function sourceStep(wizard) {
   const status = element("p", undefined, "field-help");
   status.setAttribute("role", "status");
   browser.append(choice);
-  if (!options.length) browser.append(element("p", "请到顶部「客户与飞书账号管理」扫码登录。", "field-help"));
+  if (!options.length) browser.append(element("p", "请先扫码登录飞书账号。", "field-help"));
   browser.append(refresh, status, area, manual);
   refreshList();
   return browser;
@@ -1384,8 +1438,8 @@ function realAccountFields(target, wizard) {
   const accounts = Object.entries(profilePicker.senderPaths).filter(([, path]) =>
     allowed.some(row => profileKey(row.path) === profileKey(path)));
   const scanned = allowed.filter(row => !accounts.some(([, path]) => profileKey(path) === profileKey(row.path)));
-  const options = [...accounts.map(([id, path]) => [id, id + " · " + path]), ...scanned.map(row =>
-    ["profile:" + row.path, row.name])];
+  const options = [...accounts.map(([id, path]) => [id, singleInstance() ? accountLabel(profileByPath(path)?.name || id) : id + " · " + path]), ...scanned.map(row =>
+    ["profile:" + row.path, accountLabel(row.name)])];
   const choose = (value, path) => {
     target.senderChoice = value;
     target.profile = path;
@@ -1424,7 +1478,7 @@ function realAccountFields(target, wizard) {
         scanned.find(row => "profile:" + row.path === value)?.path || "");
       renderWizard();
     }));
-  if (!options.length) fields.append(element("p", "请到顶部「客户与飞书账号管理」扫码登录。", "field-help"));
+  if (!options.length) fields.append(element("p", "请先扫码登录飞书账号。", "field-help"));
   const refresh = configButton("刷新群列表", "action-btn", () => discoverChats(target, target.profile, refreshList));
   refresh.disabled = !target.profile.trim();
   const status = element("p", undefined, "field-help");
@@ -1536,7 +1590,7 @@ function renderWizard() {
     if (index === wizard.step) step.setAttribute("aria-current", "step");
     else step.removeAttribute("aria-current");
   });
-  byId("wizard-back").hidden = wizard.step === 0;
+  byId("wizard-back").hidden = wizard.step === (singleInstance() ? 1 : 0);
   byId("wizard-next").textContent = wizard.step === 3 ? (wizard.rule ? "完成编辑" : "添加线路") : "下一步";
   wizardError(wizardConflict(wizard) ? sameChatMessage : "");
   updateWizardControls();
@@ -1801,11 +1855,11 @@ function ruleList(draft, section) {
   search.placeholder = "搜索规则、源群、目标群或关键词";
   search.setAttribute("aria-label", "搜索转发规则");
   search.value = configState.filter;
-  const fields = ruleGroups.find(([key]) => key === "rules")[3];
+  const fields = ruleGroups.find(([key]) => key === "rules")[3].filter(([key]) => !singleInstance() || key !== "customer_id");
   const rows = draft.rules ||= [];
   tools.append(search, configButton("新增规则", "action-btn primary-btn", () => {
     const row = newConfigRecord(fields);
-    row.customer_id = draft.customers?.[0]?.customer_id || "";
+    row.customer_id = configState.model.single_customer ?? draft.customers?.[0]?.customer_id ?? "";
     row.source_id = draft.sources?.[0]?.source_id || "";
     row.targets = [newConfigRecord(targetFields)];
     rows.push(row);
@@ -1828,7 +1882,7 @@ function ruleList(draft, section) {
       const identity = element("span");
       const accounts = routeAccounts(row, source);
       identity.append(element("strong", title), element("small",
-        [customer?.customer_name || row.customer_id || "未选客户", accounts, row.rule_id].filter(Boolean).join(" · "), "rule-meta"));
+        [singleInstance() ? "" : customer?.customer_name || row.customer_id || "未选客户", accounts, row.rule_id].filter(Boolean).join(" · "), "rule-meta"));
       const filters = [row.include_keywords?.length && "包含 " + row.include_keywords.join("、"),
         row.exclude_keywords?.length && "排除 " + row.exclude_keywords.join("、")].filter(Boolean).join(" · ");
       summary.replaceChildren(identity, element("span", route), element("span", filters || "不限关键词", "rule-meta"),
@@ -1919,13 +1973,13 @@ function ruleList(draft, section) {
       if (!item.hidden) count++;
     }
     empty.hidden = count > 0;
-    empty.textContent = rows.length ? "没有匹配的规则，可更换搜索条件。" : "暂无转发规则。先配置客户和采集源，再新增规则。";
+    empty.textContent = rows.length ? "没有匹配的规则，可更换搜索条件。" : "暂无转发规则。请先配置采集源。";
     byId("editor-count").textContent = query ? count + " / " + rows.length + " 条" : rows.length + " 条";
   };
   search.addEventListener("input", filter);
   filter();
 
-  const entities = disclosure("客户与采集源", "entity-group");
+  const entities = disclosure(singleInstance() ? "采集源" : "客户与采集源", "entity-group");
   entities.open = configState.entitiesOpen;
   entities.addEventListener("change", () => {
     // Refresh derived labels and choices without replacing the field being edited.
@@ -1946,7 +2000,7 @@ function ruleList(draft, section) {
     if (entities.isConnected) configState.entitiesOpen = entities.open;
   });
   const protection = protectionMap("rules", section);
-  for (const [key, title, , groupFields] of ruleGroups.filter(([key]) => key !== "rules")) {
+  for (const [key, title, , groupFields] of ruleGroups.filter(([key]) => key !== "rules" && (!singleInstance() || key !== "customers"))) {
     entities.append(configRows(title, draft[key] ||= [], groupFields, row => protectedFor("rules", key, row, protection), key));
   }
   list.append(entities);
