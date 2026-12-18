@@ -44,6 +44,7 @@ from fwd.adapters.sources.feishu_web_source import (
     SourceError,
 )
 from fwd.application.ingestion_service import _normalize
+from fwd.cli import feishu_login
 from fwd.cli.main import Deployment, Routes, Settings
 from fwd.domain.models import (
     ForwardTarget,
@@ -465,6 +466,23 @@ async def site(offline_browser, request):
 
 def mid(position):
     return f"30000000000000000{position:02d}"
+
+
+async def test_sender_identity_waits_for_editor_in_current_chat(site):
+    page, _ = site
+    await PlaywrightFeishuPageProtocol().open_chat(page, GROUP)
+    await page.evaluate("""() => {
+        const editor = document.querySelector(".chatEditorContainer");
+        const props = editor.__reactInternalInstance$offline.return.memoizedProps;
+        document.querySelector("aside").lastElementChild.remove();
+        const user = props.currentUser;
+        props.currentUser = null;
+        setTimeout(() => { props.currentUser = user; }, 400);
+        document.querySelector("aside").addEventListener("click", () => window.switched = true);
+    }""")
+    assert await feishu_login.messenger_account(page, HOME) == ME
+    assert not await page.evaluate("window.switched")
+    assert await feishu_login.messenger_account(page, "https://other.feishu.cn/next/messenger/") is None
 
 
 async def test_lists_verified_visible_chats_and_restores_active_chat(site):
