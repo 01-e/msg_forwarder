@@ -23,7 +23,7 @@
             <span id="cold-version" class="muted">配置版本 —</span>
           </div>
           <div class="actions" id="line-toolbar">
-            <button id="cold-new" class="action-btn" type="button" disabled>+ 新建转发线路</button>
+            <button id="cold-new" class="action-btn primary-btn" type="button" disabled>+ 新建转发线路</button>
             <button id="cold-save" class="action-btn" type="button" disabled>保存并热重载</button>
           </div>
         </div>
@@ -126,8 +126,12 @@
                 <input id="profile-login-home" type="url" placeholder="https://租户.feishu.cn/next/messenger/" autocomplete="off">
               </label>
             </details>
-            <p id="profile-login-status" role="status" class="field-help"></p>
-            <img id="profile-login-qr" alt="飞书登录二维码" hidden>
+            <div id="login-progress" hidden>
+              <span class="spinner" aria-hidden="true" hidden></span>
+              <img id="profile-login-qr" alt="飞书登录二维码" hidden>
+              <p id="profile-login-status" role="status"></p>
+              <span id="login-elapsed" class="muted" role="timer" hidden></span>
+            </div>
           </div>
           <footer class="wizard-foot">
             <button id="profile-login-close" class="action-btn" type="button">取消</button>

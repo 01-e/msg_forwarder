@@ -276,7 +276,7 @@ const configState = {
   tab: "rules", model: null, drafts: {}, dirty: new Set(), busy: false, toast: null,
   pending: null, invalid: null, filter: "", openRows: new WeakSet(), entitiesOpen: false,
 };
-const chatPicker = {wizard: null, bindings: [], webhooks: new Map(), discovered: new Map(), loading: false, checking: false};
+const chatPicker = {wizard: null, bindings: [], webhooks: new Map(), discovered: new Map(), loading: "", checking: false};
 const profilePicker = {profiles: [], senderPaths: {}, login: null};
 const newProfileCustomer = ":new";
 const inColdMode = () => Boolean(configState.model?.managed);
@@ -621,6 +621,12 @@ function profileLoginControls() {
 }
 
 function showProfileLogin(message, qr) {
+  const panel = byId("login-progress");
+  const busy = Boolean(profilePicker.login?.busy);
+  panel.hidden = !message;
+  panel.classList.toggle("waiting", busy);
+  panel.querySelector(".spinner").hidden = !busy || Boolean(qr);
+  byId("login-elapsed").hidden = !busy;
   const image = byId("profile-login-qr");
   if (qr) {
     const url = "data:image/png;base64," + qr;
@@ -658,7 +664,13 @@ async function startProfileLogin() {
     return;
   }
   login.busy = true;
-  showProfileLogin("正在启动 Chromium…", "");
+  const started = performance.now();
+  const tick = () => {
+    byId("login-elapsed").textContent = "已等待 " + Math.floor((performance.now() - started) / 1000) + "s";
+  };
+  tick();
+  login.timer = setInterval(tick, 1000);
+  showProfileLogin("正在启动无头浏览器…", "");
   try {
     const owner = customer === newProfileCustomer ? {new_customer: newCustomer} : {customer_id: customer};
     const payload = singleInstance() ? (name ? {relogin: name} : {}) : {...owner, name, ...(home ? {home} : {})};
@@ -672,14 +684,13 @@ async function startProfileLogin() {
       const state = await configRequest("/api/config/profile-login/status", {job: login.job}, login.token);
       if (profilePicker.login !== login) return;
       if (state.state === "starting" || state.state === "qr_ready") {
-        showProfileLogin(state.qr ? "请使用飞书扫码，并在手机上确认登录。" : "正在打开飞书登录页面…", state.qr);
+        showProfileLogin(state.qr ? "等待手机飞书扫码确认…" : "正在加载飞书登录页…", state.qr);
         await new Promise(resolve => setTimeout(resolve, 900));
         continue;
       }
       login.job = "";
-      login.busy = false;
-      showProfileLogin("正在刷新账号列表…", "");
       if (state.state !== "succeeded") throw new Error(state.message || "扫码登录未完成，请重试。");
+      showProfileLogin("登录成功，正在同步账号…", "");
       const current = await configRequest("/api/config");
       if (current.token === login.token) {
         if (customer === newProfileCustomer && configState.dirty.has("rules")) {
@@ -701,6 +712,8 @@ async function startProfileLogin() {
     login.job = "";
     login.busy = false;
     if (profilePicker.login === login) showProfileLogin(error.message, "");
+  } finally {
+    clearInterval(login.timer);
   }
 }
 
@@ -840,10 +853,9 @@ function updateFlow(dirty) {
   byId("wizard-steps").firstElementChild.hidden = single;
   for (const id of ["login-step", "line-step", "apply-step"]) byId(id).hidden = !single;
   login.classList.toggle("primary-btn", single && !ready);
-  create.classList.toggle("primary-btn", ready && !hasLines && !dirty);
   if (single) {
     setPill(byId("login-step"), ready ? "已登录" : "待扫码", ready ? "good" : "neutral");
-    setPill(byId("line-progress"), !ready ? "请先扫码登录" : hasLines ? "已配置" : "待配置",
+    setPill(byId("line-progress"), !ready ? "请先完成第 1 步扫码登录" : hasLines ? "已配置" : "待配置",
       ready && hasLines ? "good" : "neutral");
     create.disabled ||= !ready;
     byId("apply-progress").textContent = dirty ? "点击保存后立即生效" : hasLines ? "已保存" : "配置线路后保存";
@@ -1033,7 +1045,7 @@ function renderCustomerProfiles() {
         const status = element("span", [refreshSummary(profile), profile.refreshMessage].filter(Boolean).join(" · "), "muted");
         status.setAttribute("role", "status");
         const refresh = coldButton(singleInstance() ? "刷新会话列表" : "刷新群列表", () =>
-          discoverChats({}, profile.path, () => {}, customer.customer_id));
+          discoverChats({}, profile.path, customer.customer_id));
         refresh.disabled ||= !profile.logged_in;
         actions.append(refresh);
         if (/^\.\.\/profiles\/[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(profile.path.replaceAll("\\", "/"))) {
@@ -1041,8 +1053,14 @@ function renderCustomerProfiles() {
         }
         card.append(actions, status);
         const chats = cachedChats.get(profileKey(profile.path));
-        if (chats?.length) {
+        if (chatPicker.loading === profileKey(profile.path)) {
+          showChatProgress(refresh, status);
+        } else if (chats?.length) {
           const detail = element("details");
+          detail.open = Boolean(profile.showChats);
+          detail.addEventListener("toggle", () => {
+            if (detail.isConnected) profile.showChats = detail.open;
+          });
           detail.append(element("summary", "查看会话"));
           const search = chatSearch("搜索群名或会话 ID");
           const list = element("ul", undefined, "account-chat-list");
@@ -1203,7 +1221,7 @@ function newTarget(type = WEBHOOK, original = null) {
   const account = original?.sender_account_id || "";
   const alias = original?.target_id || "";
   const id = original && type === REAL_ACCOUNT && targetChatId(original);
-  return {type, alias, account, original, profile: "", senderChoice: account, senderVerified: false,
+  return {type, alias, account, original, profile: "", senderChoice: account,
     manual: "", url: "", conversationId: "", webhookMode: "existing",
     selected: id ? {chat_id: id, name: targetName(original)} : null, chats: [], message: ""};
 }
@@ -1243,22 +1261,37 @@ function updateWizardControls() {
   if (!wizard) return;
   const enabled = coldEditable();
   byId("wizard-form-fields").disabled = !enabled;
-  byId("wizard-next").disabled = !enabled || (wizard.step === 0 && !wizard.customer);
+  const checkingSender = wizard.step === 2 && wizard.target?.type === REAL_ACCOUNT &&
+    wizard.target.profile && !verifiedSender(wizard.target, wizard);
+  byId("wizard-next").disabled = !enabled || (wizard.step === 0 && !wizard.customer) || Boolean(checkingSender);
   byId("wizard-back").disabled = !enabled;
   if (configState.model.cold_locked) wizardError("运行中 · 只读锁定。停服后可继续编辑。");
 }
 
-async function discoverChats(state, profile, update, customer) {
+function showChatProgress(button, status, checkingSender = false) {
+  button.disabled = true;
+  markBusy(button, true);
+  button.classList.add("reading");
+  const spinner = element("span", undefined, "spinner");
+  spinner.setAttribute("aria-hidden", "true");
+  button.replaceChildren(spinner, "正在读取会话…");
+  status.classList.add("chat-progress");
+  status.textContent = "正在滚动读取飞书会话列表，通常需要 10–30 秒…";
+  if (checkingSender) status.prepend(element("strong", "正在读取会话与校验账号身份，请稍候"));
+  const skeleton = element("span", undefined, "chat-skeleton");
+  skeleton.setAttribute("aria-hidden", "true");
+  skeleton.append(element("span"), element("span"), element("span"));
+  status.append(skeleton);
+}
+
+async function discoverChats(state, profile, customer) {
   if (!coldEditable() || !profile.trim()) return;
   const wizard = chatPicker.wizard;
-  chatPicker.loading = true;
+  chatPicker.loading = profileKey(profile);
   updateColdControls();
-  updateWizardControls();
-  state.message = "正在读取会话…";
-  const account = profileByPath(profile);
-  if (account) account.refreshMessage = state.message;
   renderCustomerProfiles();
-  update();
+  if (wizard) renderWizard();
+  if (state.type === REAL_ACCOUNT) state.checkedProfile = profile;
   try {
     const result = await configRequest("/api/config/chats", {
       profile: profile.trim(), customer_id: customer || wizard?.customer,
@@ -1271,11 +1304,12 @@ async function discoverChats(state, profile, update, customer) {
     }
     state.chats = result.chats;
     cachedChats.set(profileKey(profile), result.chats);
+    const account = profileByPath(profile);
     if (account) Object.assign(account, {
       refreshed_at_ms: result.refreshed_at_ms, chat_count: result.chat_count,
       sender_verified: result.sender_verified ?? account.sender_verified,
     });
-    if (state.type === REAL_ACCOUNT && result.sender_verified !== undefined) state.senderVerified = result.sender_verified;
+    if (account && !wizard) account.showChats = true;
     for (const chat of state.chats) {
       if (nativeChat.test(chat.chat_id)) chatPicker.discovered.set(chat.chat_id, chat);
     }
@@ -1283,14 +1317,14 @@ async function discoverChats(state, profile, update, customer) {
     state.message = state.chats.length ? "已读取 " + state.chats.length + " 个会话。" : "侧边栏暂无可读取的会话。";
   } catch (error) {
     state.message = error.message;
+    const account = profileByPath(profile);
+    if (account) account.sender_verified = false;
   } finally {
-    if (account) account.refreshMessage = state.message;
-    chatPicker.loading = false;
+    const profileRow = profileByPath(profile);
+    if (profileRow) profileRow.refreshMessage = state.message;
+    chatPicker.loading = "";
     renderCold();
-    if (chatPicker.wizard === wizard && wizard) {
-      update();
-      updateWizardControls();
-    }
+    if (wizard && chatPicker.wizard === wizard) renderWizard();
     if (configState.model.mode === "cold") void refreshColdGate();
   }
 }
@@ -1341,13 +1375,14 @@ function sourceStep(wizard) {
       setProfile(value);
       renderWizard();
     });
-  const refresh = configButton("刷新群列表", "action-btn", () => discoverChats(wizard, wizard.profile, refreshList));
+  const refresh = configButton("刷新群列表", "action-btn", () => discoverChats(wizard, wizard.profile));
   const status = element("p", undefined, "field-help");
   status.setAttribute("role", "status");
   browser.append(choice);
   if (!options.length) browser.append(element("p", "请先扫码登录飞书账号。", "field-help"));
   browser.append(refresh, status, area);
-  refreshList();
+  if (chatPicker.loading) showChatProgress(refresh, status);
+  else refreshList();
   return browser;
 }
 
@@ -1385,12 +1420,13 @@ function webhookFields(target, wizard) {
   const refreshStatus = element("p", target.message || refreshSummary(profileByPath(wizard.profile)), "field-help");
   refreshStatus.setAttribute("role", "status");
   const refresh = configButton("刷新群列表", "action-btn", () =>
-    discoverChats(target, wizard.profile, () => {
-      if (chatPicker.loading) refreshStatus.textContent = target.message;
-      else renderWizard();
-    }));
+    discoverChats(target, wizard.profile));
   refresh.disabled = !wizard.profile;
   fields.append(refresh, refreshStatus);
+  if (chatPicker.loading) {
+    showChatProgress(refresh, refreshStatus);
+    return fields;
+  }
   if (target.webhookMode === "new") {
     const alias = wizardInput("目标别名", target.alias, value => { target.alias = value; wizardError(); },
       {placeholder: "例如 webhook_demo"});
@@ -1443,6 +1479,11 @@ function webhookFields(target, wizard) {
   return fields;
 }
 
+function verifiedSender(target, wizard) {
+  return customerProfiles(wizard.customer).some(row =>
+    profileKey(row.path) === profileKey(target.profile) && row.sender_verified);
+}
+
 function realAccountFields(target, wizard) {
   const fields = element("div", undefined, "chat-browser");
   const allowed = customerProfiles(wizard.customer);
@@ -1458,7 +1499,7 @@ function realAccountFields(target, wizard) {
     const staged = chatPicker.bindings.find(row => row.profile && profileKey(row.profile) === profileKey(path));
     const name = path.replace(/\\/g, "/").split("/").at(-1)?.replace(/[^\w-]/g, "_") || "sender";
     target.account = path ? alias || staged?.sender_account_id || "profile-" + name + "-" + crypto.randomUUID() : "";
-    target.senderVerified = Boolean(alias || scanned.find(row => profileKey(row.path) === profileKey(path))?.sender_verified);
+    target.checkedProfile = "";
     target.chats = [];
     target.selected = null;
     target.manual = "";
@@ -1490,7 +1531,7 @@ function realAccountFields(target, wizard) {
       renderWizard();
     }));
   if (!options.length) fields.append(element("p", "请先扫码登录飞书账号。", "field-help"));
-  const refresh = configButton("刷新群列表", "action-btn", () => discoverChats(target, target.profile, refreshList));
+  const refresh = configButton("刷新群列表", "action-btn", () => discoverChats(target, target.profile));
   refresh.disabled = !target.profile.trim();
   const status = element("p", undefined, "field-help");
   status.setAttribute("role", "status");
@@ -1506,8 +1547,25 @@ function realAccountFields(target, wizard) {
   const manualInput = manual.querySelector("input");
   manualInput.inputMode = "numeric";
   manualInput.disabled = !target.profile.trim();
-  fields.append(refresh, status, area, manual);
+  fields.append(refresh, status);
+  if (chatPicker.loading) {
+    showChatProgress(refresh, status, true);
+    return fields;
+  }
+  fields.append(area, manual);
   refreshList();
+  if (target.profile && !verifiedSender(target, wizard)) {
+    if (target.checkedProfile !== target.profile && coldEditable()) {
+      target.checkedProfile = target.profile;
+      queueMicrotask(() => {
+        if (chatPicker.wizard === wizard && wizard.target === target && wizard.step === 2) {
+          void discoverChats(target, target.profile);
+        }
+      });
+    } else {
+      status.append(element("strong", " 已登录，暂未获取发送身份。请刷新群列表重试。"));
+    }
+  }
   return fields;
 }
 
@@ -1637,7 +1695,7 @@ function resolveWizardTarget(target) {
   const chat = manual ? {chat_id: manual} : target.selected;
   if (!target.account || !chat) throw new Error("请选择真人发送账号及一个目标群，或填入目标群 ID。");
   const registered = Object.hasOwn(deployment().real_accounts || {}, target.account);
-  if (!registered && !target.senderVerified) throw new Error("请先扫码登录或拉取群列表以验证发送账号身份。");
+  if (!verifiedSender(target, chatPicker.wizard)) throw new Error("暂未获取发送身份，请刷新群列表重试。");
   const matches = realBindings().filter(item => item.sender_account_id === target.account &&
     item.conversation_id === chat.chat_id);
   let real = matches.find(item => item.target_id === target.original?.target_id) || matches[0];
@@ -2454,6 +2512,7 @@ byId("profile-login-customer").addEventListener("change", profileLoginControls);
 byId("profile-login-customer-name").addEventListener("input", profileLoginControls);
 byId("profile-login-close").addEventListener("click", () => byId("profile-login").close());
 byId("profile-login").addEventListener("close", () => {
+  clearInterval(profilePicker.login?.timer);
   cancelProfileJob(profilePicker.login);
   profilePicker.login = null;
   showProfileLogin("", "");
