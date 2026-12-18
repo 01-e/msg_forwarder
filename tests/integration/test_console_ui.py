@@ -679,7 +679,7 @@ def test_empty_console_layout_optional_environment_and_rule_application(tmp_path
         css = page.request.get(url + "/console.css").text().lower()
         assert not any(effect in css for effect in ("backdrop-filter", "gradient(", "text-shadow"))
         shadows = [rule.split("{")[0].strip() for rule in css.split("}") if "box-shadow" in rule]
-        assert shadows == [".primary-btn:enabled"]
+        assert shadows == [".panel:not(#activity .panel)", ".primary-btn:enabled"]
         expect(page.get_by_role("button", name="新增规则")).to_be_visible()
         expect(page.get_by_role("button", name="重启服务", exact=True)).to_be_disabled()
         expect(page.get_by_role("button", name="环境与告警")).to_be_hidden()
