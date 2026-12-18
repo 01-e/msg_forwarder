@@ -282,7 +282,11 @@ class FleetFiles:
             path = self.runtime(name)
             entries = list(_contents(path))
             verify()
+            if self.read(name) != item:
+                raise invalid("复核期间配置或目录已变化，已停止清理。")
             for entry, directory in entries:
+                if entry.resolve(strict=True) != entry:
+                    raise invalid("数据目录路径发生跳转，已停止清理。")
                 _remove(entry, directory=directory)
 
         _retry_removal(clean, "清理客户数据目录")

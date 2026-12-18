@@ -158,3 +158,14 @@ def test_cleanup_rejects_hardlinks_before_touching_files(tmp_path):
     with pytest.raises(ConsoleConfigError):
         repo.empty_local(item, lambda: None)
     assert outside.exists() and (root / "regular").exists()
+
+
+def test_cleanup_rechecks_registration_after_mount_inventory(tmp_path):
+    repo = files.FleetFiles(tmp_path)
+    with repo.lock():
+        item = repo.create("demo", set(), set())
+    sentinel = repo.runtime(item["CLIENT_NAME"]) / "keep"
+    sentinel.touch()
+    with pytest.raises(ConsoleConfigError, match="复核期间"):
+        repo.empty_local(item, lambda: repo.update(item, "next:v2"))
+    assert sentinel.exists()
