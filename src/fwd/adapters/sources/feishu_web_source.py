@@ -1357,6 +1357,23 @@ class FeishuWebSource(_Private):
             pass
         raise SourceError(reason)
 
+    async def _history_window(self, page: Page, start: int, end: int) -> list[MessageSnapshot]:
+        # A stalled history viewport should not tear down a working live observer
+        # and the sender sharing its browser. Never retry ingestion callbacks here.
+        for attempt in range(2):
+            try:
+                history = self._parser.history(page, start_ms=start, end_ms=end)
+                async with asyncio.timeout(self._timeout):
+                    return [row async for row in history if start <= row.source_created_ms <= end]
+            except TimeoutError:
+                async with asyncio.timeout(self._timeout):
+                    if await self._parser.probe(page) != "ready":
+                        raise
+                structlog.get_logger().warning(
+                    "Feishu history read timed out", source_id=self._channel.source_id, attempt=attempt + 1,
+                )
+        raise SourceError("feishu_history_coverage_unverified")
+
     async def _recover(
         self, page: Page, watermark: int, recovered: int, since: int | None
     ) -> None:
@@ -1372,13 +1389,7 @@ class FeishuWebSource(_Private):
             if start is not None:
                 if start > recovered:
                     raise _Fault("invalid_recovery_window")
-                history = self._parser.history(page, start_ms=start, end_ms=recovered)
-                async with asyncio.timeout(self._timeout):
-                    rows = [
-                        row
-                        async for row in history
-                        if start <= row.source_created_ms <= recovered
-                    ]
+                rows = await self._history_window(page, start, recovered)
                 for row in sorted(rows, key=lambda item: item.source_created_ms):
                     await self._handoff(page, row)
         self._last_window = (watermark, recovered)

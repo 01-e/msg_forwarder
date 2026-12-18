@@ -1763,3 +1763,23 @@ async def test_live_page_navigation_keeps_sender_and_recovers_after_assistant_re
         assert len(rig.sessions) == 1 and not rig.sessions[0].close.called
     finally:
         await sender.close(2)
+
+
+@pytest.mark.parametrize("stalls", [1, 2])
+async def test_history_timeout_keeps_healthy_observer_and_shared_browser(rig, stalls):
+    rig.hooks.state = web.RecoveryState(rig.clock - 10, rig.clock - 5)
+    rig.parser.rows = [row("missed", rig.clock - 3)]
+
+    async def blocked_viewport():
+        if len(rig.parser.requests) == 1:
+            rig.parser.edges[-1].events.append(row("buffered", rig.clock))
+        if len(rig.parser.requests) <= stalls:
+            raise TimeoutError()
+
+    rig.parser.during_history = blocked_viewport
+    await rig.start()
+    await rig.parser.feed(row("live", rig.clock + 1))
+    expected = (["missed"] if stalls == 1 else []) + ["buffered", "live"]
+    assert [call.args[0].native_msg_id for call in rig.callbacks.on_message.await_args_list] == expected
+    assert len(rig.sessions) == 1 and rig.statuses == [ONLINE]
+    assert len(rig.parser.requests) == 2 and rig.parser.requests[0] == rig.parser.requests[1]
