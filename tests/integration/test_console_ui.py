@@ -123,7 +123,7 @@ def field(page, path):
     return page.locator(f'[data-path="{path}"]')
 
 
-def stub_sidebar(page, chats_by_profile):
+def stub_sidebar(page, chats_by_profile, kinds=None):
     def respond(route):
         profile = route.request.post_data_json["profile"]
         route.fulfill(json={
@@ -131,7 +131,7 @@ def stub_sidebar(page, chats_by_profile):
             "refreshed_at_ms": 1_765_000_000_000,
             "chat_count": len(chats_by_profile[profile]),
             "chats": [
-                {"chat_id": chat_id, "name": name, "chat_type": "unknown",
+                {"chat_id": chat_id, "name": name, "chat_type": (kinds or {}).get(chat_id, "unknown"),
                  "home_url": "https://fixture.feishu.cn/next/messenger/"}
                 for chat_id, name in chats_by_profile[profile]
             ],
@@ -406,12 +406,11 @@ def test_cold_console_creates_the_first_webhook_route_with_a_discovered_profile(
         wizard.get_by_role("button", name="填写新 Webhook 地址").click()
         wizard.get_by_label("目标别名").fill("webhook_01")
         wizard.get_by_label("Webhook 地址").fill(secret_url)
-        select = wizard.get_by_label("从已拉取的群选择")
-        expect(select.locator(f'option[value="{source}"]')).to_have_attribute("disabled", "")
+        expect(wizard.get_by_role("radio", name="源群 " + source)).to_be_disabled()
         wizard.get_by_label("目标群会话 ID").fill(source)
         wizard_next(wizard)
         expect(wizard.locator("#wizard-error")).to_contain_text("源群与目标群不能是同一个群聊")
-        select.select_option(receiver)
+        wizard.get_by_role("radio", name="源群 " + receiver).check()
         wizard.get_by_role("button", name="上一步").click()
         expect(wizard.get_by_role("radio", name="源群 " + receiver)).to_be_disabled()
         wizard_next(wizard)
@@ -540,7 +539,7 @@ def test_cold_console_single_route_and_copy_reuse_source_and_save_webhook(tmp_pa
         address.fill(webhook_url)
         wizard_next(wizard)
         expect(wizard.locator("#wizard-error")).to_contain_text("需要填写目标群会话 ID")
-        wizard.get_by_label("从已拉取的群选择").select_option(second)
+        wizard.get_by_role("radio", name="备选测试群 " + second).check()
         expect(wizard.get_by_label("目标群会话 ID")).to_have_value(second)
         wizard_next(wizard)
         wizard.get_by_label("规则名称（可选）").fill("制造交付提醒")
@@ -637,7 +636,7 @@ feishu_profiles:
         expect(manual_id).to_have_value("")
         wizard.get_by_role("button", name="Webhook 机器人").click()
         wizard.get_by_role("button", name="填写新 Webhook 地址").click()
-        wizard.get_by_label("从已拉取的群选择").select_option(picked)
+        wizard.get_by_role("radio", name="真人接收群 " + picked).check()
         webhook_id = wizard.get_by_label("目标群会话 ID")
         expect(webhook_id).to_have_value(picked)
         webhook_id.fill(manual)
@@ -958,7 +957,11 @@ def test_running_console_account_refresh_reports_count_and_searches_conversation
         expect(card).to_contain_text("2 个可核验会话")
         card.get_by_text("查看会话").click()
         card.get_by_role("searchbox").fill("1000000000000000002")
-        expect(card.get_by_role("listitem")).to_have_text(["已核验目标群 · 1000000000000000002"])
+        result = card.get_by_role("listitem")
+        expect(result).to_have_count(1)
+        expect(result.locator("strong")).to_have_text("已核验目标群")
+        expect(result.locator(".chat-id")).to_have_text("1000000000000000002")
+        expect(result.locator(".chat-kind")).to_have_text("未判型")
         expect(page.locator("#login-step")).to_have_text("已登录")
         expect(page.locator("#customer-profiles h3")).to_have_count(0)
         page.locator("#cold-new").click()
@@ -991,3 +994,62 @@ def test_companion_preserves_explicit_management_for_multiple_owners(tmp_path, p
         page.locator("#cold-login").click()
         expect(page.locator("#profile-login-customer")).to_be_visible()
         expect(page.locator("#profile-login-name")).to_be_visible()
+
+
+def test_typed_chat_filters_and_pinned_controls(tmp_path, port, page):
+    root = tmp_path / "config"
+    root.mkdir()
+    seed_rules(root)
+    (root / "rules.yaml").write_text(
+        "customers: [{customer_id: demo, customer_name: Fixture, status: ENABLED}]\nsources: []\nrules: []\n",
+        encoding="utf-8",
+    )
+    deployment = yaml.safe_load(DEPLOYMENT)
+    deployment["feishu_profiles"] = {"source": {"customer_id": "demo", "user_data_dir": "profile"}}
+    (root / "deployment.yaml").write_text(yaml.safe_dump(deployment), encoding="utf-8")
+    kinds = ["group", "topic", "bot", "direct", "unknown"]
+    chats = [(str(1000000000000000100 + i), f"测试会话 {i}") for i in range(30)]
+    stub_sidebar(page, {"profile": chats}, {key: kinds[i % 5] for i, (key, _) in enumerate(chats)})
+    page.set_viewport_size({"width": 390, "height": 520})
+    with serve(root, port, companion=True) as (url, _):
+        page.goto(url)
+        page.locator(".customer-profile").get_by_role("button", name="刷新会话列表").click()
+        page.get_by_text("查看会话").click()
+        expect(page.locator(".account-chat-list .chat-kind")).to_have_count(30)
+        create = page.locator("#cold-new")
+        expect(create).to_have_css("color", "rgb(255, 255, 255)")
+        create.hover()
+        expect(create).to_have_css("color", "rgb(255, 255, 255)")
+        create.click()
+        wizard = page.locator("#cold-wizard")
+        expect(wizard.get_by_label("手动输入源群 ID")).to_have_count(0)
+        expect(wizard.locator(".chat-choice:visible")).to_have_count(30)
+        filters = wizard.get_by_role("group", name="会话类型")
+        for label, kind in zip(["群聊", "讨论组", "机器人", "单聊"], kinds, strict=False):
+            filters.get_by_role("button", name=label, exact=True).click()
+            expect(wizard.get_by_role("radio")).to_have_count(6)
+            expect(wizard.locator(f".chat-choice:visible [data-kind={kind}]")).to_have_count(6)
+        filters.get_by_role("button", name="全部").click()
+        expect(wizard.get_by_role("radio")).to_have_count(30)
+        filters.get_by_role("button", name="群聊").click()
+        wizard.get_by_role("searchbox").fill(chats[5][0])
+        expect(wizard.get_by_role("radio")).to_have_count(1)
+        wizard.get_by_role("radio").check()
+        wizard_next(wizard)
+        wizard.get_by_role("button", name="真人小号代发").click()
+        filters.get_by_role("button", name="机器人").click()
+        expect(wizard.get_by_role("radio")).to_have_count(6)
+        selected = wizard.get_by_role("radio").first
+        selected.check()
+        filters.get_by_role("button", name="全部").click()
+        expect(wizard.locator("input:checked[type=radio]")).to_have_value(chats[2][0])
+        expect(wizard.locator(f'input[value="{chats[5][0]}"]')).to_be_disabled()
+        scroll = wizard.locator("#wizard-fields")
+        pinned = [wizard.locator(selector) for selector in [".wizard-head", "#wizard-steps", ".wizard-foot"]]
+        scroll.evaluate("el => el.scrollTop = 0")
+        before = [node.bounding_box() for node in pinned]
+        assert scroll.evaluate("el => { el.scrollTop = el.scrollHeight; return el.scrollTop > 0; }")
+        assert before == [node.bounding_box() for node in pinned]
+        assert wizard.evaluate("el => el.scrollWidth <= el.clientWidth && el.scrollHeight <= el.clientHeight")
+        for node in pinned:
+            expect(node).to_be_in_viewport(ratio=1)
