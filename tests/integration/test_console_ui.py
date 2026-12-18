@@ -676,7 +676,9 @@ def test_empty_console_layout_optional_environment_and_rule_application(tmp_path
         assert "script-src 'self'" in res.headers["content-security-policy"]
         assert "style-src 'self'" in res.headers["content-security-policy"]
         css = page.request.get(url + "/console.css").text().lower()
-        assert not any(effect in css for effect in ("backdrop-filter", "gradient(", "box-shadow", "text-shadow"))
+        assert not any(effect in css for effect in ("backdrop-filter", "gradient(", "text-shadow"))
+        shadows = [rule.split("{")[0].strip() for rule in css.split("}") if "box-shadow" in rule]
+        assert shadows == [".primary-btn:enabled"]
         expect(page.get_by_role("button", name="新增规则")).to_be_visible()
         expect(page.get_by_role("button", name="重启服务", exact=True)).to_be_disabled()
         expect(page.get_by_role("button", name="环境与告警")).to_be_hidden()
@@ -911,7 +913,10 @@ def test_running_console_starts_empty_and_hot_applies_first_configuration(tmp_pa
         expect(page.get_by_role("button", name="扫码登录新账号")).to_be_enabled()
         expect(page.locator("#customer-new")).to_be_hidden()
         expect(page.locator("#cold-new")).to_be_disabled()
-        expect(page.locator("#line-progress")).to_have_text("请先扫码登录")
+        expect(page.locator("#line-progress")).to_have_text("请先完成第 1 步扫码登录")
+        expect(page.locator("#cold-new")).to_have_css("background-color", "rgb(229, 231, 235)")
+        expect(page.locator("#cold-new")).to_have_css("cursor", "not-allowed")
+        expect(page.locator("#cold-new")).to_have_css("box-shadow", "none")
         expect(page.locator("#apply-step #cold-save")).to_be_disabled()
         page.route("**/api/config/profile-login", lambda route: route.fulfill(status=400, json={"error": "offline"}))
         with page.expect_request("**/api/config/profile-login") as request:
@@ -955,7 +960,8 @@ def test_running_console_account_refresh_reports_count_and_searches_conversation
         card = page.locator(".customer-profile").filter(has_text="profile")
         card.get_by_role("button", name="刷新会话列表").click()
         expect(card).to_contain_text("2 个可核验会话")
-        card.get_by_text("查看会话").click()
+        expect(card.get_by_text("查看会话")).to_be_visible()
+        expect(card.get_by_role("searchbox")).to_be_visible()
         card.get_by_role("searchbox").fill("1000000000000000002")
         result = card.get_by_role("listitem")
         expect(result).to_have_count(1)
@@ -1014,11 +1020,15 @@ def test_typed_chat_filters_and_pinned_controls(tmp_path, port, page):
     with serve(root, port, companion=True) as (url, _):
         page.goto(url)
         page.locator(".customer-profile").get_by_role("button", name="刷新会话列表").click()
-        page.get_by_text("查看会话").click()
+        expect(page.get_by_text("查看会话")).to_be_visible()
         expect(page.locator(".account-chat-list .chat-kind")).to_have_count(30)
         create = page.locator("#cold-new")
         expect(create).to_have_css("color", "rgb(255, 255, 255)")
+        expect(create).to_have_css("background-color", "rgb(37, 99, 235)")
+        expect(create).to_have_css("font-weight", "600")
+        expect(create).not_to_have_css("box-shadow", "none")
         create.hover()
+        expect(create).to_have_css("background-color", "rgb(29, 78, 216)")
         expect(create).to_have_css("color", "rgb(255, 255, 255)")
         create.click()
         wizard = page.locator("#cold-wizard")
@@ -1053,3 +1063,99 @@ def test_typed_chat_filters_and_pinned_controls(tmp_path, port, page):
         assert wizard.evaluate("el => el.scrollWidth <= el.clientWidth && el.scrollHeight <= el.clientHeight")
         for node in pinned:
             expect(node).to_be_in_viewport(ratio=1)
+
+
+def test_companion_login_wait_timer_qr_and_cancel(tmp_path, port, page):
+    (tmp_path / "rules.yaml").write_text("customers: []\nsources: []\nrules: []\n", encoding="utf-8")
+    (tmp_path / "deployment.yaml").write_text("{}\n", encoding="utf-8")
+    pending = []
+    page.route("**/api/config/profile-login", lambda route: pending.append(route))
+    pixel = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+    states = [{"state": "starting"}]
+    page.route("**/api/config/profile-login/status", lambda route: route.fulfill(
+        json=states.pop() if states else {"state": "qr_ready", "qr": pixel},
+    ))
+    page.route("**/api/config/profile-login/cancel", lambda route: route.fulfill(json={}))
+    with serve(tmp_path, port, companion=True) as (url, _):
+        page.goto(url)
+        page.locator("#cold-login").click()
+        progress = page.locator("#login-progress")
+        expect(progress).to_contain_text("正在启动无头浏览器")
+        expect(progress.locator(".spinner")).to_have_css("animation-name", "rotate-ring")
+        expect(progress).to_contain_text("已等待 1s")
+        pending.pop().fulfill(json={"job": "fixture"})
+        expect(progress).to_contain_text("正在加载飞书登录页")
+        expect(progress).to_contain_text("等待手机飞书扫码确认")
+        expect(progress.locator("img")).to_be_visible()
+        expect(progress.locator(".spinner")).to_be_hidden()
+        with page.expect_request("**/api/config/profile-login/cancel"):
+            page.locator("#profile-login-close").click()
+        expect(progress).to_be_hidden()
+        expect(page.locator("#login-elapsed")).to_be_hidden()
+
+
+@pytest.mark.parametrize("verification", ["existing", "automatic", "source_retry"])
+def test_same_profile_collection_and_real_delivery(tmp_path, port, page, verification):
+    initially_verified = verification == "existing"
+    seed_rules(tmp_path)  # Disabled source keeps the real daemon offline even after saving.
+    if not initially_verified:
+        verify_profile_fixture(tmp_path / "profile", None)
+    pending = []
+    page.route("**/api/config/chats", lambda route: pending.append(route))
+    chats = [
+        {"chat_id": "1000000000000000001", "name": "采集群", "chat_type": "group"},
+        {"chat_id": "1000000000000000004", "name": "代发群", "chat_type": "group"},
+    ]
+
+    def complete(verified):
+        assert len(pending) == 1
+        request = pending.pop()
+        assert request.request.post_data_json == {"profile": "profile", "customer_id": "demo"}
+        request.fulfill(json={"scope": "visible", "chats": chats, "sender_verified": verified,
+                              "refreshed_at_ms": 1765000000000, "chat_count": 2})
+
+    with serve(tmp_path, port, companion=True) as (url, _):
+        page.goto(url)
+        card = page.locator(".customer-profile")
+        card.get_by_role("button", name="刷新会话列表").click()
+        expect(card.get_by_role("button", name="正在读取会话…")).to_be_disabled()
+        expect(card.locator(".chat-skeleton span")).to_have_count(3)
+        complete(initially_verified)
+        expect(card.get_by_role("listitem")).to_have_count(2)
+        page.locator("#cold-new").click()
+        wizard = page.locator("#cold-wizard")
+        wizard.get_by_role("radio", name="采集群").check()
+        wizard_next(wizard)
+        wizard.get_by_role("button", name="真人小号代发").click()
+        if not initially_verified:
+            expect(wizard).to_contain_text("正在读取会话与校验账号身份，请稍候")
+            expect(wizard.locator("#wizard-next")).to_be_disabled()
+            expect(wizard.locator("#wizard-error")).to_be_hidden()
+            if verification == "source_retry":
+                complete(False)
+                expect(wizard).to_contain_text("暂未获取发送身份")
+                expect(wizard.locator("#wizard-next")).to_be_disabled()
+                wizard.locator("#wizard-back").click()
+                wizard.get_by_role("button", name="刷新群列表").click()
+                expect(wizard.locator(".chat-skeleton")).to_be_visible()
+            verify_profile_fixture(tmp_path / "profile")
+            complete(True)
+            if verification == "source_retry":
+                wizard_next(wizard)
+        expect(wizard.locator("#wizard-next")).to_be_enabled()
+        expect(wizard.get_by_label("真人发送账号 Profile")).to_have_value("profile:profile")
+        wizard.get_by_role("radio", name="代发群").check()
+        wizard_next(wizard)
+        expect(wizard.locator("#wizard-steps [aria-current]")).to_have_text("过滤规则")
+        wizard.get_by_role("button", name="添加线路").click()
+        page.locator("#cold-save").click()
+        expect(page.locator("#config-toast")).to_contain_text("已保存并生效", timeout=15000)
+        assert not pending
+    deployment = yaml.safe_load((tmp_path / "deployment.yaml").read_text(encoding="utf-8"))
+    rule = yaml.safe_load((tmp_path / "rules.yaml").read_text(encoding="utf-8"))["rules"][-1]
+    alias = rule["targets"][0]["sender_account_id"]
+    assert rule["source_id"] == "s" and rule["targets"][0]["sender_type"] == "FEISHU_REAL_ACCOUNT"
+    assert deployment["real_accounts"][alias] == {
+        "user_data_dir": "profile", "expected_account_id": "1000000000000000003",
+    }
+    assert deployment["conversations"][0]["conversation_id"] == chats[1]["chat_id"]
