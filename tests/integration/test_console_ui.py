@@ -440,6 +440,7 @@ def test_cold_console_deletes_only_unreferenced_customers_and_shows_one_error(tm
 
     with serve(tmp_path, port, cold=True) as (url, _):
         page.goto(url)
+        page.get_by_role("link", name="高级设置").click()
         page.get_by_text("客户、采集源与账号高级管理", exact=True).click()
         referenced = page.get_by_role("button", name="删除客户 Fixture")
         referenced.click()
@@ -451,6 +452,8 @@ def test_cold_console_deletes_only_unreferenced_customers_and_shows_one_error(tm
         expect(idle).to_have_count(0)
         assert path.read_bytes() == original
 
+        expect(page.locator("#apply-step")).to_be_visible()
+        page.get_by_role("link", name="运行与规则").click()
         line = page.locator(".cold-line")
         line.get_by_role("button", name="编辑").click()
         wizard = page.get_by_role("dialog", name="编辑线路")
@@ -514,8 +517,12 @@ def test_cold_console_single_route_and_copy_reuse_source_and_save_webhook(tmp_pa
         lines = page.locator(".cold-line")
         expect(lines).to_have_count(2)
         first_line = lines.filter(has_text="源测试群呀")
-        expect(first_line.locator("strong").first).to_have_text("源测试群呀 → hook")
-        expect(first_line.locator(".cold-id").first).to_contain_text(first)
+        expect(first_line.locator("strong")).to_have_text(["源测试群呀", "hook"])
+        expect(first_line.locator(".endpoint-row .pill")).to_have_text(
+            ["源群", "监听账号", "目标群", "发送账号", "Webhook"]
+        )
+        expect(first_line).not_to_contain_text(first)
+        expect(first_line).not_to_contain_text("src_")
         expect(first_line).to_contain_text("包含 交付、验收 · 仅纯文本")
         expect(page.locator("#cold-dirty")).to_be_visible()
         assert path.read_bytes() == baseline
@@ -611,11 +618,13 @@ feishu_profiles:
             expect(page.get_by_role("button", name="新建转发线路")).to_be_disabled()
             expect(page.get_by_role("button", name="编辑")).to_be_disabled()
             expect(page.get_by_role("button", name="删除")).to_be_disabled()
+            page.get_by_role("link", name="高级设置").click()
             page.get_by_text("客户、采集源与账号高级管理", exact=True).click()
             expect(page.get_by_role("switch", name="Fixture 客户启用")).to_be_disabled()
 
         page.get_by_role("button", name="重新读取配置").click()
         expect(page.locator("#cold-state")).to_have_text("已停服 · 可编辑")
+        page.get_by_role("link", name="运行与规则").click()
         page.get_by_role("button", name="编辑").click()
         wizard = page.get_by_role("dialog", name="编辑线路")
         wizard_next(wizard)
@@ -716,6 +725,9 @@ def test_empty_console_layout_optional_environment_and_rule_application(tmp_path
         }
         page.get_by_role("button", name="应用规则").click()
         expect(page.locator("#config-toast")).to_contain_text("规则已应用")
+        expect(page.locator("#overview")).to_be_hidden()
+        page.get_by_role("link", name="运行记录").click()
+        expect(page.locator("#overview")).to_be_visible()
         page.get_by_role("link", name="查看日志").click()
         expect(page.locator("#journal")).to_have_attribute("open", "")
         assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
@@ -727,8 +739,9 @@ def test_config_reload_reports_one_error_and_recovers(tmp_path, port, page, cold
     with serve(tmp_path, port, cold=cold) as (url, _):
         page.goto(url)
         if cold:
+            page.get_by_role("link", name="高级设置").click()
             page.get_by_text("客户、采集源与账号高级管理", exact=True).click()
-        reload_button = page.locator("#cold-reload" if cold else "#config-reload")
+        reload_button = page.locator("#config-reload")
         expect(reload_button).to_be_enabled()
         page.route("**/api/config", lambda route: route.fulfill(
             status=503, json={"error": "暂时无法读取配置"},
@@ -910,6 +923,8 @@ def test_running_console_starts_empty_and_hot_applies_first_configuration(tmp_pa
     with serve(tmp_path, port, companion=True, restart_mode="docker") as (url, process):
         page.goto(url)
         expect(page.locator("#cold-state")).to_have_text("待机就绪")
+        expect(page.locator("#service-state")).to_have_text("待机")
+        expect(page.locator("#apply-step")).to_be_hidden()
         expect(page.get_by_role("link", name="运行记录")).to_be_visible()
         expect(page.get_by_role("button", name="扫码登录新账号")).to_be_enabled()
         expect(page.locator("#customer-new")).to_be_hidden()
@@ -1193,4 +1208,59 @@ def test_hot_save_progress_failure_retry_and_receipt(tmp_path, port, page):
         expect(toast).to_be_in_viewport(ratio=1)
         expect(progress).to_have_text(re.compile(r"已保存 · \d{2}:\d{2}:\d{2} 已热重载生效"))
         expect(save).to_be_disabled()
+        expect(page.locator("#apply-step")).to_be_hidden()
         expect(save.locator(".spinner")).to_have_count(0)
+
+
+def test_console_navigation_and_generated_references(tmp_path, port, page):
+    seed_rules(tmp_path)
+    key = "11a20652-703d-400e-875a-35f1582ca6bc"
+    with serve(tmp_path, port, companion=True) as (url, _):
+        config = page.request.get(url + "/api/config").json()
+        data = config["rules"]["data"]
+        source, rule = data["sources"][0], data["rules"][0]
+        source.update(source_id="src_" + key, source_name="订单通知", status="ENABLED")
+        rule.update(rule_id="rule_" + key, source_id=source["source_id"], status="ENABLED")
+        target = rule["targets"][0]
+        target.update(target_id="target_" + key, target_name="交付跟进", sender_type="FEISHU_REAL_ACCOUNT",
+                      sender_account_id="profile-demo-" + key)
+        config["deployment"]["data"].update(
+            real_accounts={target["sender_account_id"]: {"user_data_dir": "profile"}},
+            conversations=[{**target, "conversation_id": "1000000000000000002"}],
+        )
+        page.route("**/api/config", lambda route: route.fulfill(json=config))
+        page.route("**/api/config/save-apply", lambda route: route.fulfill(status=422, json={"error": "模拟失败"}))
+        page.goto(url)
+        expect(page.locator(".cold-line strong")).to_have_text(["订单通知", "交付跟进"])
+        expect(page.locator(".cold-line")).to_contain_text("真人小号")
+        expect(page.locator(".cold-line")).not_to_contain_text(key)
+        for selector in ("#engineering", "#overview", "#cold-advanced", "#apply-step"):
+            expect(page.locator(selector)).to_be_hidden()
+        page.get_by_role("link", name="运行记录").click()
+        expect(page.locator("#overview .metrics dt")).to_have_count(5)
+        assert page.locator("#overview").bounding_box()["y"] < page.locator("#activity").bounding_box()["y"]
+        page.get_by_role("link", name="高级设置").click()
+        expect(page.locator("#engineering")).to_contain_text("伴随运行")
+        expect(page.locator("#engineering")).to_contain_text("SQLite 可读")
+        expect(page.locator("#engineering")).to_contain_text("配置版本")
+        expect(page.locator("#engineering button")).to_have_count(0)
+        expect(page.locator(".mast")).not_to_contain_text("SQLite")
+        page.locator("#cold-advanced summary").click()
+        for tab in ("部署与通道", "环境与告警", "完整规则表单"):
+            page.get_by_role("button", name=tab).click()
+            if tab == "完整规则表单":
+                page.locator(".rule-item > summary").click()
+                page.locator(".entity-group > summary").click()
+                expect(field(page, "rules.0.source_id")).to_have_value(source["source_id"])
+            assert key not in page.locator("body").inner_text()
+            assert key not in page.locator("input:visible, textarea:visible").evaluate_all(
+                "els => els.map(el => el.value).join(' ')"
+            )
+        page.get_by_role("link", name="运行与规则").click()
+        page.locator(".cold-line").get_by_role("switch").click()
+        expect(page.locator("#apply-step")).to_be_in_viewport(ratio=1)
+        with page.expect_request("**/api/config/save-apply") as request:
+            page.locator("#cold-save").click()
+        sent = request.value.post_data_json["data"]["rules"][0]
+        assert sent == {**rule, "status": "DISABLED"}
+        expect(page.locator("#cold-save")).to_be_enabled()

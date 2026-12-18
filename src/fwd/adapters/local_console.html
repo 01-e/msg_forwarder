@@ -12,31 +12,13 @@
     <header class="mast">
       <div class="wrap mast-row">
         <h1><svg aria-hidden="true" width="28" height="28" viewBox="0 0 28 28" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 8h17m-5-5 5 5-5 5M25 20H8m5-5-5 5 5 5"/></svg>消息转发总台</h1>
-        <div class="states">
-          <span id="mode" class="pill neutral">读取模式中</span>
-          <span id="database" class="pill neutral">读取数据库中</span>
-          <span id="paused" class="pill caution" hidden>投递已暂停</span>
-        </div>
-        <div id="cold-toolbar" class="cold-toolbar" hidden>
-          <div class="cold-status">
-            <span id="cold-state" class="pill neutral" role="status">读取服务状态中</span>
-            <span id="cold-version" class="muted">配置版本 —</span>
-          </div>
-          <div class="actions" id="line-toolbar">
-            <button id="cold-new" class="action-btn primary-btn" type="button" disabled>+ 新建转发线路</button>
-            <button id="cold-save" class="action-btn" type="button" disabled>保存并热重载</button>
-          </div>
-        </div>
-        <div id="config-restart-wrap" class="restart-slot">
-          <span id="config-restart-hint" class="muted" hidden></span>
-          <button id="config-restart" class="action-btn danger" type="button" aria-describedby="config-restart-hint" disabled>重启服务</button>
-        </div>
+        <nav class="tabs" aria-label="总台页面">
+          <a href="#rules" aria-current="page">运行与规则</a>
+          <a href="#activity">运行记录</a>
+          <a href="#advanced">高级设置</a>
+        </nav>
+        <span id="service-state" role="status">读取中</span>
       </div>
-      <nav class="wrap tabs" aria-label="总台页面">
-        <a href="#rules" aria-current="page">运行与规则</a>
-        <a href="#activity">运行记录</a>
-        <a href="#advanced">高级设置</a>
-      </nav>
     </header>
     <main id="content" class="wrap" tabindex="-1">
       <div id="load-error" class="notice config-alert" role="alert" hidden>
@@ -71,28 +53,14 @@
         </dialog>
         <header class="section-head cold-heading">
           <div class="title-line"><h2 id="cold-title">转发线路</h2><span id="cold-count" class="muted"></span></div>
-          <div id="line-step" class="actions" hidden><span id="line-progress" class="pill neutral"></span></div>
-          <span id="cold-dirty" class="pill caution" role="status" hidden>有未保存的修改</span>
+          <div id="line-step" class="actions">
+            <span id="line-progress" class="pill neutral" hidden></span>
+            <span id="apply-progress" class="muted" role="status"></span>
+            <button id="cold-new" class="action-btn primary-btn" type="button" disabled>+ 新建转发线路</button>
+          </div>
         </header>
         <p id="cold-lock-hint" class="notice" hidden></p>
         <div id="cold-lines" class="cold-lines"></div>
-        <section id="apply-step" hidden>
-          <header class="section-head cold-heading">
-            <div class="title-line"><h2>3 · 保存并热重载</h2>
-              <span id="apply-progress" class="muted" role="status"></span>
-            </div>
-            <div class="actions" id="apply-actions"></div>
-          </header>
-        </section>
-        <details id="cold-advanced" class="panel">
-          <summary>客户、采集源与账号高级管理</summary>
-          <div class="detail-body">
-            <div id="cold-entities" class="columns"></div>
-            <div class="actions cold-reload-row">
-              <button id="cold-reload" class="action-btn" type="button">重新读取配置</button>
-            </div>
-          </div>
-        </details>
         <dialog id="cold-wizard" aria-labelledby="wizard-title">
           <header class="wizard-head">
             <h2 id="wizard-title">新建转发线路</h2>
@@ -139,7 +107,11 @@
           </footer>
         </dialog>
       </section>
-      <section id="overview" aria-labelledby="overview-title">
+      <div id="apply-step" class="save-bar" hidden>
+        <strong id="cold-dirty" role="status">有未保存的规则改动</strong>
+        <button id="cold-save" class="action-btn primary-btn" type="button" disabled>保存并热重载</button>
+      </div>
+      <section id="overview" hidden aria-labelledby="overview-title">
         <header class="section-head">
           <h2 id="overview-title">运行概览</h2>
           <div class="actions">
@@ -172,11 +144,23 @@
           </div>
         </div>
       </section>
+      <section id="engineering" class="panel states" aria-labelledby="engineering-title" hidden>
+        <h2 id="engineering-title">系统工程状态</h2>
+        <span id="mode" class="pill neutral">读取模式中</span>
+        <span id="database" class="pill neutral">读取数据库中</span>
+        <span id="cold-state" class="pill neutral" hidden>读取服务状态中</span>
+        <span id="cold-version" class="muted">配置版本 —</span>
+      </section>
       <section id="editor" aria-labelledby="editor-title">
         <header class="section-head">
           <div class="title-line">
             <h2 id="editor-title">转发规则</h2><span class="muted" id="editor-count"></span>
-          </div><button class="action-btn" id="config-reload" type="button">重新读取配置</button>
+          </div>
+          <div id="config-restart-wrap" class="restart-slot">
+            <span id="config-restart-hint" class="muted" hidden></span>
+            <button id="config-restart" class="action-btn danger" type="button" aria-describedby="config-restart-hint" disabled>重启服务</button>
+          </div>
+          <button class="action-btn" id="config-reload" type="button">重新读取配置</button>
         </header>
         <div class="panel">
           <div id="advanced-tabs" class="sub-tabs" hidden>
@@ -197,9 +181,15 @@
           </footer>
         </div>
       </section>
+      <details id="cold-advanced" hidden class="panel">
+        <summary>客户、采集源与账号高级管理</summary>
+        <div class="detail-body">
+          <div id="cold-entities" class="columns"></div>
+        </div>
+      </details>
       <section id="activity" hidden aria-labelledby="activity-title">
         <header class="section-head">
-          <h2 id="activity-title">运行记录</h2><span id="config-version" class="muted"></span>
+          <h2 id="activity-title">运行记录</h2>
         </header>
         <div class="panel records">
           <details id="deliveries" open>
