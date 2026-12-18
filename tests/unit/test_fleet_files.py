@@ -76,6 +76,8 @@ def test_registration(tmp_path, monkeypatch):
     with pytest.raises(ConsoleConfigError):
         repo.update(b, "fwd:4")
     repo.retire(updated, False)
+    assert not path.exists() and not path.with_suffix(".env.bak").exists()
+    assert not (repo.root / "archive").exists()
     assert repo.runtime(b["CLIENT_NAME"]).is_dir() and repo.scan() == ([a], 0)
     with pytest.raises(ConsoleConfigError):
         repo.create("bob", set(), set())
@@ -112,3 +114,47 @@ def test_publication_failure_removes_only_empty_created_folder(tmp_path, monkeyp
     with repo.lock(), pytest.raises(OSError):
         repo.create("A", set(), set())
     assert not repo.runtime("fwd-client-a").exists()
+
+
+@pytest.mark.parametrize("attempts", [2, 6])
+def test_busy_windows_cleanup_retries_and_preserves_registration(tmp_path, monkeypatch, attempts):
+    from unittest.mock import Mock
+
+    repo = files.FleetFiles(tmp_path)
+    with repo.lock():
+        item = repo.create("demo", set(), set())
+    name = item["CLIENT_NAME"]
+    child = repo.runtime(name) / "busy"
+    child.touch()
+    delays = []
+    monkeypatch.setattr(files.time, "sleep", delays.append)
+    remove = files._remove
+    calls = Mock(side_effect=[PermissionError()] * attempts + [None])
+
+    def locked(path, **kwargs):
+        calls()
+        remove(path, **kwargs)
+
+    monkeypatch.setattr(files, "_remove", locked)
+    if attempts == 6:
+        with pytest.raises(ConsoleConfigError, match="清理客户数据目录.*占用"):
+            repo.empty_local(item, lambda: None)
+        assert child.exists() and repo.read(name) == item
+    else:
+        repo.empty_local(item, lambda: None)
+        assert not child.exists()
+    assert len(delays) == min(attempts, 5) and all(0.5 <= delay <= 1 for delay in delays)
+
+
+def test_cleanup_rejects_hardlinks_before_touching_files(tmp_path):
+    repo = files.FleetFiles(tmp_path)
+    with repo.lock():
+        item = repo.create("demo", set(), set())
+    root = repo.runtime(item["CLIENT_NAME"])
+    outside = tmp_path / "sentinel"
+    outside.touch()
+    (root / "regular").touch()
+    (root / "link").hardlink_to(outside)
+    with pytest.raises(ConsoleConfigError):
+        repo.empty_local(item, lambda: None)
+    assert outside.exists() and (root / "regular").exists()
