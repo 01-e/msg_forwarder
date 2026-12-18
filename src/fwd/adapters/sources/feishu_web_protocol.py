@@ -547,6 +547,23 @@ class PlaywrightFeishuPageProtocol:
             )
         return page
 
+    async def resume_chat(self, page: Page) -> None:
+        """Rebind the source document without starting another messenger navigation."""
+        origin, account, target = self._origin, self._account, self._target
+        if not target or not account or page.is_closed():
+            raise SourceError("feishu_chat_not_ready")
+        await page.wait_for_load_state("domcontentloaded")
+        if feishu_origin(landed_messenger(page.url)) != origin:
+            raise SourceError("feishu_tenant_mismatch")
+        await select_chat(page, target)
+        current = await inspect_chat(page)
+        if feishu_origin(landed_messenger(page.url)) != origin:
+            raise SourceError("feishu_tenant_mismatch")
+        if current["account"] != account:
+            raise SourceError("feishu_account_identity_mismatch")
+        if current["chat"] != target or not current["online"] or current["login"]:
+            raise SourceError("feishu_chat_not_ready")
+
     async def probe(self, page: Page) -> PageHealth:
         if page.is_closed():
             return "disconnected"

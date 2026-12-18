@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import io
+import json
 import mimetypes
 from contextlib import AsyncExitStack
 from dataclasses import replace
@@ -443,25 +445,26 @@ async def site(offline_browser, request):
     context.set_default_timeout(5000)
     page = await context.new_page()
     await page.goto(HOME)
-    await page.evaluate(
-        INSTALL,
-        {
-            "layout": (SAMPLES / "chat_layout.html").read_text(encoding="utf-8"),
-            "messages": (SAMPLES / "messages_dom.html").read_text(encoding="utf-8"),
-            "actions": (SAMPLES / "composer_actions.html").read_text(encoding="utf-8"),
-            "group": GROUP,
-            "other": OTHER_GROUP,
-            "me": ME,
-            "author": AUTHOR,
-            "created": CREATED,
-            "png": base64.b64encode(png).decode("ascii"),
-            "english": getattr(request, "param", "zh-CN") == "en-US",
-        },
-    )
+    await page.evaluate(INSTALL, site_arguments(png, getattr(request, "param", "zh-CN") == "en-US"))
     try:
         yield page, png
     finally:
         await context.close()
+
+
+def site_arguments(png, english=False):
+    return {
+        "layout": (SAMPLES / "chat_layout.html").read_text(encoding="utf-8"),
+        "messages": (SAMPLES / "messages_dom.html").read_text(encoding="utf-8"),
+        "actions": (SAMPLES / "composer_actions.html").read_text(encoding="utf-8"),
+        "group": GROUP,
+        "other": OTHER_GROUP,
+        "me": ME,
+        "author": AUTHOR,
+        "created": CREATED,
+        "png": base64.b64encode(png).decode("ascii"),
+        "english": english,
+    }
 
 
 def mid(position):
@@ -1784,3 +1787,75 @@ async def test_autosaved_draft_after_navigation_recovers_only_in_own_chat(site, 
     await session.open_conversation(target)
     await session.prepare(Bubble("Next message", ()))
     assert await page.locator(".chatEditor [contenteditable=true]").inner_text() == "Next message"
+
+
+async def test_shared_sender_recovers_source_document_and_forwards_three_messages(site, tmp_path, monkeypatch):
+    page, png = site
+    await page.context.add_init_script(
+        "document.addEventListener('DOMContentLoaded', () => (" + INSTALL + ")(" + json.dumps(site_arguments(png)) + "));"
+    )
+    account = profile(tmp_path)
+    incoming = asyncio.Queue()
+    events = []
+
+    async def new_page():
+        # The first independent sender tab invalidates the source JSHandle.
+        target = await page.context.new_page()
+        await page.reload()
+        await page.evaluate('''author => {
+            fixture.insert(6, 1, {author, text:"first"});
+            fixture.insert(6, 2, {author, text:"second"});
+        }''', AUTHOR)
+        return target
+
+    session = SimpleNamespace(
+        start=AsyncMock(), page=AsyncMock(return_value=page), new_page=AsyncMock(side_effect=new_page),
+        close=AsyncMock(return_value=True), root_process=AsyncMock(return_value=RootProcess(1, 1)),
+    )
+    pool = feishu_web_source.FeishuBrowserPool(SimpleNamespace(create=lambda _: session))
+    monkeypatch.setattr(feishu_web_source, "_default_pool", pool)
+    tab = feishu_web_source.FeishuBrowserTab(account.user_data_dir)
+    browser = PlaywrightFeishuSession(account, ui(), shared_tab=tab)
+    memory = SimpleNamespace(rss=AsyncMock(return_value=0))
+    sender = FeishuRealAccountSender(
+        accounts={TARGET.sender_account_id: account},
+        targets={(TARGET.target_id, TARGET.sender_account_id): ConversationTarget(
+            url=HOME, conversation_id=OTHER_GROUP,
+        )},
+        ui=ui(), media_root=tmp_path, memory_probe=memory,
+        factory=SimpleNamespace(create=AsyncMock(return_value=browser)),
+    )
+    hooks = SimpleNamespace(
+        read=AsyncMock(return_value=feishu_web_source.RecoveryState(CREATED + 1, None)),
+        checkpoint_ingested=AsyncMock(), has_message=AsyncMock(return_value=False),
+        session_changed=AsyncMock(side_effect=events.append),
+    )
+    source = FeishuWebSource(
+        parser=PlaywrightFeishuPageProtocol(), media=SimpleNamespace(), recovery=hooks,
+        own_account_ids=frozenset({ME}), pool=pool, memory=memory, poll_interval_s=0.03,
+    )
+    channel = SourceChannel(source_id="stream", source_type=SourceType.FEISHU_CHAT,
+                            target_endpoint=GROUP, auth_profile_path=str(account.user_data_dir))
+    try:
+        await source.start(channel, SimpleNamespace(on_message=incoming.put))
+        await page.evaluate('author => fixture.insert(6, 1, {author, text:"first"})', AUTHOR)
+        for pos, text in enumerate(("first", "second", "third", "fourth"), 1):
+            if pos > 2:
+                await page.evaluate(
+                    "([n, author, text]) => fixture.insert(6, n, {author, text})", [pos, AUTHOR, text],
+                )
+            message = await asyncio.wait_for(incoming.get(), 5)
+            assert (message.native_msg_id, message.raw_text) == (mid(pos), text)
+            receipt = await sender.send(TARGET, SourceMessage(
+                msg_uid=message.msg_uid, source_id=channel.source_id, source_created_ms=message.source_created_ms,
+                ingested_at_ms=CREATED + 10, updated_at_ms=CREATED + 10, raw_text=message.raw_text,
+                msg_type=MessageType.TEXT,
+            ))
+            decoded = _decode(KEY, TARGET, receipt)
+            assert (decoded.chat, decoded.ids) == (OTHER_GROUP, [mid(pos)])
+        assert source._page is page and tab.page is not page
+        assert incoming.empty() and session.new_page.await_count == 1
+        assert [event.reason for event in events] == ["live_ready", "session_interrupted", "live_ready"]
+    finally:
+        await source.stop()
+        await sender.close()
