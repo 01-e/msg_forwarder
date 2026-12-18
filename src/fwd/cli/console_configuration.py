@@ -906,12 +906,22 @@ class ConsoleConfiguration:
                 )
 
                 def verify_login(actual: str, account: str | None) -> None:
-                    if self._browser_loop is not None and verified is not None:
-                        if account is None or verified == (actual, account):
-                            return
-                        if verified.account is not None and verified.account != account:
+                    actual = landed_messenger(actual)
+                    if home and feishu_origin(home) not in GENERIC_ORIGINS and home != actual:
+                        raise FieldError("当前飞书租户与该 Profile 的已登记入口不一致")
+                    if verified is not None:
+                        if verified.home == actual and account is None:
+                            # A readable sidebar need not have a mounted message editor.
+                            account = verified.account
+                        if account and verified.account and verified.account != account:
                             raise FieldError("当前飞书登录账号与该 Profile 的已登记账号不一致")
-                    console_profiles.record_login(profile, actual, account)
+                    if account and any(
+                        deployment["real_accounts"][alias]["expected_account_id"] != account
+                        for alias, directory in self._sender_profiles(deployment).items() if directory == profile
+                    ):
+                        raise FieldError("当前飞书登录账号与已绑定的真人发送账号不一致")
+                    if verified != (actual, account):
+                        console_profiles.record_login(profile, actual, account)
 
                 try:
                     if self._browser_loop is None:

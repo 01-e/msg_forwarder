@@ -184,6 +184,32 @@ async def test_companion_refresh_reuses_loop_while_engine_lock_is_held(folder, m
         assert status == 422 and marker.account == existing_account
 
 
+@pytest.mark.parametrize("case", ["preserve", "missing", "mismatch", "tenant"])
+def test_refresh_sender_identity_is_scoped_to_profile_and_tenant(folder, monkeypatch, case):
+    account = "1000000000000000003"
+    home = "https://fixture.feishu.cn/next/messenger/"
+    initial = None if case == "missing" else account
+    verify_profile_fixture(folder / "profile", initial)
+
+    async def read_visible(directory, url, *, verified):
+        assert url == home and directory == folder / "profile"
+        verified("https://other.feishu.cn/next/messenger/" if case == "tenant" else url,
+                 "1000000000000000004" if case == "mismatch" else None)
+        return []
+
+    monkeypatch.setattr(feishu_chats, "read_visible", read_visible)
+    config = editor(folder, cold=True)
+    token = get(config)["token"]
+    status, data = send(config, "POST", "/api/config/chats", {"profile": "profile", "customer_id": "demo"},
+                        token=token)
+    if case in ("tenant", "mismatch"):
+        assert status == 422
+    else:
+        assert status == 200 and data["sender_verified"] is bool(initial)
+        assert account not in json.dumps(data)
+    assert console_profiles.verified_profile(folder / "profile") == (home, initial)
+
+
 def save(configuration, new, name, data):
     return send(
         configuration,
