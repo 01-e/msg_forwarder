@@ -171,3 +171,31 @@ def test_delete_requires_exact_registered_display_name(fleet, purge):
     assert not any(action == "delete" for _, action in fleet.engine.calls)
     assert submit(fleet, ACTION, action="delete", purge_data=purge, confirm_name="张三商贸") == "done"
     assert folder.exists() is not purge
+
+
+@pytest.mark.parametrize("missing", [True, False])
+def test_delete_rechecks_absence_even_when_down_reports_an_error(fleet, monkeypatch, missing):
+    assert submit(fleet, display_name="客户") == "done"
+    item = fleet.get_config()["clients"][0]
+    name = item["client_name"]
+    if missing:
+        fleet.engine.live.clear()
+
+    def down(registration, action):
+        assert not missing and action == "delete"
+        fleet.engine.live.pop(name)
+        raise OSError("network not found")
+
+    monkeypatch.setattr(fleet.engine, "execute", down)
+    assert submit(fleet, ACTION, action="delete", confirm_name="客户") == "done"
+    assert fleet.registry.runtime(name).exists() and not fleet.registry.path(name).exists()
+    assert not fleet.get_config()["clients"]
+
+
+def test_purge_retry_after_removing_directory_before_registration(fleet):
+    assert submit(fleet, display_name="客户") == "done"
+    name = fleet.get_config()["clients"][0]["client_name"]
+    fleet.engine.live.clear()
+    fleet.registry.runtime(name).rmdir()
+    assert submit(fleet, ACTION, action="delete", purge_data=True, confirm_name="客户") == "done"
+    assert not fleet.get_config()["clients"]

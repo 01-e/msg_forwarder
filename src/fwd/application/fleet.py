@@ -253,7 +253,7 @@ class Fleet:
                 message += {
                     "start": " 请检查端口和镜像，在原卡片重试，无需重复开户。",
                     "update": " 请核对实际版本及备份，确认数据兼容后再切回旧镜像。",
-                    "delete": " 请复核容器和目录，可能仅完成部分步骤。不要重复开户。",
+                    "delete": " 请在原卡片重试，不要重复开户。",
                 }.get(action, "")
             with self._lock:
                 self._jobs[operation].update(status=status, message=message)
@@ -261,6 +261,44 @@ class Fleet:
                 for previous in list(self._jobs)[:-48]:
                     if self._jobs[previous]["status"] != "busy":
                         del self._jobs[previous]
+
+    def _delete(self, item: Registration, live: Instance, purge: bool) -> None:
+        name = item["CLIENT_NAME"]
+        if self.registry.scan()[1]:
+            raise _conflict()
+        if purge and live.image_id:
+            self._cleanup_images[item["revision"]] = live.image_id
+        try:
+            before = self.engine.inventory([item], metrics=False)
+            checked = before.instances[name]
+            if name in before.projects or checked.state != "missing":
+                if _card_revision(item, checked) != _card_revision(item, live):
+                    raise _conflict()
+                try:
+                    self.engine.execute(item, "delete")
+                except (ConsoleConfigError, OSError):
+                    # A concurrent removal or missing network may make down fail.
+                    # Only independent engine evidence can authorize local cleanup.
+                    pass
+            current = self.engine.inventory([item], metrics=False)
+        except (ConsoleConfigError, OSError):
+            raise ConsoleConfigError(HTTPStatus.CONFLICT, "docker", "无法复核 Docker 项目状态，未清理本地数据。") from None
+        if name in current.projects or current.instances[name].state != "missing":
+            raise ConsoleConfigError(HTTPStatus.CONFLICT, "docker", "Docker 下线未完成，仍有容器或挂载冲突。")
+        with self.registry.lock():
+            if self.registry.read(name) != item or self.registry.scan()[1]:
+                raise _conflict()
+            if purge and self.registry.runtime(name).exists():
+                try:
+                    self.engine.empty(item, self._cleanup_images.get(item["revision"], ""))
+                except ConsoleConfigError as exc:
+                    if exc.code != "docker":
+                        raise
+                    raise ConsoleConfigError(
+                        HTTPStatus.CONFLICT, "docker", "容器已下线，Docker 清理数据失败，请检查挂载、镜像和权限。",
+                    ) from None
+            self.registry.retire(item, purge)
+            self._cleanup_images.pop(item["revision"], None)
 
     def _apply(
         self, item: Registration, live: Instance, action: str, image: str, purge: bool
@@ -272,28 +310,14 @@ class Fleet:
             self._verify(name, _card_revision(item, live))
             with self.registry.lock():
                 item = self.registry.update(item, image)
-        if action == "delete" and (
-            self.registry.scan()[1] or not self.registry.runtime(name).is_dir()
-        ):
-            raise _conflict()
+        if action == "delete":
+            self._delete(item, live, purge)
+            return
         if action in {"restart", "stop"} and live.state != "running":
             raise _conflict()
-        if purge and live.image_id:
-            self._cleanup_images[item["revision"]] = live.image_id
         self.engine.execute(item, action)
         current = self.engine.inventory([item], metrics=False)
         after = current.instances[name]
-        if action == "delete":
-            if name in current.projects or after.state != "missing":
-                raise _conflict()
-            with self.registry.lock():
-                if purge:
-                    self.engine.empty(
-                        item, self._cleanup_images.get(item["revision"], "")
-                    )
-                self.registry.retire(item, purge)
-                self._cleanup_images.pop(item["revision"], None)
-            return
         if action == "stop":
             if after.state != "exited":
                 raise _conflict()
