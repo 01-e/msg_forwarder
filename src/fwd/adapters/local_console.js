@@ -274,7 +274,7 @@ byId("log-search").addEventListener("input", renderLogs);
 
 const configState = {
   tab: "rules", model: null, drafts: {}, dirty: new Set(), busy: false, toast: null,
-  pending: null, invalid: null, filter: "", openRows: new WeakSet(), entitiesOpen: false,
+  pending: null, appliedAt: "", invalid: null, filter: "", openRows: new WeakSet(), entitiesOpen: false,
 };
 const chatPicker = {wizard: null, bindings: [], webhooks: new Map(), discovered: new Map(), loading: "", checking: false};
 const profilePicker = {profiles: [], senderPaths: {}, login: null};
@@ -858,7 +858,8 @@ function updateFlow(dirty) {
     setPill(byId("line-progress"), !ready ? "请先完成第 1 步扫码登录" : hasLines ? "已配置" : "待配置",
       ready && hasLines ? "good" : "neutral");
     create.disabled ||= !ready;
-    byId("apply-progress").textContent = dirty ? "点击保存后立即生效" : hasLines ? "已保存" : "配置线路后保存";
+    byId("apply-progress").textContent = dirty ? "点击保存后立即生效" : configState.appliedAt ?
+      "已保存 · " + configState.appliedAt + " 已热重载生效" : hasLines ? "已保存" : "配置线路后保存";
     if (create.parentElement !== byId("line-step")) {
       byId("line-step").append(create);
       byId("apply-actions").append(byId("cold-dirty"), save);
@@ -887,7 +888,15 @@ function updateColdControls() {
   byId("cold-new").disabled = !coldEditable();
   byId("cold-login").disabled = !coldEditable();
   byId("customer-new").disabled = !coldEditable();
-  save.textContent = model.mode === "companion" ? "保存并热重载" : "保存并生效";
+  const applying = model.mode === "companion" && configState.pending === "save" && editingLines();
+  save.classList.toggle("reading", applying);
+  if (applying) {
+    const spinner = element("span", undefined, "spinner");
+    spinner.setAttribute("aria-hidden", "true");
+    save.replaceChildren(spinner, "正在保存并热重载…");
+  } else {
+    save.textContent = model.mode === "companion" ? "保存并热重载" : "保存并生效";
+  }
   byId("cold-dirty").hidden = !dirty;
   updateFlow(dirty);
   byId("cold-reload").disabled = configState.busy || chatPicker.loading;
@@ -2382,28 +2391,41 @@ async function waitForRestart(token) {
   throw new Error("等待重启超时。请检查守护进程状态。");
 }
 
+function activeLineCount(data) {
+  const customers = new Set(data.customers.filter(isEnabled).map(row => row.customer_id));
+  const sources = new Set(data.sources.filter(isEnabled).map(row => row.source_id));
+  return data.rules.filter(rule => isEnabled(rule) && customers.has(rule.customer_id) &&
+    sources.has(rule.source_id)).length;
+}
+
 async function changeConfig(action) {
   if (configState.busy || !configState.model) return;
   const {model, tab} = configState;
   const cold = editingLines();
+  const hot = cold && model.mode === "companion";
   if (cold && (action !== "save" || !canSaveCold())) return;
   const restarting = action === "restart" || action === "save-restart";
   const saving = action === "save" || action === "save-restart";
   if (restarting && !window.confirm(action === "save-restart"
     ? "保存当前规则并重启服务，使配置生效？" : "使用已保存的配置重启服务？")) return;
   configError();
+  if (hot) byId("config-toast").hidden = true;
+  const reportFailure = (message, title) => {
+    configError(message, title);
+    if (hot) configToast(title + " · " + message, "error");
+  };
   let payload;
   if (saving) {
     const problem = precheck(tab);
     if (problem) {
-      configError(problem.message, "表单预检未通过，尚未提交");
+      reportFailure(problem.message, "表单预检未通过，尚未提交");
       highlightInvalid(problem.path);
       return;
     }
     try {
       payload = configData(tab);
     } catch (error) {
-      configError(error.message, "表单预检未通过，尚未提交");
+      reportFailure(error.message, "表单预检未通过，尚未提交");
       return;
     }
   }
@@ -2423,8 +2445,11 @@ async function changeConfig(action) {
         target.sender_type === WEBHOOK && !target.sender_account_id).map(target => target.target_id));
       const webhooks = [...chatPicker.webhooks.values()].filter(hook => webhookAliases.has(hook.target_id))
         .map(hook => ({...hook, conversation_id: hook.conversation_id || webhookConversation(hook.target_id)}));
+      const active = hot ? activeLineCount(payload) : 0;
       const result = await configRequest("/api/config/save-apply", {data: payload, revisions, bindings, webhooks}, model.token, 90000);
+      if (!result.saved || !result.applied) throw new Error("未收到生效确认，请重新读取配置核对。");
       saved = true;
+      if (hot) configState.appliedAt = new Date().toTimeString().slice(0, 8);
       configState.dirty.clear();
       chatPicker.bindings = [];
       chatPicker.webhooks.clear();
@@ -2432,7 +2457,8 @@ async function changeConfig(action) {
       keepConfig(await configRequest("/api/config"), true);
       await refreshProfiles(configState.model.token);
       await refresh();
-      configToast("已保存并生效 · 规则库版本 " + result.version);
+      const summary = hot ? "保存并热重载成功 · 已生效 " + active + " 条转发线路" : "已保存并生效";
+      configToast(summary + " · 规则库版本 " + result.version);
       return;
     }
     if (saving) {
@@ -2459,9 +2485,11 @@ async function changeConfig(action) {
     }
   } catch (error) {
     if (saved) {
-      configError(error.message, restarting ? "规则已保存，重启未完成" : "文件已保存，请重新读取配置");
+      reportFailure(error.message, hot ? "已热重载，页面回读失败，请重新读取配置" :
+        restarting ? "规则已保存，重启未完成" : "文件已保存，请重新读取配置");
     } else {
-      failConfig(error);
+      if (hot) reportFailure(error.message, "保存并热重载失败");
+      else failConfig(error);
       if (cold && error.code === "engine_running") {
         model.cold_locked = true;
         model.rules.editable = false;

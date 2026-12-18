@@ -75,6 +75,14 @@ main.wrap { padding-bottom: 40px; }
 .config-alert { background: #fff0f0; border-color: #dca6a8; }
 .config-alert strong { margin-right: 8px; }
 .config-toast { background: #e9f5ed; color: #205c3d; }
+.cold-console .config-toast {
+  position: fixed; z-index: 20; top: 18px; left: 50%; transform: translateX(-50%);
+  width: max-content; max-width: calc(100% - 32px); max-height: 30vh; overflow: auto;
+  margin: 0; padding: 14px 20px; border-radius: 10px; font-size: 15px; font-weight: 600;
+  pointer-events: none; overflow-wrap: anywhere;
+}
+.cold-console .config-toast:not(.is-error) { background: #dcfce7; color: #166534; border-color: #86d7a2; }
+.cold-console .config-toast.is-error { background: #fee2e2; color: #991b1b; border-color: #fca5a5; }
 .config-toast.is-error { background: #fff0f0; border-color: #dca6a8; color: #8b2428; }
 input:not([type="checkbox"]), textarea, select { color: var(--ink); border: 1px solid #acb9c8; border-radius: 4px; background: white; padding: 5px 8px; min-height: 32px; max-width: 100%; }
 input::placeholder, textarea::placeholder { color: #637080; }

@@ -2,6 +2,7 @@
 
 import json
 import os
+import re
 import socket
 import subprocess
 import sys
@@ -1149,7 +1150,7 @@ def test_same_profile_collection_and_real_delivery(tmp_path, port, page, verific
         expect(wizard.locator("#wizard-steps [aria-current]")).to_have_text("过滤规则")
         wizard.get_by_role("button", name="添加线路").click()
         page.locator("#cold-save").click()
-        expect(page.locator("#config-toast")).to_contain_text("已保存并生效", timeout=15000)
+        expect(page.locator("#config-toast")).to_contain_text("保存并热重载成功 · 已生效 0 条转发线路", timeout=15000)
         assert not pending
     deployment = yaml.safe_load((tmp_path / "deployment.yaml").read_text(encoding="utf-8"))
     rule = yaml.safe_load((tmp_path / "rules.yaml").read_text(encoding="utf-8"))["rules"][-1]
@@ -1159,3 +1160,37 @@ def test_same_profile_collection_and_real_delivery(tmp_path, port, page, verific
         "user_data_dir": "profile", "expected_account_id": "1000000000000000003",
     }
     assert deployment["conversations"][0]["conversation_id"] == chats[1]["chat_id"]
+
+
+def test_hot_save_progress_failure_retry_and_receipt(tmp_path, port, page):
+    seed_rules(tmp_path)
+    pending = []
+    page.route("**/api/config/save-apply", lambda route: pending.append(route))
+    with serve(tmp_path, port, companion=True) as (url, _):
+        page.goto(url)
+        page.locator(".cold-line-actions").get_by_role("button", name="删除").click()
+        save = page.locator("#cold-save")
+        toast = page.locator("#config-toast")
+        progress = page.locator("#apply-progress")
+        save.click()
+        expect(save).to_be_disabled()
+        expect(save).to_have_text("正在保存并热重载…")
+        expect(save.locator(".spinner")).to_be_visible()
+        save.evaluate("button => button.click()")
+        assert len(pending) == 1
+        pending.pop().fulfill(status=422, json={"error": "账号绑定已变化，请重新选择。"})
+        expect(toast).to_contain_text("保存并热重载失败 · 账号绑定已变化")
+        expect(toast).to_have_css("background-color", "rgb(254, 226, 226)")
+        expect(progress).not_to_contain_text("已热重载生效")
+        expect(save).to_be_enabled()
+        save.click()
+        expect(toast).to_be_hidden()
+        expect(save).to_be_disabled()
+        pending.pop().continue_()
+        expect(toast).to_contain_text("保存并热重载成功 · 已生效 0 条转发线路")
+        expect(toast).to_have_css("position", "fixed")
+        expect(toast).to_have_css("background-color", "rgb(220, 252, 231)")
+        expect(toast).to_be_in_viewport(ratio=1)
+        expect(progress).to_have_text(re.compile(r"已保存 · \d{2}:\d{2}:\d{2} 已热重载生效"))
+        expect(save).to_be_disabled()
+        expect(save.locator(".spinner")).to_have_count(0)
