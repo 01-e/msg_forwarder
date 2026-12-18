@@ -138,3 +138,11 @@ FA-T0 提交后等待人工确认，再进入契约和实现任务。以下任�
 4. CW-P 在 console_configuration.py 和 test_console_configuration.py 处理同账号复用。
 5. CW-U 更新 local_console 的 HTML、CSS 和 JS。
 6. CW-V 更新 test_console_ui.py 验证等待、按钮和完整建线。
+
+## 连续转发和运维验收（spec §13）
+
+逐批提交，最后统一运行静态和全量回归。
+1. CF-S 规格、方案和任务。CF-C 部署契约、验收清单、Docker README。
+2. CF-R 采集与页面协议恢复及 Chromium 连续投递回归。CF-H 历史恢复专项测试。
+3. CF-D Fleet 应用编排与单测。CF-F 本机安全清理、Docker 适配与测试。CF-V 登记文件测试及删除提示。
+4. CF-U 总台 JS、CSS 和 Chromium 交互测试。
