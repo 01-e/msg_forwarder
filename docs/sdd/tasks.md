@@ -128,3 +128,13 @@ FA-T0 提交后等待人工确认，再进入契约和实现任务。以下任�
 4. UI-F 修改 fleet_admin.html、css、js，分层确认和固定操作栏。
 5. UI-L 修改 local_console.html、css、js，统一按钮、弹窗、会话行与筛选，移除源 ID 手填。
 6. UI-V 更新 test_fleet_admin_e2e.py、test_console_ui.py 和 Docker README，验收交互、布局及安全边界。
+
+## 总台等待与账号复用（spec §12）
+
+按批提交并统一运行静态检查、全量回归和 Chromium 截图。
+1. CW-S 更新 spec、plan、tasks。
+2. CW-C 更新部署契约及验收清单。
+3. CW-I 在 feishu_login.py、feishu_chats.py、test_feishu_web_protocol.py 验证异步身份。
+4. CW-P 在 console_configuration.py 和 test_console_configuration.py 处理同账号复用。
+5. CW-U 更新 local_console 的 HTML、CSS 和 JS。
+6. CW-V 更新 test_console_ui.py 验证等待、按钮和完整建线。
