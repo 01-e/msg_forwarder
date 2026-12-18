@@ -4,6 +4,7 @@ import json
 import os
 import re
 import subprocess
+import sys
 from dataclasses import replace
 from http import HTTPStatus
 from http.client import HTTPConnection
@@ -286,9 +287,18 @@ class Docker:
         path = self.files.runtime(name)
         if self.files.read(name) != item or not path.is_dir():
             raise unavailable()
-        check = self.inventory([item], metrics=False)
-        if name in check.projects or check.instances[name].state != "missing":
-            raise unavailable()
+
+        def verify() -> None:
+            check = self.inventory([item], metrics=False)
+            if name in check.projects or check.instances[name].state != "missing":
+                raise unavailable()
+
+        verify()
+        if not image_id or sys.platform == "win32":
+            if image_id and not re.fullmatch("sha256:[0-9a-f]{64}", image_id):
+                raise unavailable()
+            self.files.empty_local(item, verify)
+            return
         try:
             if not any(path.iterdir()):
                 return

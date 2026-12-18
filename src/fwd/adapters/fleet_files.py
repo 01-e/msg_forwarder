@@ -6,12 +6,12 @@ import os
 import re
 import socket
 import stat
-from collections.abc import Iterator
+import time
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from http import HTTPStatus
 from importlib import import_module
 from pathlib import Path
-from tempfile import mkdtemp
 
 from fwd.adapters.config_files import file_lock, private_bytes, replace_config
 from fwd.ports.console_config import ConsoleConfigError
@@ -92,6 +92,42 @@ def _safe(path: Path) -> Path:
     if stat.S_ISREG(info.st_mode) and info.st_nlink != 1:
         raise invalid("客户文件不能共享。")
     return path
+
+
+def _retry_removal(action: Callable[[], None], stage: str) -> None:
+    for attempt in range(6):
+        try:
+            action()
+            return
+        except OSError:
+            if attempt == 5:
+                raise invalid(f"容器已下线，{stage}失败。文件仍被占用或权限不足，请关闭占用程序后重试。") from None
+            time.sleep(0.5 + attempt * 0.1)
+
+
+def _remove(path: Path, *, directory: bool = False) -> None:
+    _safe(path)
+    remove = path.rmdir if directory else path.unlink
+    try:
+        remove()
+    except PermissionError:
+        if os.name != "nt":
+            raise
+        _safe(path).chmod(stat.S_IWRITE)
+        remove()
+
+
+def _contents(root: Path) -> Iterator[tuple[Path, bool]]:
+    # Validate the whole tree before the first removal. Never follow links,
+    # reparse points, nested mounts or multiply-linked files during cleanup.
+    for entry in root.iterdir():
+        info = _safe(entry).lstat()
+        directory = stat.S_ISDIR(info.st_mode)
+        if directory:
+            if os.path.ismount(entry):
+                raise invalid("数据目录内存在其他挂载，已停止清理。")
+            yield from _contents(entry)
+        yield entry, directory
 
 
 def _read(path: Path) -> bytes | None:
@@ -237,22 +273,41 @@ class FleetFiles:
         )
         return self.read(name)
 
+    def empty_local(self, item: dict[str, str], verify: Callable[[], None]) -> None:
+        name = item["CLIENT_NAME"]
+
+        def clean() -> None:
+            if self.read(name) != item:
+                raise invalid("配置或目录已变化，已停止清理。")
+            path = self.runtime(name)
+            entries = list(_contents(path))
+            verify()
+            for entry, directory in entries:
+                _remove(entry, directory=directory)
+
+        _retry_removal(clean, "清理客户数据目录")
+
     def retire(self, item: dict[str, str], purge: bool) -> None:
         name = item["CLIENT_NAME"]
         path = self.path(name)
         backup = _safe(path.with_suffix(".env.bak"))
+        original = _read(path)
         if self.read(name) != item:
             raise invalid("配置已变化，请刷新。")
-        if purge:
-            self.runtime(
-                name
-            ).rmdir()  # Only an empty directory, after verified cleanup.
-            backup.unlink(missing_ok=True)
-            path.unlink()
-        else:
-            archive = _safe(self.root / "archive")
-            archive.mkdir(mode=0o700, exist_ok=True)
-            dest = Path(mkdtemp(prefix=name + "-", dir=archive))
+        runtime = self.runtime(name)
+        if purge and runtime.exists():
+            def remove_empty() -> None:
+                if self.read(name) != item:
+                    raise invalid("配置或目录已变化，已停止清理。")
+                _remove(runtime, directory=True)
+
+            _retry_removal(remove_empty, "移除客户数据目录")
+
+        def unregister() -> None:
+            if _read(path) != original:
+                raise invalid("配置已变化，请刷新。")
             if backup.exists():
-                backup.rename(dest / backup.name)
-            path.rename(dest / path.name)
+                _remove(backup)
+            _remove(path)
+
+        _retry_removal(unregister, "移除客户 .env 登记")

@@ -170,6 +170,7 @@ def test_inventory_and_ownership(registered, monkeypatch):
 def test_cleanup_only_pinned_image_and_single_mount(registered, monkeypatch):
     docker, item = registered
     path = docker.files.runtime(item["CLIENT_NAME"])
+    monkeypatch.setattr(driver, "sys", SimpleNamespace(platform="linux"))
     (path / "test").touch()
     monkeypatch.setattr(docker, "_rows", lambda: [])
     calls = []
@@ -182,3 +183,32 @@ def test_cleanup_only_pinned_image_and_single_mount(registered, monkeypatch):
     assert (
         call.count("--mount") == 1 and f"src={path}," in call[call.index("--mount") + 1]
     )
+
+
+@pytest.mark.parametrize("image", ["", "sha256:" + "a" * 64])
+def test_local_cleanup_missing_container_and_windows_read_only(registered, monkeypatch, image):
+    docker, item = registered
+    monkeypatch.setattr(driver, "sys", SimpleNamespace(platform="win32"))
+    monkeypatch.setattr(docker, "_rows", lambda: [])
+    root = docker.files.runtime(item["CLIENT_NAME"])
+    folder = root / "profile"
+    folder.mkdir()
+    file = folder / "read-only"
+    file.write_bytes(b"fixture")
+    file.chmod(0o400)
+    docker.empty(item, image)
+    docker.files.retire(item, True)
+    assert not root.exists() and not docker.files.path(item["CLIENT_NAME"]).exists()
+
+
+def test_local_cleanup_rejects_overlapping_mount(registered, monkeypatch):
+    docker, item = registered
+    path = docker.files.runtime(item["CLIENT_NAME"])
+    sentinel = path / "keep"
+    sentinel.touch()
+    row = ["b" * 64, "running", "demo", "id", "other", "fwd", "", False,
+           [{"Source": str(path.parent)}], {}, {}]
+    monkeypatch.setattr(docker, "_rows", lambda: [row])
+    with pytest.raises(ConsoleConfigError):
+        docker.empty(item, "")
+    assert sentinel.exists() and docker.files.read(item["CLIENT_NAME"]) == item
