@@ -58,7 +58,12 @@ from fwd.domain.models import (
     SourceMessage,
     SourceType,
 )
-from fwd.ports.sender_adapter import SendOutcomeUnknown, SendRejected, SendRetryable
+from fwd.ports.sender_adapter import (
+    MutationOutcomeUnknown,
+    SendOutcomeUnknown,
+    SendRejected,
+    SendRetryable,
+)
 
 pytestmark = pytest.mark.asyncio(loop_scope="module")
 
@@ -1920,3 +1925,75 @@ async def test_discard_sender_page_drops_stale_ticket_only(site, tmp_path):
     assert session._confirmation is session._draft is None
     assert page.is_closed() and not source.is_closed()
     assert await source.evaluate("typeof fixture") == "object"
+
+
+@pytest.mark.parametrize("failure", ["recall_menu", "recall_confirm", "publish_confirm"])
+async def test_sender_rebuilds_only_failed_tab(site, tmp_path, monkeypatch, failure):
+    source, png = site
+    account = profile(tmp_path)
+    tabs = []
+
+    async def new_page():
+        page = await source.context.new_page()
+        await page.goto(HOME)
+        await page.evaluate(INSTALL, site_arguments(png))
+        if tabs:
+            # A fresh document can already show the prior recall as committed.
+            await page.evaluate("me => fixture.insert(8, 1, {author:me, recall:true})", ME)
+        tabs.append(page)
+        return page
+
+    context = SimpleNamespace(
+        start=AsyncMock(), page=AsyncMock(return_value=source), new_page=new_page,
+        close=AsyncMock(return_value=True), root_process=AsyncMock(return_value=RootProcess(1, 1)),
+    )
+    pool = feishu_web_source.FeishuBrowserPool(SimpleNamespace(create=lambda _: context))
+    monkeypatch.setattr(feishu_web_source, "_default_pool", pool)
+    owner = pool.attach(account.user_data_dir)
+    generation = await owner.acquire(5)
+    assert await generation.page() is source
+    sender = FeishuRealAccountSender(
+        accounts={TARGET.sender_account_id: account},
+        targets={(TARGET.target_id, TARGET.sender_account_id): ConversationTarget(
+            url=HOME, conversation_id=GROUP,
+        )},
+        ui=ui(), media_root=tmp_path, memory_probe=SimpleNamespace(rss=AsyncMock(return_value=0)),
+    )
+    msg = SourceMessage(
+        msg_uid="first", source_id="sample", source_created_ms=CREATED, ingested_at_ms=CREATED,
+        updated_at_ms=CREATED, raw_text="First", msg_type=MessageType.TEXT,
+    )
+    try:
+        receipt = await sender.send(TARGET, msg)
+        session = sender._accounts[TARGET.sender_account_id].session
+        method = {"recall_menu": "prepare_recall", "recall_confirm": "confirm_recall",
+                  "publish_confirm": "confirm"}[failure]
+        with capture_logs() as logs, monkeypatch.context() as patch:
+            patch.setattr(session, method, AsyncMock(side_effect=TimeoutError("token=private-canary")))
+            if failure == "publish_confirm":
+                with pytest.raises(SendOutcomeUnknown):
+                    await sender.send(TARGET, replace(msg, msg_uid="ambiguous", raw_text="Uncertain"))
+            else:
+                with pytest.raises(MutationOutcomeUnknown):
+                    await sender.recall(TARGET, receipt)
+        assert any(entry.get("step") == failure for entry in logs)
+        assert "private-canary" not in repr(logs)
+        assert tabs[0].is_closed() and not source.is_closed()
+        assert not owner.sending.locked() and not owner.navigation.locked()
+        assert generation.leases == 1 and not generation.retired.done()
+        async with asyncio.timeout(6):
+            next_receipt = await sender.send(TARGET, replace(msg, msg_uid="next", raw_text="Next"))
+        assert _decode(KEY, TARGET, next_receipt).ids == [mid(2)]
+        assert len(tabs) == 2 and not tabs[1].is_closed()
+        if failure == "recall_confirm":
+            probe = AsyncMock(wraps=session.is_recalled)
+            monkeypatch.setattr(session, "is_recalled", probe)
+            monkeypatch.setattr(session, "prepare_recall", AsyncMock(side_effect=AssertionError))
+            await sender.recall(TARGET, receipt)
+            probe.assert_awaited_once_with(mid(1))
+        assert await source.evaluate("typeof fixture") == "object"
+        context.close.assert_not_awaited()
+    finally:
+        await sender.close()
+        await owner.release(generation, 5)
+        await pool.detach(owner, 5)

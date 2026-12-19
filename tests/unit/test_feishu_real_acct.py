@@ -1065,9 +1065,11 @@ async def test_mutation_service(db, w, case):
         )
     elif case == "partial_recall":
         assert await db.pending() and w.a.withdrawals == [ids[0]]
+        db.ms += 5_000
         await db.mutations.recover_pending()
         assert await db.pending() and w.a.withdrawals == [ids[0]]
         w.a.hook = None
+        db.ms += 10_000
         await db.mutations.recover_pending()
         assert not await db.pending() and w.a.withdrawals == ids
     else:

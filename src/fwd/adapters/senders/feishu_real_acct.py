@@ -246,6 +246,11 @@ class BrowserSession(Protocol):
 
 
 @runtime_checkable
+class _SenderPageRecovery(Protocol):
+    async def discard_sender_page(self) -> None: ...
+
+
+@runtime_checkable
 class _ConversationNavigator(Protocol):
     async def open_conversation(self, target: ConversationTarget) -> None: ...
 
@@ -669,6 +674,8 @@ class _Operation:
     account: _Account
     possible: bool = False
     stage: str = "preflight"
+    step: str = ""
+    leased_session: BrowserSession | None = None
 
 
 class FeishuRealAccountSender:
@@ -857,6 +864,23 @@ class FeishuRealAccountSender:
         if await session.conversation() != chat:
             raise WebDenied()
 
+    async def _discard_failed_page(self, op: _Operation) -> None:
+        session = op.leased_session
+        if not (
+            isinstance(session, _PersistentBrowser)
+            and session.shared_tab is not None
+            and isinstance(session, _SenderPageRecovery)
+            and (op.step.startswith("recall_") or op.stage == "publication")
+        ):
+            return
+        try:
+            # Still inside the account lock and the sender's navigation lease.
+            async with asyncio.timeout(2):
+                await session.discard_sender_page()
+        except Exception as exc:
+            _LOG.warning("Feishu sender page cleanup failed", step=op.step,
+                         error_type=type(exc).__name__)
+
     async def _operation(
         self,
         target: ForwardTarget,
@@ -881,7 +905,11 @@ class FeishuRealAccountSender:
                     if self._closed or account.isolated:
                         raise WebDenied()
                     result = await action(op)
+            except asyncio.CancelledError:
+                await self._discard_failed_page(op)
+                raise
             except Exception as exc:
+                await self._discard_failed_page(op)
                 if op.possible:
                     failure: Exception = (
                         MutationOutcomeUnknown if mutation else SendOutcomeUnknown
@@ -900,10 +928,13 @@ class FeishuRealAccountSender:
                     failure = SendRetryable(op.stage + ": unavailable")
                 if mutation:
                     _LOG.warning(
-                        "Feishu Web mutation unavailable", stage=op.stage,
+                        "Feishu Web mutation unavailable", stage=op.stage, step=op.step,
                         outcome="rejected" if isinstance(failure, MutationRejected) else "unconfirmed",
                         error_type=type(exc).__name__,
                     )
+                elif op.stage == "publication":
+                    _LOG.warning("Feishu publication unconfirmed", step=op.step,
+                                 error_type=type(exc).__name__)
             else:
                 if account.session is not None:
                     await self._maintain(account, max(0, deadline - self._clock()))
@@ -936,6 +967,7 @@ class FeishuRealAccountSender:
         op.stage = "navigation"
         self._ui.trust(dest.url)
         session = await self._open(op.account)
+        op.leased_session = session
         await self._sample(op.account)
         if isinstance(session, _ConversationNavigator):
             await session.open_conversation(dest)
@@ -978,7 +1010,9 @@ class FeishuRealAccountSender:
                     raise
                 op.stage = "publication"
                 op.possible = True
+                op.step = "publish_click"
                 await session.publish(bubble)
+                op.step = "publish_confirm"
                 mid = await session.confirm(
                     ticket, op.account.profile.expected_account_id, dest.conversation_id
                 )
@@ -1045,25 +1079,34 @@ class FeishuRealAccountSender:
     async def recall(self, target: ForwardTarget, downstream_msg_id: str) -> None:
         async def withdraw(op: _Operation) -> None:
             op.stage = "recall receipt"
+            op.step = "recall_receipt"
             dest, receipt = self._history(target, downstream_msg_id)
+            op.step = "recall_navigation"
             session = await self._visit(op, dest)
             op.stage = "recall"
             rejected = False
             for mid in receipt.ids:
+                op.step = "recall_verify"
                 await self._verify(session, op.account, dest.conversation_id)
+                op.step = "recall_probe"
                 if await session.is_recalled(mid):
                     continue
                 try:
+                    op.step = "recall_menu"
                     await session.prepare_recall(mid)
                 except WebDenied:
                     rejected = True
                     continue
+                op.step = "recall_recheck"
                 await self._verify(session, op.account, dest.conversation_id)
                 op.possible = True
+                op.step = "recall_click"
                 await session.recall(mid)
+                op.step = "recall_confirm"
                 await session.confirm_recall(mid)
                 op.possible = False
             if rejected:
+                op.step = "recall_menu_denied"
                 raise WebDenied()
 
         await self._operation(target, withdraw, mutation=True)
