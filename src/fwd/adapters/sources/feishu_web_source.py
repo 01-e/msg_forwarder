@@ -20,6 +20,7 @@ from importlib import import_module
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, ParamSpec, Protocol, TypeVar
 from urllib.parse import urlsplit
+from weakref import WeakSet
 
 import structlog
 from playwright.async_api import Error as PlaywrightError
@@ -482,6 +483,7 @@ class _BrowserGeneration(_Private):
         self.closed = asyncio.Event()
         self.leases = 0
         self.pages = 0
+        self.sender_tabs: WeakSet[FeishuBrowserTab] = WeakSet()
         self.memory: asyncio.Task[None] | None = None
 
     def retire(self, reason: str) -> None:
@@ -519,6 +521,9 @@ class _BrowserProfile(_Private):
         # runs outside this lock and each observer owns its own page.
         self.navigation = asyncio.Lock()
         self.sending = asyncio.Lock()
+        self.starting: set[_Ready] = set()
+        self.observing = asyncio.Event()
+        self.observing.set()
         self.operator = asyncio.Lock()
         self.available = asyncio.Event()
         self.available.set()
@@ -526,6 +531,11 @@ class _BrowserProfile(_Private):
         self.start_failure: tuple[int, str] = (0, "")
         self.isolated = False
         self.next_rotation = 0.0
+
+    def observer_installed(self, ready: _Ready) -> None:
+        self.starting.discard(ready)
+        if not self.starting:
+            self.observing.set()
 
     async def acquire(self, timeout: float) -> _BrowserGeneration:
         revision = self.start_failure[0]
@@ -571,6 +581,12 @@ class _BrowserProfile(_Private):
             pass  # Quarantine the profile if browser exit cannot be verified.
         finally:
             self.isolated = not confirmed
+            # All leases have drained. Idle senders must not retain a closed
+            # page or use the retired root for their periodic memory sample.
+            for tab in current.sender_tabs:
+                if tab.generation is current:
+                    tab.page = None
+                    tab.generation = None
             self.generation = None
             current.closed.set()
 
@@ -618,8 +634,11 @@ _default_pool = FeishuBrowserPool()
 
 
 async def wait_for_profile(directory: Path) -> None:
+    # The daemon schedules recovery and source startup in the same turn.
+    await asyncio.sleep(0)
     profile = _default_pool._entries.get(directory.resolve())
     if profile is not None:
+        await profile.observing.wait()
         await profile.available.wait()
 
 
@@ -700,6 +719,7 @@ class FeishuBrowserTab:
         if self.current is not None:
             assert self.page is not None
             return self.page
+        await profile.observing.wait()
         await profile.sending.acquire()
         try:
             current = await profile.acquire(timeout)
@@ -721,6 +741,7 @@ class FeishuBrowserTab:
                     raise SourceError("browser generation retired")
                 self.page = await current.page()
                 self.generation = current
+                current.sender_tabs.add(self)
             return self.page
         except Exception:
             current.retire("session_interrupted")
@@ -742,9 +763,18 @@ class FeishuBrowserTab:
             profile.sending.release()
 
     async def root_identity(self) -> tuple[int, float]:
-        if self.profile is None or self.generation is None or self.profile.generation is not self.generation:
+        profile = self.profile
+        if profile is None:
             raise SourceError("browser_root_unavailable")
-        root = await self.generation.session.root_process()
+        async with profile.lock:
+            generation = profile.generation
+            if generation is None or generation.retired.done() or profile.isolated:
+                raise SourceError("browser_root_unavailable")
+            if self.generation is not generation:
+                self.page = None
+                self.generation = generation
+                generation.sender_tabs.add(self)
+            root = await generation.session.root_process()
         return root.pid, root.create_time
 
     async def rotate(self, timeout: float) -> None:
@@ -1009,6 +1039,8 @@ class FeishuWebSource(_Private):
             ready.set_result(str(exc))
             return
         reason: str | asyncio.CancelledError = "source_stopped"
+        profile.starting.add(ready)
+        profile.observing.clear()
         try:
             state = await self._hooks.read(self._channel.source_id)
             self._offline = state.offline_since_ms
@@ -1022,6 +1054,7 @@ class FeishuWebSource(_Private):
             reason = "source_service_failed"
             structlog.get_logger().error("Feishu source failed", reason=reason, **_diagnose(exc)[1])
         finally:
+            profile.observer_installed(ready)
             await _finish(self._pool.detach(profile, self._timeout))
             if not ready.done():
                 ready.set_result(reason)
@@ -1157,43 +1190,50 @@ class FeishuWebSource(_Private):
         resume = getattr(self._parser, "resume_chat", None)
         try:
             while True:
-                # A new sender navigation can invalidate a partially installed
-                # observer or an in-progress history scan. Release before polling.
-                async with profile.navigation:
-                    if current.retired.done():
-                        await rotation
-                        return
-                    async with asyncio.timeout(self._timeout):
-                        if page is None:
-                            page = await current.page()
-                            active = await self._parser.open_chat(page, self._channel.target_endpoint)
-                            if isinstance(active, Page) and active is not page:
-                                original, page = page, active
-                                if not original.is_closed():
-                                    await original.close()
-                        else:
-                            assert resume is not None
-                            await resume(page)
-                    await self._healthy(page)
-                    async with self._lock:
+                async with self._lock:
+                    async with profile.navigation:
+                        if current.retired.done():
+                            await rotation
+                            return
+                        async with asyncio.timeout(self._timeout):
+                            if page is None:
+                                page = await current.page()
+                                active = await self._parser.open_chat(page, self._channel.target_endpoint)
+                                if isinstance(active, Page) and active is not page:
+                                    original, page = page, active
+                                    if not original.is_closed():
+                                        await original.close()
+                            else:
+                                assert resume is not None
+                                await resume(page)
+                        await self._healthy(page)
                         async with asyncio.timeout(self._timeout):
                             observer = await self._parser.observe(page)
                         self._document_origin = _origin(page.url)
                         self._page = page
                         watches.append(asyncio.create_task(self._heartbeat(page)))
                         recovered = self._clock()
-                        observer = await self._restore(page, observer, recovered)
+                        observer, history, watermark = await self._restore(page, observer, recovered)
                         await asyncio.sleep(0)
                         for watch in reversed(watches):
                             if watch.done():
                                 watch.result()
                         if rotation.done():
                             return
-                        await self._consume(page, observer, ready_at=recovered)
-                        self._rotation_at = None
-                        current.monitor(lambda: self._watch_memory(profile, current.session))
-                        if not ready.done():
-                            ready.set_result(None)
+                        async with asyncio.timeout(self._timeout):
+                            initial = await observer.poll()
+                    # Keep history and live events ordered under the source lock.
+                    # A callback can synchronously recall through this same profile.
+                    profile.observer_installed(ready)
+                    for event in history:
+                        await self._handoff(page, event)
+                    if watermark is not None:
+                        self._last_window = (watermark, recovered)
+                    await self._deliver(page, initial, ready_at=recovered)
+                    self._rotation_at = None
+                    current.monitor(lambda: self._watch_memory(profile, current.session))
+                    if not ready.done():
+                        ready.set_result(None)
                 try:
                     await self._stream(page, observer, watches)
                     return
@@ -1240,17 +1280,21 @@ class FeishuWebSource(_Private):
             finally:
                 await _finish(self._close(profile, current, page, observer))
 
-    async def _restore(self, page: Page, observer: LiveObservation, recovered: int) -> LiveObservation:
+    async def _restore(
+        self, page: Page, observer: LiveObservation, recovered: int,
+    ) -> tuple[LiveObservation, tuple[Event, ...], int | None]:
         state = await self._hooks.read(self._channel.source_id)
         self._skipped = state.skipped
         if state.offline_since_ms is not None:
             self._offline = state.offline_since_ms
+        if self._offline is None and self._rotation_at is None:
+            return observer, (), None
+        watermark = state.last_watermark_ms
+        if self._offline is None and self._rotation_at is not None:
+            watermark = watermark or self._rotation_at
         try:
-            if self._offline is not None:
-                await self._recover(page, state.last_watermark_ms, recovered, self._offline)
-            elif self._rotation_at is not None:
-                # A planned rotation preserves the last confirmed watermark.
-                await self._recover(page, state.last_watermark_ms or self._rotation_at, recovered, None)
+            rows = await self._recovery_rows(page, watermark, recovered, self._offline)
+            return observer, rows, watermark
         except SourceError as exc:
             if str(exc) != "feishu_history_coverage_unverified":
                 raise
@@ -1266,16 +1310,16 @@ class FeishuWebSource(_Private):
                     buffered = await previous.poll()
                 finally:
                     await previous.close()
-            for event in buffered:
-                await self._handoff(page, event)
-        return observer
+            return observer, buffered, None
 
     async def _stream(
         self, page: Page, observer: LiveObservation, watches: list[asyncio.Task[None]]
     ) -> None:
         while not any(watch.done() for watch in watches):
             async with self._lock:
-                events = await self._consume(page, observer)
+                async with asyncio.timeout(self._timeout):
+                    batch = await observer.poll()
+                events = await self._deliver(page, batch)
             if events:
                 await asyncio.sleep(0)
             else:
@@ -1293,11 +1337,9 @@ class FeishuWebSource(_Private):
             if watch.done():
                 watch.result()
 
-    async def _consume(
-        self, page: Page, observer: LiveObservation, *, ready_at: int | None = None
+    async def _deliver(
+        self, page: Page, events: tuple[Event, ...], *, ready_at: int | None = None
     ) -> bool:
-        async with asyncio.timeout(self._timeout):
-            events = await observer.poll()
         aligned = False
         for event in events:
             accepted = await self._handoff(page, event)
@@ -1344,12 +1386,15 @@ class FeishuWebSource(_Private):
                     return
                 state = await self._hooks.read(self._channel.source_id)
                 self._skipped = state.skipped
-                await self._recover(
+                rows = await self._recovery_rows(
                     self._page,
                     last_watermark_ms,
                     recovered_at_ms,
                     state.offline_since_ms,
                 )
+                for row in rows:
+                    await self._handoff(self._page, row)
+                self._last_window = (last_watermark_ms, recovered_at_ms)
                 return
         except _Fault as fault:
             reason = str(fault)
@@ -1374,9 +1419,9 @@ class FeishuWebSource(_Private):
                 )
         raise SourceError("feishu_history_coverage_unverified")
 
-    async def _recover(
+    async def _recovery_rows(
         self, page: Page, watermark: int, recovered: int, since: int | None
-    ) -> None:
+    ) -> tuple[MessageSnapshot, ...]:
         if since is not None and recovered < since:
             raise _Fault("invalid_recovery_window")
         if since is not None and recovered - since > _HOUR_MS:
@@ -1390,9 +1435,8 @@ class FeishuWebSource(_Private):
                 if start > recovered:
                     raise _Fault("invalid_recovery_window")
                 rows = await self._history_window(page, start, recovered)
-                for row in sorted(rows, key=lambda item: item.source_created_ms):
-                    await self._handoff(page, row)
-        self._last_window = (watermark, recovered)
+                return tuple(sorted(rows, key=lambda item: item.source_created_ms))
+        return ()
 
     async def _handoff(self, page: Page, event: Event) -> bool:
         if asyncio.current_task() is not self._owner:

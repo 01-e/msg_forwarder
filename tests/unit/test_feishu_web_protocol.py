@@ -1795,7 +1795,10 @@ async def test_autosaved_draft_after_navigation_recovers_only_in_own_chat(site, 
     assert await page.locator(".chatEditor [contenteditable=true]").inner_text() == "Next message"
 
 
-async def test_shared_sender_recovers_source_document_and_forwards_three_messages(site, tmp_path, monkeypatch):
+@pytest.mark.parametrize("intermediate", [False, True])
+async def test_shared_sender_recovers_source_document_and_forwards_three_messages(
+    site, tmp_path, monkeypatch, intermediate,
+):
     page, png = site
     await page.context.add_init_script(
         "document.addEventListener('DOMContentLoaded', () => (" + INSTALL + ")(" + json.dumps(site_arguments(png)) + "));"
@@ -1807,6 +1810,11 @@ async def test_shared_sender_recovers_source_document_and_forwards_three_message
     async def new_page():
         # The first independent sender tab invalidates the source JSHandle.
         target = await page.context.new_page()
+        if intermediate:
+            await page.add_init_script("""
+                history.replaceState(null, "", "/intermediate");
+                setTimeout(() => history.replaceState(null, "", "/next/messenger/"), 600);
+            """)
         await page.reload()
         await page.evaluate('''author => {
             fixture.insert(6, 1, {author, text:"first"});
@@ -2094,4 +2102,135 @@ async def test_draft_diagnostics_and_single_page_recovery(site, tmp_path, monkey
     finally:
         await sender.close()
         await owner.release(generation, 5)
+        await pool.detach(owner, 5)
+
+
+@pytest.mark.parametrize("transition", ["settles", "fallback", "foreign", "wrong-account"])
+async def test_source_resume_trusted_intermediate_path(site, transition):
+    page, png = site
+    protocol = PlaywrightFeishuPageProtocol()
+    await protocol.open_chat(page, OTHER_GROUP)
+    await page.context.add_init_script(
+        "document.addEventListener('DOMContentLoaded', () => (" + INSTALL + ")(" + json.dumps(site_arguments(png)) + "));"
+    )
+    await page.reload()
+    await page.evaluate("history.replaceState(null, '', '/intermediate')")
+    if transition == "foreign":
+        await page.route("https://other.feishu.cn/**", lambda route: route.fulfill(body="other"))
+        await page.goto("https://other.feishu.cn/intermediate")
+        with pytest.raises(SourceError, match="feishu_tenant_mismatch"):
+            await protocol.resume_chat(page)
+        assert page.url == "https://other.feishu.cn/intermediate"
+        return
+    if transition == "settles":
+        await page.evaluate("""() => {
+            window.sameDocument = true;
+            setTimeout(() => history.replaceState(null, "", "/next/messenger/"), 200);
+        }""")
+    if transition == "wrong-account":
+        protocol._account = AUTHOR
+        with pytest.raises(SourceError, match="feishu_account_identity_mismatch"):
+            await protocol.resume_chat(page)
+        assert protocol._account == AUTHOR
+        return
+    async with asyncio.timeout(6):
+        await protocol.resume_chat(page)
+    assert page.url == HOME and await protocol.probe(page) == "ready"
+    assert await page.evaluate("!!window.sameDocument") == (transition == "settles")
+    assert (await feishu_real_ui.inspect_chat(page))["chat"] == OTHER_GROUP
+
+
+async def test_source_observer_precedes_history_sender_and_reentrant_recall(site, tmp_path, monkeypatch):
+    page, _ = site
+    directory = profile(tmp_path).user_data_dir
+    context = SimpleNamespace(
+        start=AsyncMock(), page=AsyncMock(return_value=page), new_page=page.context.new_page,
+        close=AsyncMock(return_value=True), root_process=AsyncMock(return_value=RootProcess(1, 1)),
+    )
+    pool = feishu_web_source.FeishuBrowserPool(SimpleNamespace(create=lambda _: context))
+    monkeypatch.setattr(feishu_web_source, "_default_pool", pool)
+    sender = feishu_web_source.FeishuBrowserTab(directory)
+    observing, proceed = asyncio.Event(), asyncio.Event()
+    calls = []
+    parser = PlaywrightFeishuPageProtocol()
+    observer = SimpleNamespace(poll=AsyncMock(return_value=()), close=AsyncMock())
+
+    async def install(p):
+        observing.set()
+        await proceed.wait()
+        calls.append("installed")
+        return observer
+
+    async def poll():
+        observer.poll.side_effect = None
+        return (Recall(mid(1), CREATED + 100),)
+
+    async def recall(**kwargs):
+        await feishu_web_source.wait_for_profile(directory)
+        await sender.start(3)
+        calls.append("recalled")
+        await sender.release(3)
+
+    observer.poll.side_effect = poll
+    monkeypatch.setattr(parser, "observe", install)
+    hooks = SimpleNamespace(
+        read=AsyncMock(return_value=feishu_web_source.RecoveryState(CREATED, None)),
+        has_message=AsyncMock(return_value=True), session_changed=AsyncMock(),
+    )
+    source = FeishuWebSource(
+        parser=parser, media=SimpleNamespace(), recovery=hooks, pool=pool,
+        memory=SimpleNamespace(rss=AsyncMock(return_value=0)),
+    )
+    channel = SourceChannel(source_id="stream", source_type=SourceType.FEISHU_CHAT,
+                            target_endpoint=GROUP, auth_profile_path=str(directory))
+    starting = asyncio.create_task(source.start(channel, SimpleNamespace(on_recall=recall)))
+    try:
+        await asyncio.wait_for(observing.wait(), 5)
+        pending = asyncio.create_task(feishu_web_source.wait_for_profile(directory))
+        await asyncio.sleep(0.02)
+        assert not pending.done()
+        proceed.set()
+        await asyncio.wait_for(asyncio.gather(starting, pending), 5)
+        assert calls == ["installed", "recalled"]
+        assert not sender.profile.navigation.locked() and not page.is_closed()
+    finally:
+        proceed.set()
+        await source.stop()
+        await sender.close(5)
+
+
+async def test_idle_sender_rebinds_memory_and_page_after_rotation(site, tmp_path, monkeypatch):
+    source, _ = site
+    directory = profile(tmp_path).user_data_dir
+    sessions = [
+        SimpleNamespace(
+            start=AsyncMock(), new_page=source.context.new_page, page=AsyncMock(return_value=source),
+            close=AsyncMock(return_value=True), root_process=AsyncMock(return_value=RootProcess(pid, pid)),
+        )
+        for pid in (11, 22)
+    ]
+    pool = feishu_web_source.FeishuBrowserPool(SimpleNamespace(create=Mock(side_effect=sessions)))
+    monkeypatch.setattr(feishu_web_source, "_default_pool", pool)
+    owner = pool.attach(directory)
+    sender = feishu_web_source.FeishuBrowserTab(directory)
+    current = await owner.acquire(5)
+    try:
+        await current.page()
+        old = await sender.start(5)
+        assert await sender.root_identity() == (11, 11)
+        await sender.release(5)
+        current.retire("memory_restart")
+        await owner.release(current, 5)
+        assert sender.generation is sender.page is None
+        current = await owner.acquire(5)
+        await current.page()
+        assert await sender.root_identity() == (22, 22)
+        assert sender.generation is current and sender.page is None
+        new = await sender.start(5)
+        assert new is not old and new is not source
+        assert await sender.root_identity() == (22, 22)
+        sessions[0].root_process.assert_awaited_once()
+    finally:
+        await sender.close(5)
+        await owner.release(current, 5)
         await pool.detach(owner, 5)

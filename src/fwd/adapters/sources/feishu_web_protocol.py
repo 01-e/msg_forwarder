@@ -547,18 +547,57 @@ class PlaywrightFeishuPageProtocol:
             )
         return page
 
+    @staticmethod
+    def _same_tenant_messenger(page: Page, origin: str) -> bool:
+        try:
+            current = feishu_origin(page.url)
+        except ValueError:
+            raise SourceError("invalid_feishu_redirect") from None
+        if current != origin:
+            raise SourceError("feishu_tenant_mismatch")
+        try:
+            landed_messenger(page.url)
+        except ValueError:
+            return False
+        return True
+
+    async def _settled(self, page: Page, origin: str) -> bool:
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + 1.5
+        while not self._same_tenant_messenger(page, origin):
+            if loop.time() >= deadline:
+                return False
+            await asyncio.sleep(0.05)
+        return True
+
     async def resume_chat(self, page: Page) -> None:
-        """Rebind the source document without starting another messenger navigation."""
+        """Allow a short SPA transition, then recover only on the verified tenant."""
         origin, account, target = self._origin, self._account, self._target
-        if not target or not account or page.is_closed():
+        if not origin or not target or not account or page.is_closed():
             raise SourceError("feishu_chat_not_ready")
         await page.wait_for_load_state("domcontentloaded")
-        if feishu_origin(landed_messenger(page.url)) != origin:
-            raise SourceError("feishu_tenant_mismatch")
+        if not await self._settled(page, origin):
+            if await page.locator(LOGIN).is_visible():
+                raise SourceError("login_required")
+            if not self._same_tenant_messenger(page, origin):
+                response = await page.goto(
+                    origin + MESSENGER, wait_until="domcontentloaded", timeout=8000,
+                )
+                if response is not None and response.status >= 400:
+                    raise SourceError("feishu_navigation_failed")
+                if not await self._settled(page, origin):
+                    raise SourceError("invalid_feishu_redirect")
+        before = await inspect_chat(page)
+        if before["login"]:
+            raise SourceError("login_required")
+        if before["account"] and before["account"] != account:
+            raise SourceError("feishu_account_identity_mismatch")
+        if not self._same_tenant_messenger(page, origin):
+            raise SourceError("invalid_feishu_redirect")
         await select_chat(page, target)
         current = await inspect_chat(page)
-        if feishu_origin(landed_messenger(page.url)) != origin:
-            raise SourceError("feishu_tenant_mismatch")
+        if not self._same_tenant_messenger(page, origin):
+            raise SourceError("invalid_feishu_redirect")
         if current["account"] != account:
             raise SourceError("feishu_account_identity_mismatch")
         if current["chat"] != target or not current["online"] or current["login"]:
