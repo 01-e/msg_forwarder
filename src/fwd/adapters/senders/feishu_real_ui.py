@@ -19,6 +19,7 @@ from fwd.adapters.feishu_dom import (
     CHAT,
     DRAFT,
     EDITOR,
+    GENERIC_ORIGINS,
     LOGIN,
     ROWS,
     SCROLLER,
@@ -40,6 +41,7 @@ from fwd.adapters.senders.feishu_real_acct import (
     BrowserSessionFactory,
     Bubble,
     ConversationTarget,
+    DraftDenied,
     LoginRequired,
     WebDenied,
     _PersistentBrowser,
@@ -265,6 +267,7 @@ class PlaywrightFeishuSession(_PersistentBrowser):
         super().__init__(profile, shared_tab=shared_tab)
         self.ui = ui
         self._chat = ""
+        self._tenant = ""
         self._draft: _Draft | None = None
         self._unsubmitted: dict[str, bytes] = {}
         self._confirmation: _Confirmation | None = None
@@ -291,12 +294,16 @@ class PlaywrightFeishuSession(_PersistentBrowser):
             raise RuntimeError("Sender page retired")
         self._discarded = None
         self._chat = ""
+        self._tenant = ""
         self._draft = None
         self._recall_control = None
         await self._discard_confirmation()
         if self.page.url != url:
             await self.page.goto(url, wait_until="domcontentloaded")
         await self._check_location()
+        self._tenant = feishu_origin(self.page.url)
+        if feishu_origin(url) not in GENERIC_ORIGINS and feishu_origin(url) != self._tenant:
+            raise DraftDenied("identity_changed")
 
     async def _check_location(self) -> None:
         try:
@@ -306,6 +313,8 @@ class PlaywrightFeishuSession(_PersistentBrowser):
         if await self.page.locator(LOGIN).is_visible():
             raise LoginRequired()
         self.ui.trust(self.page.url)
+        if self._tenant and feishu_origin(self.page.url) != self._tenant:
+            raise DraftDenied("identity_changed")
 
     def _root(self) -> Locator:
         return (
@@ -341,9 +350,10 @@ class PlaywrightFeishuSession(_PersistentBrowser):
             not native_id(self._chat)
             or info["chat"] != self._chat
             or info["account"] != self.profile.expected_account_id
-            or not info["scroll"]
         ):
-            raise WebDenied()
+            raise DraftDenied("identity_changed")
+        if not info["scroll"]:
+            raise DraftDenied("editor_not_ready")
         if not info["online"]:
             raise RuntimeError("Feishu is disconnected")
         return self._chat
@@ -364,7 +374,7 @@ class PlaywrightFeishuSession(_PersistentBrowser):
 
     async def _set_text(self, editor: Locator, value: str, *, clear: bool) -> None:
         if await editor.count() != 1 or not await editor.is_editable():
-            raise WebDenied()
+            raise DraftDenied("editor_not_ready")
         if clear:
             await editor.press("Control+a")
             await editor.press("Backspace")
@@ -381,7 +391,7 @@ class PlaywrightFeishuSession(_PersistentBrowser):
         )
         # Slate can leave trailing newlines after its zero-width placeholders are removed.
         if _normalize_newlines(actual).rstrip("\n") != expected.rstrip("\n"):
-            raise WebDenied("draft verification failed")
+            raise DraftDenied("draft_verification_failed")
 
     async def _upload(self, opener: Locator, bubble: Bubble) -> None:
         await self._bound()
@@ -420,7 +430,7 @@ class PlaywrightFeishuSession(_PersistentBrowser):
         await self._upload(opener, bubble)
         await self._wait_images(draft, len(bubble.files))
         if expected and await draft.evaluate(_INLINE_CAPTION) != expected:
-            raise WebDenied("mixed draft verification failed")
+            raise DraftDenied("draft_verification_failed", "mixed draft verification failed")
 
     @staticmethod
     def _fingerprint(text: str) -> bytes:
@@ -452,12 +462,12 @@ class PlaywrightFeishuSession(_PersistentBrowser):
     async def prepare(self, bubble: Bubble) -> None:
         conversation = await self._bound()
         if not (await inspect_chat(self.page))["chatable"]:
-            raise WebDenied()
+            raise DraftDenied("chat_not_writable")
         await self._discard_confirmation()
         self._draft = None
         text = _publication_text(bubble.text)
         if not text and not bubble.files:
-            raise WebDenied("empty message after removing leading line breaks")
+            raise DraftDenied("draft_verification_failed", "empty message after removing leading line breaks")
         async with _draft_step("locating the active message list"):
             await (
                 self._root()
@@ -470,13 +480,22 @@ class PlaywrightFeishuSession(_PersistentBrowser):
         # A previous navigation may have interrupted cleanup. A new session
         # cannot establish ownership and must leave any existing draft intact.
         await self.abort_draft()
-        if (
-            await draft.count() != 1
-            or await draft.locator(_PLACEHOLDER).count() != 1
-            or await draft.locator("img").count() != 0
-            or await upload_modal.count()
-        ):
-            raise WebDenied("existing draft")
+        if await upload_modal.count():
+            raise DraftDenied("upload_modal_present")
+        if await draft.count() != 1 or not await draft.is_editable():
+            raise DraftDenied("editor_not_ready")
+        occupied = await draft.evaluate(
+            r"""(el, placeholder) => {
+                const copy = el.cloneNode(true);
+                copy.querySelectorAll(placeholder).forEach(node => node.remove());
+                return !!copy.querySelector("img") ||
+                    !!copy.textContent.replace(/[\u200b-\u200d\u2060\ufeff\n\r]/g, "");
+            }""", _PLACEHOLDER,
+        )
+        if occupied:
+            raise DraftDenied("existing_draft")
+        if await draft.locator(_PLACEHOLDER).count() != 1:
+            raise DraftDenied("placeholder_missing")
         use_post = bool(bubble.files and (text or len(bubble.files) > 1))
         standalone_upload = bool(bubble.files) and not use_post
         if use_post and not await self._root().locator(EDITOR + _POST).count():
@@ -522,12 +541,20 @@ class PlaywrightFeishuSession(_PersistentBrowser):
                 button = upload_modal.locator(".ud__modal__footer__btns").get_by_role(
                     "button", name=re.compile(r"^(发送|Send)$", re.IGNORECASE)
                 )
-            async with _draft_step("locating the submit control"):
-                await button.wait_for()
+            try:
+                async with _draft_step("locating the submit control"):
+                    await button.wait_for()
+            except PlaywrightTimeoutError:
+                if standalone_upload:
+                    raise
+                raise DraftDenied("send_button_disabled") from None
             if await button.count() != 1 or not await button.is_enabled():
-                raise WebDenied()
+                raise DraftDenied("send_button_disabled")
         except (Exception, CancelledError) as exc:
-            if text and not bubble.files and not isinstance(exc, WebDenied):
+            if text and not bubble.files and (
+                not isinstance(exc, WebDenied)
+                or isinstance(exc, DraftDenied) and exc.code == "send_button_disabled"
+            ):
                 # Timeout or navigation can replace the editor. A locator may
                 # now point at a different draft, so only clear an exact match.
                 with suppress(Exception, CancelledError):
@@ -563,12 +590,12 @@ class PlaywrightFeishuSession(_PersistentBrowser):
     async def ticket(self) -> str:
         await self._bound()
         if self._draft is None or self._confirmation is not None:
-            raise WebDenied()
+            raise DraftDenied("editor_not_ready")
         draft = self._draft
         if draft.image_scope is not None:
             await self._wait_images(draft.image_scope, len(draft.bubble.files))
         if not await draft.button.is_enabled():
-            raise WebDenied()
+            raise DraftDenied("send_button_disabled")
         prior = draft.prior
         token = secrets.token_hex(24)
         handle = await draft.button.evaluate_handle(

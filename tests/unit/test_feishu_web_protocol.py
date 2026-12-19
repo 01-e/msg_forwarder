@@ -1997,3 +1997,101 @@ async def test_sender_rebuilds_only_failed_tab(site, tmp_path, monkeypatch, fail
         await sender.close()
         await owner.release(generation, 5)
         await pool.detach(owner, 5)
+
+
+@pytest.mark.parametrize("fault", [
+    "existing_draft", "editor_not_ready", "placeholder_missing", "upload_modal_present",
+    "chat_not_writable", "draft_verification_failed", "send_button_disabled", "identity_changed",
+    "persistent",
+])
+async def test_draft_diagnostics_and_single_page_recovery(site, tmp_path, monkeypatch, fault):
+    source, png = site
+    account = profile(tmp_path)
+    pages = []
+    retry = fault in {"editor_not_ready", "placeholder_missing", "send_button_disabled"}
+
+    async def new_page():
+        page = await source.context.new_page()
+        await page.goto(HOME)
+        await page.evaluate(INSTALL, site_arguments(png))
+        pages.append(page)
+        return page
+
+    context = SimpleNamespace(
+        start=AsyncMock(), page=AsyncMock(return_value=source), new_page=new_page,
+        close=AsyncMock(return_value=True), root_process=AsyncMock(return_value=RootProcess(1, 1)),
+    )
+    pool = feishu_web_source.FeishuBrowserPool(SimpleNamespace(create=lambda _: context))
+    monkeypatch.setattr(feishu_web_source, "_default_pool", pool)
+    owner = pool.attach(account.user_data_dir)
+    generation = await owner.acquire(5)
+    assert await generation.page() is source
+    sender = FeishuRealAccountSender(
+        accounts={TARGET.sender_account_id: account},
+        targets={(TARGET.target_id, TARGET.sender_account_id): ConversationTarget(
+            url=HOME, conversation_id=GROUP,
+        )},
+        ui=ui(), media_root=tmp_path, memory_probe=SimpleNamespace(rss=AsyncMock(return_value=0)),
+    )
+    msg = SourceMessage(
+        msg_uid="one", source_id="sample", source_created_ms=CREATED, ingested_at_ms=CREATED,
+        updated_at_ms=CREATED, raw_text="New message", msg_type=MessageType.TEXT,
+    )
+    prepare = PlaywrightFeishuSession.prepare
+    inspect = feishu_real_ui.inspect_chat
+
+    async def cause(session, bubble):
+        if len(pages) == 1 or fault == "persistent":
+            page = session.page
+            draft = page.locator(EDITOR).locator(feishu_real_ui.DRAFT)
+            if fault == "existing_draft":
+                await draft.evaluate("el => el.textContent = 'private-canary'")
+            elif fault in {"editor_not_ready", "persistent"}:
+                await draft.evaluate("el => el.remove()")
+            elif fault == "placeholder_missing":
+                await draft.evaluate("el => el.replaceChildren()")
+            elif fault == "upload_modal_present":
+                await page.locator(EDITOR).evaluate(
+                    "el => el.classList.add('file-upload-reconfirm-modal')"
+                )
+            elif fault in {"identity_changed", "chat_not_writable"}:
+                async def changed(p):
+                    state = await inspect(p)
+                    return dict(state, account=AUTHOR) if fault == "identity_changed" else dict(state, chatable=False)
+
+                monkeypatch.setattr(feishu_real_ui, "inspect_chat", changed)
+            elif fault == "draft_verification_failed":
+                await draft.evaluate("""el => el.addEventListener("beforeinput", event => {
+                    event.preventDefault();
+                    event.stopImmediatePropagation();
+                    el.textContent = "partial";
+                }, {capture: true, once: true})""")
+            elif fault == "send_button_disabled":
+                await page.locator(".chatEditor .toolbar-item-submit-button button").evaluate(
+                    "el => el.disabled = true"
+                )
+        await prepare(session, bubble)
+
+    monkeypatch.setattr(PlaywrightFeishuSession, "prepare", cause)
+    try:
+        with capture_logs() as logs:
+            if retry:
+                receipt = await sender.send(TARGET, msg)
+                assert _decode(KEY, TARGET, receipt).ids == [mid(1)]
+                assert len(pages) == 2 and pages[0].is_closed()
+            else:
+                code = "editor_not_ready" if fault == "persistent" else fault
+                with pytest.raises(SendRejected, match=f"draft: {code}"):
+                    await sender.send(TARGET, msg)
+                assert len(pages) == (2 if fault == "persistent" else 1)
+                assert code in repr(logs)
+                assert not await pages[-1].locator(".messageItem-wrapper").count()
+        if fault == "existing_draft":
+            assert "请人工检查清空" in repr(logs) and "private-canary" not in repr(logs)
+            assert await pages[0].locator(EDITOR).locator(feishu_real_ui.DRAFT).inner_text() == "private-canary"
+        assert not source.is_closed() and not owner.navigation.locked() and not owner.sending.locked()
+        assert generation.leases == 1
+    finally:
+        await sender.close()
+        await owner.release(generation, 5)
+        await pool.detach(owner, 5)
