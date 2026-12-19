@@ -34,7 +34,7 @@ _LOOPBACK_AUTHORITY = re.compile(r"(?:127\.0\.0\.1|localhost)(?::([1-9][0-9]{0,4
 _CSP = (
     "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; "
     "img-src data:; "
-    "base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+    "base-uri 'none'; form-action 'none'; frame-ancestors "
 )
 _LOG = structlog.get_logger(__name__)
 
@@ -99,15 +99,36 @@ class _Handler(BaseHTTPRequestHandler):
         # Request lines can contain arbitrary credentials and are never logged.
         pass
 
+    def _frame_policy(self) -> str:
+        view = cast(_Server, self.server).snapshot
+        if isinstance(view, FleetRoutes):
+            return "'none'; frame-src http://127.0.0.1:* http://localhost:*"
+        # Only the Fleet iframe navigation sends its parent origin. Keep all
+        # other responses (including direct visits and APIs) non-embeddable.
+        port = os.environ.get("FWD_FLEET_EMBED_PORT", "8700")
+        if (
+            self.headers.get_all("Sec-Fetch-Dest") == ["iframe"]
+            and re.fullmatch(r"[1-9][0-9]{0,4}", port)
+            and int(port) <= 65535
+        ):
+            suffix = "" if port == "80" else f":{port}"
+            for host in (HOST, "localhost"):
+                parent = f"http://{host}{suffix}"
+                if self.headers.get_all("Referer") == [parent + "/"]:
+                    return parent
+        return "'none'"
+
     def _respond(self, status: HTTPStatus, content_type: str, body: bytes) -> None:
         self.send_response(status)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
-        self.send_header("X-Frame-Options", "DENY")
+        policy = self._frame_policy() if status == HTTPStatus.OK and self.path == "/" else "'none'"
+        if policy.startswith("'none'"):
+            self.send_header("X-Frame-Options", "DENY")
         self.send_header("Referrer-Policy", "no-referrer")
-        self.send_header("Content-Security-Policy", _CSP)
+        self.send_header("Content-Security-Policy", _CSP + policy)
         self.send_header("Connection", "close")
         if status == HTTPStatus.METHOD_NOT_ALLOWED:
             self.send_header("Allow", "GET")
