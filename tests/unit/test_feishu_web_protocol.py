@@ -918,11 +918,11 @@ async def test_native_send_requires_correlated_replacement(site, tmp_path, mode)
                     await sender.send(TARGET, replace(payload, raw_text="Unsubmitted"))
                 session.ticket = original
                 if mode == "operator":
-                    with pytest.raises(SendRejected, match="draft"):
-                        await sender.send(TARGET, payload)
+                    # Aborting the failed attempt still preserves unrelated input.
+                    # Only preparing the next delivery may reset the composer.
                     assert await draft.inner_text() == "Manual draft"
-                    return
-                assert await draft.inner_text() == ""
+                else:
+                    assert await draft.inner_text() == ""
             next_receipt = await sender.send(TARGET, replace(payload, raw_text="Next message"))
             assert _decode(KEY, TARGET, next_receipt).ids == [mid(3 if mode == "assistant" else 2)]
         elif mode != "correlated":
@@ -1780,7 +1780,7 @@ async def test_sidebar_preview_reads_virtual_groups_users_and_assistant_without_
     assert await page.evaluate("window.clicks") == 1
 
 
-async def test_autosaved_draft_after_navigation_recovers_only_in_own_chat(site, tmp_path):
+async def test_autosaved_draft_resets_in_each_verified_destination(site, tmp_path):
     page, _ = site
     session = PlaywrightFeishuSession(profile(tmp_path), ui())
     session.page = page
@@ -1788,11 +1788,65 @@ async def test_autosaved_draft_after_navigation_recovers_only_in_own_chat(site, 
     await session.open_conversation(target)
     await session.prepare(Bubble("Unsubmitted", ()))
     await session.open_conversation(ConversationTarget(url=HOME, conversation_id=OTHER_GROUP))
-    with pytest.raises(WebDenied, match="existing draft"):
+    with capture_logs() as logs:
         await session.prepare(Bubble("Another chat", ()))
+    assert [entry["event"] for entry in logs] == ["auto_cleared_residual_draft"]
+    assert await page.locator(".chatEditor [contenteditable=true]").inner_text() == "Another chat"
     await session.open_conversation(target)
     await session.prepare(Bubble("Next message", ()))
     assert await page.locator(".chatEditor [contenteditable=true]").inner_text() == "Next message"
+
+
+@pytest.mark.parametrize("residual", ["text", "image", "mixed", "escape", "cancel"])
+async def test_restarted_sender_clears_residual_before_first_publication(site, tmp_path, residual):
+    page, png = site
+    dest = ConversationTarget(url=HOME, conversation_id=GROUP)
+    previous = PlaywrightFeishuSession(profile(tmp_path), ui())
+    previous.page = page
+    await previous.open_conversation(dest)
+    files = ({"name": "sample.png", "mimeType": "image/png", "buffer": png},)
+    await previous.prepare(Bubble(
+        "private-canary" if residual in {"text", "mixed"} else "",
+        () if residual == "text" else files,
+    ))
+    draft = page.locator(EDITOR).locator(feishu_real_ui.DRAFT)
+    modal = page.locator(feishu_real_ui._UPLOAD_MODAL)
+    if residual in {"escape", "cancel", "image"}:
+        assert await modal.is_visible()
+        if residual == "image":
+            await modal.evaluate("""el => {
+                const draft = document.querySelector(".chatEditor [contenteditable=true]");
+                draft.replaceChildren(el.querySelector("img"));
+                el.remove();
+            }""")
+        elif residual == "escape":
+            await modal.evaluate("""el => document.addEventListener("keydown", event => {
+                if (event.key === "Escape") el.remove();
+            }, {once: true})""")
+        else:
+            await modal.get_by_role("button", name="取消").evaluate(
+                "el => el.onclick = () => el.closest('.file-upload-reconfirm-modal').remove()"
+            )
+            await draft.evaluate("el => el.textContent = 'private-canary'")
+    if residual in {"image", "mixed"}:
+        assert await draft.locator("img").count() == 1
+
+    # A fresh process has no fingerprint or handle for the restored composer.
+    session = PlaywrightFeishuSession(profile(tmp_path), ui())
+    session.page = page
+    await session.open_conversation(dest)
+    assert not session._unsubmitted
+    bubble = Bubble("Only the new message", ())
+    with capture_logs() as logs:
+        await session.prepare(bubble)
+        assert not await modal.count() and not await draft.locator("img").count()
+        assert await draft.inner_text() == bubble.text
+        ticket = await session.ticket()
+        await session.publish(bubble)
+        assert await session.confirm(ticket, ME, GROUP) == mid(1)
+    assert await page.locator(".messageItem-wrapper").count() == 1
+    assert "private-canary" not in repr(logs)
+    assert [(e["event"], e["log_level"]) for e in logs] == [("auto_cleared_residual_draft", "warning")]
 
 
 @pytest.mark.parametrize("intermediate", [False, True])
@@ -2010,13 +2064,13 @@ async def test_sender_rebuilds_only_failed_tab(site, tmp_path, monkeypatch, fail
 @pytest.mark.parametrize("fault", [
     "existing_draft", "editor_not_ready", "placeholder_missing", "upload_modal_present",
     "chat_not_writable", "draft_verification_failed", "send_button_disabled", "identity_changed",
-    "persistent",
+    "persistent", "draft_stalled", "persistent_draft",
 ])
 async def test_draft_diagnostics_and_single_page_recovery(site, tmp_path, monkeypatch, fault):
     source, png = site
     account = profile(tmp_path)
     pages = []
-    retry = fault in {"editor_not_ready", "placeholder_missing", "send_button_disabled"}
+    retry = fault in {"editor_not_ready", "placeholder_missing", "send_button_disabled", "draft_stalled"}
 
     async def new_page():
         page = await source.context.new_page()
@@ -2049,20 +2103,29 @@ async def test_draft_diagnostics_and_single_page_recovery(site, tmp_path, monkey
     inspect = feishu_real_ui.inspect_chat
 
     async def cause(session, bubble):
-        if len(pages) == 1 or fault == "persistent":
+        if len(pages) == 1 or fault in {"persistent", "persistent_draft", "upload_modal_present"}:
             page = session.page
             draft = page.locator(EDITOR).locator(feishu_real_ui.DRAFT)
-            if fault == "existing_draft":
+            if fault in {"existing_draft", "draft_stalled", "persistent_draft"}:
+                assert not session._unsubmitted
                 await draft.evaluate("el => el.textContent = 'private-canary'")
+                if fault != "existing_draft":
+                    await draft.evaluate("""el => el.addEventListener("keydown", event => {
+                        if (event.key === "Backspace") event.preventDefault();
+                    })""")
             elif fault in {"editor_not_ready", "persistent"}:
                 await draft.evaluate("el => el.remove()")
             elif fault == "placeholder_missing":
                 await draft.evaluate("el => el.replaceChildren()")
             elif fault == "upload_modal_present":
-                await page.locator(EDITOR).evaluate(
-                    "el => el.classList.add('file-upload-reconfirm-modal')"
-                )
+                # The sample dialog has no dismissal handler, so both Escape
+                # and Cancel fail. Neither attempt may click its send button.
+                files = ({"name": "sample.png", "mimeType": "image/png", "buffer": png},)
+                await prepare(session, Bubble("", files))
+                assert await page.locator(feishu_real_ui._UPLOAD_MODAL).is_visible()
             elif fault in {"identity_changed", "chat_not_writable"}:
+                await draft.evaluate("el => el.textContent = 'private-canary'")
+
                 async def changed(p):
                     state = await inspect(p)
                     return dict(state, account=AUTHOR) if fault == "identity_changed" else dict(state, chatable=False)
@@ -2083,20 +2146,28 @@ async def test_draft_diagnostics_and_single_page_recovery(site, tmp_path, monkey
     monkeypatch.setattr(PlaywrightFeishuSession, "prepare", cause)
     try:
         with capture_logs() as logs:
-            if retry:
+            if retry or fault == "existing_draft":
                 receipt = await sender.send(TARGET, msg)
                 assert _decode(KEY, TARGET, receipt).ids == [mid(1)]
-                assert len(pages) == 2 and pages[0].is_closed()
+                if retry:
+                    assert len(pages) == 2 and pages[0].is_closed()
+                else:
+                    assert len(pages) == 1 and not pages[0].is_closed()
+                    assert [e["event"] for e in logs] == ["auto_cleared_residual_draft"]
             else:
-                code = "editor_not_ready" if fault == "persistent" else fault
+                code = {"persistent": "editor_not_ready", "persistent_draft": "existing_draft"}.get(fault, fault)
                 with pytest.raises(SendRejected, match=f"draft: {code}"):
                     await sender.send(TARGET, msg)
-                assert len(pages) == (2 if fault == "persistent" else 1)
+                rebuilt = fault in {"persistent", "persistent_draft", "upload_modal_present"}
+                assert len(pages) == (2 if rebuilt else 1)
+                assert sum(e["event"] == "Feishu rebuilding sender before publication" for e in logs) == int(rebuilt)
                 assert code in repr(logs)
                 assert not await pages[-1].locator(".messageItem-wrapper").count()
-        if fault == "existing_draft":
-            assert "请人工检查清空" in repr(logs) and "private-canary" not in repr(logs)
-            assert await pages[0].locator(EDITOR).locator(feishu_real_ui.DRAFT).inner_text() == "private-canary"
+        assert "private-canary" not in repr(logs)
+        if fault == "persistent_draft":
+            assert "请人工检查清空" in repr(logs)
+        if fault in {"identity_changed", "chat_not_writable", "persistent_draft"}:
+            assert await pages[-1].locator(EDITOR).locator(feishu_real_ui.DRAFT).inner_text() == "private-canary"
         assert not source.is_closed() and not owner.navigation.locked() and not owner.sending.locked()
         assert generation.leases == 1
     finally:

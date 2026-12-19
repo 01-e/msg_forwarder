@@ -1010,7 +1010,10 @@ class FeishuRealAccountSender:
                     raise DraftDenied("identity_changed") from None
                 if (
                     rebuilt or op.possible or not isinstance(exc, DraftDenied)
-                    or exc.code not in {"editor_not_ready", "placeholder_missing", "send_button_disabled"}
+                    or exc.code not in {
+                        "editor_not_ready", "placeholder_missing", "send_button_disabled",
+                        "existing_draft", "upload_modal_present",
+                    }
                     or not isinstance(session, _PersistentBrowser) or session.shared_tab is None
                     or not isinstance(session, _SenderPageRecovery)
                 ):

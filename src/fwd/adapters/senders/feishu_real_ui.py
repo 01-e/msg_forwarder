@@ -459,6 +459,69 @@ class PlaywrightFeishuSession(_PersistentBrowser):
         self._unsubmitted.pop(chat, None)
         self._draft = None
 
+    @staticmethod
+    async def _occupied(draft: Locator) -> bool:
+        return bool(await draft.evaluate(
+            r"""(el, placeholder) => {
+                const copy = el.cloneNode(true);
+                copy.querySelectorAll(placeholder).forEach(node => node.remove());
+                return !!copy.querySelector("img") ||
+                    !!copy.textContent.replace(/[\u200b-\u200d\u2060\ufeff\n\r]/g, "");
+            }""", _PLACEHOLDER,
+        ))
+
+    async def _dismiss_upload(self, modal: Locator) -> None:
+        if await modal.count() != 1:
+            raise DraftDenied("upload_modal_present")
+        await self.page.keyboard.press("Escape")
+        try:
+            await modal.wait_for(state="hidden", timeout=350)
+        except PlaywrightTimeoutError:
+            await self._bound()
+            if not await modal.count():
+                return
+            cancel = modal.locator(".ud__modal__footer__btns").get_by_role(
+                "button", name=re.compile(r"^(取消|Cancel)$", re.IGNORECASE)
+            )
+            if not await cancel.count():
+                cancel = modal.locator(".ud__modal__close")
+            await cancel.click(timeout=800)
+            await modal.wait_for(state="hidden", timeout=800)
+
+    async def _reset_composer(self, draft: Locator, modal: Locator) -> None:
+        """Empty only the verified destination's normal composer before a new send."""
+        reason = "editor_not_ready"
+        try:
+            async with timeout(4):
+                await self._bound()
+                had_upload = bool(await modal.count())
+                if had_upload:
+                    reason = "upload_modal_present"
+                    await self._dismiss_upload(modal)
+                    await self._bound()
+                if await draft.count() != 1 or not await draft.is_editable():
+                    raise DraftDenied("editor_not_ready")
+                occupied = await self._occupied(draft)
+                if occupied:
+                    reason = "existing_draft"
+                    await draft.focus()
+                    await self._bound()
+                    await draft.press("Control+a")
+                    await draft.press("Backspace")
+                if occupied or had_upload:
+                    await draft.locator(_PLACEHOLDER).wait_for(state="attached", timeout=1000)
+                if await modal.count():
+                    raise DraftDenied("upload_modal_present")
+                if await draft.locator(_PLACEHOLDER).count() != 1:
+                    raise DraftDenied("placeholder_missing")
+                if occupied or had_upload:
+                    await self._bound()
+                    if await self._occupied(draft):
+                        raise DraftDenied("existing_draft")
+                    _LOG.warning("auto_cleared_residual_draft", upload=had_upload, draft=occupied)
+        except (PlaywrightError, TimeoutError):
+            raise DraftDenied(reason) from None
+
     async def prepare(self, bubble: Bubble) -> None:
         conversation = await self._bound()
         if not (await inspect_chat(self.page))["chatable"]:
@@ -477,25 +540,8 @@ class PlaywrightFeishuSession(_PersistentBrowser):
         editor = self._root().locator(EDITOR)
         draft = editor.locator(DRAFT)
         upload_modal = self.page.locator(_UPLOAD_MODAL).filter(visible=True)
-        # A previous navigation may have interrupted cleanup. A new session
-        # cannot establish ownership and must leave any existing draft intact.
-        await self.abort_draft()
-        if await upload_modal.count():
-            raise DraftDenied("upload_modal_present")
-        if await draft.count() != 1 or not await draft.is_editable():
-            raise DraftDenied("editor_not_ready")
-        occupied = await draft.evaluate(
-            r"""(el, placeholder) => {
-                const copy = el.cloneNode(true);
-                copy.querySelectorAll(placeholder).forEach(node => node.remove());
-                return !!copy.querySelector("img") ||
-                    !!copy.textContent.replace(/[\u200b-\u200d\u2060\ufeff\n\r]/g, "");
-            }""", _PLACEHOLDER,
-        )
-        if occupied:
-            raise DraftDenied("existing_draft")
-        if await draft.locator(_PLACEHOLDER).count() != 1:
-            raise DraftDenied("placeholder_missing")
+        self._unsubmitted.pop(conversation, None)
+        await self._reset_composer(draft, upload_modal)
         use_post = bool(bubble.files and (text or len(bubble.files) > 1))
         standalone_upload = bool(bubble.files) and not use_post
         if use_post and not await self._root().locator(EDITOR + _POST).count():
