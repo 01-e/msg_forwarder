@@ -66,7 +66,8 @@ async def read_visible(
         if verified is not None:
             actual = feishu_origin(page.url) + MESSENGER
             try:
-                account = await messenger_account(page, actual)
+                groups = tuple(chat["chat_id"] for chat in chats if chat["chat_type"] == "group")
+                account = await messenger_account(page, actual, groups)
             except (ValueError, PlaywrightError):
                 account = None
             verified(actual, account)

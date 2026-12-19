@@ -184,6 +184,32 @@ async def test_companion_refresh_reuses_loop_while_engine_lock_is_held(folder, m
         assert status == 422 and marker.account == existing_account
 
 
+@pytest.mark.parametrize("case", ["preserve", "missing", "mismatch", "tenant"])
+def test_refresh_sender_identity_is_scoped_to_profile_and_tenant(folder, monkeypatch, case):
+    account = "1000000000000000003"
+    home = "https://fixture.feishu.cn/next/messenger/"
+    initial = None if case == "missing" else account
+    verify_profile_fixture(folder / "profile", initial)
+
+    async def read_visible(directory, url, *, verified):
+        assert url == home and directory == folder / "profile"
+        verified("https://other.feishu.cn/next/messenger/" if case == "tenant" else url,
+                 "1000000000000000004" if case == "mismatch" else None)
+        return []
+
+    monkeypatch.setattr(feishu_chats, "read_visible", read_visible)
+    config = editor(folder, cold=True)
+    token = get(config)["token"]
+    status, data = send(config, "POST", "/api/config/chats", {"profile": "profile", "customer_id": "demo"},
+                        token=token)
+    if case in ("tenant", "mismatch"):
+        assert status == 422
+    else:
+        assert status == 200 and data["sender_verified"] is bool(initial)
+        assert account not in json.dumps(data)
+    assert console_profiles.verified_profile(folder / "profile") == (home, initial)
+
+
 def save(configuration, new, name, data):
     return send(
         configuration,
@@ -1285,3 +1311,45 @@ def test_env_save_allows_each_complete_channel_independently(folder, webhook, sm
     values = effective_env((folder / ".env").read_text(encoding="utf-8"), {})
     assert bool(values.get("ADMIN_FEISHU_WEBHOOK_URL")) == webhook
     assert bool(values.get("ADMIN_SMTP_HOST")) == smtp
+
+
+def test_automatic_login_uses_only_business_owner_or_first_success(folder, monkeypatch):
+    configuration = editor(folder)
+    configuration._hot_apply = lambda operation, _: operation()
+    started = []
+    monkeypatch.setattr(configuration._profile_logins, "start", lambda *args: started.append(args) or "job")
+    path = folder / "rules.yaml"
+    path.write_text(RULES.replace("customers:", "customers:\n  - {customer_id: spare, customer_name: Empty, status: ENABLED}"),
+                    encoding="utf-8")
+    config = get(configuration)
+    assert config["single_customer"] == "demo"
+
+    def login(body):
+        return send(configuration, "POST", "/api/config/profile-login", body, token=config["token"])
+
+    assert login({})[1]["customer_id"] == "demo"
+    assert started[0][0].startswith("feishu_")
+    assert started[0][1] == "https://www.feishu.cn/next/messenger/"
+    assert login({"relogin": "unregistered"})[0] == 400
+    assert len(get(configuration)["rules"]["data"]["customers"]) == 2
+    (folder / "deployment.yaml").write_text(
+        "feishu_profiles: {second: {user_data_dir: other, customer_id: spare}}\n", encoding="utf-8"
+    )
+    assert get(configuration)["single_customer"] is None
+    assert login({})[0] == 400
+    (folder / "deployment.yaml").write_text("{}\n", encoding="utf-8")
+    path.unlink()
+    assert get(configuration)["single_customer"] == ""
+    assert login({})[1]["customer_id"].startswith("customer_")
+    assert started[1][0] != started[0][0]
+    assert not path.exists()  # Cancelled login creates no customer.
+
+
+@pytest.mark.parametrize("action", ["status", "cancel"])
+def test_qr_job_poll_does_not_open_files_during_login_commit(folder, monkeypatch, action):
+    configuration = editor(folder, cold=True)
+    path = "/api/config/profile-login/" + action
+    monkeypatch.setattr(configuration, "_files", lambda: pytest.fail("configuration read during login commit"))
+    assert send(configuration, "POST", path, {"job": "missing"})[0] == 403
+    assert send(configuration, "POST", path, {}, token=configuration.token)[0] == 400
+    assert send(configuration, "POST", path, {"job": "missing"}, token=configuration.token)[0] == 404

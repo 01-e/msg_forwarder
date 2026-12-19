@@ -24,6 +24,8 @@ deployment.yml.bak
 deployment.yml.lock
 /runtime/
 /deploy/docker/runtime*/
+/deploy/docker/clients/*
+!/deploy/docker/clients/.gitkeep
 rules.yaml
 rules.yaml.bak
 rules.yaml.lock

@@ -210,28 +210,47 @@ async def login(profile: Path, home: str, output: Path | None, timeout: int, not
         return await _scan(page, output, notify)
 
 
-async def messenger_account(page: Page, home: str) -> str | None:
+async def messenger_account(page: Page, home: str, candidates: tuple[str, ...] = ()) -> str | None:
     """Use the same trusted chat evidence as the real-account sender."""
     def at_home() -> bool:
         return feishu_origin(page.url) + urlsplit(page.url).path.rstrip("/") == home.rstrip("/")
 
     if not at_home():
         return None
-    evidence = await inspect_chat(page)
-    if evidence["online"] and not evidence["login"] and native_id(evidence["account"]):
-        return evidence["account"]
+    async def editor_account(chat_id: str | None) -> str | None:
+        # A mounted conversation may precede the editor's currentUser model.
+        for attempt in range(16):
+            if attempt:
+                await asyncio.sleep(0.1)
+            evidence = await inspect_chat(page)
+            if not at_home() or evidence["login"] or not evidence["online"]:
+                return None
+            if chat_id is not None and evidence["chat"] != chat_id:
+                return None
+            if native_id(evidence["account"]):
+                return evidence["account"]
+        return None
+
+    if account := await editor_account(None):
+        return account
     cards = page.locator("[data-feed-id] .a11y_feed_card_item").filter(visible=True)
     ids = await cards.evaluate_all(
         "cards => cards.map(card => card.closest('[data-feed-id]').getAttribute('data-feed-id'))"
     )
-    for chat_id in list(dict.fromkeys(value for value in ids if native_id(value)))[:3]:
+    # Virtual lists may only have non-editable feeds mounted after scrolling.
+    current = (await inspect_chat(page))["chat"]
+    deadline = asyncio.get_running_loop().time() + 9
+    for chat_id in dict.fromkeys((*candidates, *ids)):
+        if not native_id(chat_id) or chat_id == current:
+            continue
+        remaining = deadline - asyncio.get_running_loop().time()
+        if remaining <= 0 or not at_home():
+            break
         try:
-            async with asyncio.timeout(3):
+            async with asyncio.timeout(min(3, remaining)):
                 await select_chat(page, chat_id)
-                evidence = await inspect_chat(page)
-                if (at_home() and not evidence["login"] and evidence["online"]
-                        and evidence["chat"] == chat_id and native_id(evidence["account"])):
-                    return evidence["account"]
+                if account := await editor_account(chat_id):
+                    return account
         except (TimeoutError, ValueError, PlaywrightError):
             continue
     return None

@@ -14,6 +14,7 @@ import secrets
 import stat
 import time
 from collections.abc import Awaitable, Callable, Mapping
+from contextlib import suppress
 from dataclasses import dataclass, field
 from importlib import import_module
 from pathlib import Path
@@ -215,6 +216,11 @@ class RootProcess:
 
 class ContextMemoryProbe(Protocol):
     async def rss(self, root: RootProcess) -> int: ...
+
+
+@runtime_checkable
+class _DraftRecovery(Protocol):
+    async def abort_draft(self) -> None: ...
 
 
 class BrowserSession(Protocol):
@@ -958,9 +964,18 @@ class FeishuRealAccountSender:
                     await self._sleep(self._interval)
                 op.stage = "draft"
                 await self._verify(session, op.account, dest.conversation_id)
-                await session.prepare(bubble)
-                ticket = await session.ticket()
-                await self._verify(session, op.account, dest.conversation_id)
+                try:
+                    await session.prepare(bubble)
+                    ticket = await session.ticket()
+                    await self._verify(session, op.account, dest.conversation_id)
+                except (Exception, asyncio.CancelledError):
+                    # A cancelled ticket or final identity check can leave an
+                    # autosaved draft. Never run this after entering publication.
+                    if isinstance(session, _DraftRecovery):
+                        with suppress(Exception):
+                            async with asyncio.timeout(3):
+                                await session.abort_draft()
+                    raise
                 op.stage = "publication"
                 op.possible = True
                 await session.publish(bubble)

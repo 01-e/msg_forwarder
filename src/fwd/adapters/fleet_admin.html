@@ -1,0 +1,99 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>客户实例管理 · Fleet Admin</title>
+  <link rel="stylesheet" href="/console.css">
+  <script src="/console.js" defer></script>
+</head>
+<body>
+<header>
+  <div class="wrap bar">
+    <svg viewBox="0 0 36 36" width="36" height="36" aria-hidden="true"><rect width="36" height="36" rx="10" fill="#62dfbd"/><path d="M10 26V10H26M10 18H22" stroke="#102e32" fill="none" stroke-width="4"/><circle cx="25" cy="25" r="2.5" fill="#102e32"/></svg>
+    <strong>Fleet Admin</strong><span class="brand">消息转发 · 运维总控台</span>
+    <span id="engine" class="badge">正在连接</span>
+    <button id="guide">开户指南</button>
+  </div>
+</header>
+<main class="wrap">
+  <div class="heading">
+    <h1>客户实例管理</h1><span id="time"></span>
+    <button id="refresh">刷新状态</button>
+  </div>
+  <div id="warning" role="alert" hidden></div>
+  <section class="panel forms" aria-label="开户与配置">
+    <form id="create">
+      <label for="name">客户标识或备注名</label>
+      <div class="pair"><input id="name" maxlength="48" placeholder="例如 张三商贸" required autocomplete="off"><button class="primary" disabled>＋ 新增客户</button></div>
+      <small>自动分配端口和独立目录，完成后即可进入转发总台。</small>
+    </form>
+    <form id="defaults">
+      <label for="image">默认镜像</label>
+      <div class="pair"><input id="image" maxlength="384" required spellcheck="false" autocomplete="off"><button disabled>保存默认镜像</button></div>
+      <small id="saved">仅用于以后新增的客户。</small>
+    </form>
+  </section>
+  <div id="notice" role="status" hidden></div>
+  <div class="tools">
+    <div id="filters" aria-label="按状态筛选">
+      <button data-filter="all" aria-pressed="true">全部</button>
+      <button data-filter="on">运行中</button>
+      <button data-filter="off">已停止</button>
+      <button data-filter="attention">待处理</button>
+    </div>
+    <input type="search" id="search" aria-label="搜索客户" placeholder="搜索客户名、项目或端口">
+  </div>
+  <section id="list" aria-label="客户列表" aria-busy="true"></section>
+  <div id="empty" class="panel" hidden></div>
+</main>
+<template id="card">
+  <article class="panel">
+    <div class="row">
+      <span class="avatar"></span>
+      <div class="identity"><h2></h2><code class="project"></code></div>
+      <span class="badge"></span>
+    </div>
+    <dl>
+      <dt>主机端口</dt><dd class="port"></dd><dt>内存占用</dt><dd class="memory"></dd>
+      <dt>当前镜像</dt><dd class="version wide"></dd>
+      <dt>运行目录</dt><dd class="directory wide"></dd>
+    </dl>
+    <p class="feedback" hidden></p>
+    <div class="actions">
+      <a target="_blank" rel="noopener noreferrer">打开转发总台 ↗</a>
+      <button data-action="restart">重启实例</button>
+      <button data-action="toggle"></button>
+      <button data-action="update">更新镜像</button>
+      <button class="danger" data-action="delete">删除实例</button>
+    </div>
+  </article>
+</template>
+<dialog id="modal" aria-labelledby="title">
+  <form id="confirm">
+    <h2 id="title"></h2>
+    <div class="modal-body">
+      <p id="details"></p>
+      <div id="upgrade" hidden>
+        <label for="newImage">目标镜像（含版本）</label>
+        <input id="newImage" maxlength="384" spellcheck="false">
+        <small>更新会短暂中断转发，端口和目录保持不变。请仅使用可信镜像。</small>
+      </div>
+      <div id="remove" hidden>
+        <dl class="delete-summary">
+          <div><dt>客户名称</dt><dd id="deleteName"></dd></div>
+          <div><dt>端口</dt><dd id="deletePort"></dd></div>
+          <div><dt>数据目录</dt><dd id="deletePath"></dd></div>
+        </dl>
+        <label for="purge"><input type="checkbox" id="purge"> 同时清除客户数据</label>
+        <small id="retain">默认仅解除登记，保留客户数据，留存的目录不会自动复用。</small>
+        <p id="purgeWarning" class="danger" role="alert" hidden>将永久清除配置、登录状态、转发记录和日志。此操作不可撤销。</p>
+        <label for="typed">输入客户名称以确认删除</label>
+        <input id="typed" autocomplete="off" spellcheck="false" aria-describedby="deleteName">
+      </div>
+      <p id="problem" role="alert" hidden></p>
+    </div>
+    <div class="buttons"><button id="cancel" type="button">取消</button><button id="accept" class="primary">确认</button></div>
+  </form>
+</dialog>
+</body></html>

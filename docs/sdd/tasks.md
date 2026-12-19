@@ -89,3 +89,60 @@
 5. 总台页面。统一导航、线路向导、客户管理、刷新按钮与刷新结果。
 6. 容器重置。运行用户请求当前实例释放资源后清空并恢复待机。
 7. 验证与交付。分批加入启动、浏览器协调及重置覆盖，并更新部署运维文档。
+
+## Fleet Admin 增量（spec.md §9、plan.md §4.1）
+
+FA-T0 提交后等待人工确认，再进入契约和实现任务。以下任务按编号顺序依赖前一项。每项最多三个文件、独立提交，提交前运行 `uv run ruff check .`、`uv run mypy src`、`uv run pytest -v`，另执行表中专项验证。新增自动化测试使用临时目录、模拟 Docker 和独立回环端口，禁止操作生产客户。
+
+| 任务 | 文件边界 | 验收与专项验证 |
+| --- | --- | --- |
+| FA-T0 规格确认 | `docs/sdd/{spec,plan,tasks}.md` | 逐项核对 FA-01 至 FA-07 与实现任务，运行 `git diff --check`。仅提交设计。 |
+| FA-T1 部署契约 | `docs/sdd/config_and_local_console_contract.md`、`AGENTS.md`、`docs/sdd/validate-checklist.md` | FA-01、FA-06、FA-07。写明回环信任范围、配置格式、命令权限、失败恢复和人工验收步骤。 |
+| FA-T2 私有目录 | `.gitignore`、`deploy/docker/clients/.gitkeep` | FA-07。用 `git check-ignore` 核验客户环境文件、备份、默认镜像设置、运行目录被忽略，且可追踪占位文件。 |
+| FA-T3 配置与端口 | `src/fwd/adapters/fleet_files.py`、`tests/unit/test_fleet_files.py` | FA-03、FA-05、FA-06、FA-07。覆盖中文和英文名称、非法输入、环境文件生成、默认值持久化、配置预留与占用端口递增、并发互斥、备份及越界路径。 |
+| FA-T4 Docker 适配 | `src/fwd/ports/fleet.py`、`src/fwd/adapters/fleet_docker.py`、`tests/unit/test_fleet_docker.py` | FA-02、FA-03、FA-04、FA-05、FA-06。断言命令参数、进程环境隔离、仅本机引擎、项目归属、状态与内存解析、超时和错误脱敏。用临时文件验证 Compose 解析。 |
+| FA-T5 实例管理 | `src/fwd/application/fleet.py`、`tests/unit/test_fleet.py` | FA-02 至 FA-07。通过端口模拟开户失败重试、并发操作、单客户升级、就绪检查、保留数据和二次确认清除。证明失败及重名不会影响其他客户。 |
+| FA-T6 回环服务 | `src/fwd/adapters/local_console.py`、`src/fwd/cli/fleet_admin.py`、`tests/integration/test_fleet_admin.py` | FA-01、FA-02、FA-07。复用回环校验，验证 Host、端口、Origin、Referer、跨站标记、令牌、配置版本、路由隔离及原总台兼容性。 |
+| FA-T7 网页 | `src/fwd/adapters/fleet_admin.{html,css,js}` | FA-02 至 FA-06。用模拟数据检查空列表、异常和多客户卡片，逐项走通开户、镜像设置、跳转、启停、更新与删除确认。 |
+| FA-T8 双平台入口 | `start_fleet_admin.bat`、`scripts/start_fleet_admin.sh`、`tests/integration/test_fleet_launch.py` | FA-01、FA-07。检查工作目录、带空格路径、依赖缺失、端口冲突、重复启动、后台日志和失败退出。 |
+| FA-T9 验证与交付 | `tests/e2e/test_fleet_admin_e2e.py`、`deploy/docker/README.md` | FA-01 至 FA-07。自动化验证两个隔离客户的完整流程，交付《咸鱼客户 3 步开户操作说明》。分别记录 Windows Docker Desktop 和 Ubuntu 的临时实例实测，核对挂载权限、重启后配置留存、升级与下线。未实测项明确标记，提交差异供人工验收。 |
+
+## 飞书单实例增量（spec §10、plan §8）
+
+逐项检查 Ruff、mypy 和全量 pytest，使用独立快照分批提交并统一验收。
+1. FC-S 规格与任务。spec.md、plan.md、tasks.md。
+2. FC-C 契约与样本。部署契约、AGENTS.md、飞书 selector_report.md。
+3. FC-A 账号归属与登录。console_configuration.py 和对应集成测试。
+4. FC-U 三步引导。local_console.html、local_console.js、test_console_ui.py。
+5. FC-L 虚拟列表和定位。feishu_dom.py、feishu_web_protocol.py、test_feishu_web_protocol.py。
+6. FC-R 采集重连与代发隔离。feishu_web_source.py 和 test_feishu_web_source.py。
+7. FC-D 草稿与回执。feishu_real_ui.py、feishu_real_acct.py 和 test_feishu_web_protocol.py。
+8. FC-V 交付说明与验证。部署 README、验收清单，必要时补充专项测试。
+
+## 控制台实机验收增量（spec §9、§11）
+
+按批提交，最后统一运行全量检查和 Chromium 截图。
+1. UI-S 更新 spec、plan 和 tasks。
+2. UI-C 同步部署契约、AGENTS 和验收清单。
+3. UI-D 修改 application/fleet.py 和 test_fleet.py，按显示名校验删除。
+4. UI-F 修改 fleet_admin.html、css、js，分层确认和固定操作栏。
+5. UI-L 修改 local_console.html、css、js，统一按钮、弹窗、会话行与筛选，移除源 ID 手填。
+6. UI-V 更新 test_fleet_admin_e2e.py、test_console_ui.py 和 Docker README，验收交互、布局及安全边界。
+
+## 总台等待与账号复用（spec §12）
+
+按批提交并统一运行静态检查、全量回归和 Chromium 截图。
+1. CW-S 更新 spec、plan、tasks。
+2. CW-C 更新部署契约及验收清单。
+3. CW-I 在 feishu_login.py、feishu_chats.py、test_feishu_web_protocol.py 验证异步身份。
+4. CW-P 在 console_configuration.py 和 test_console_configuration.py 处理同账号复用。
+5. CW-U 更新 local_console 的 HTML、CSS 和 JS。
+6. CW-V 更新 test_console_ui.py 验证等待、按钮和完整建线。
+
+## 连续转发和运维验收（spec §13）
+
+逐批提交，最后统一运行静态和全量回归。
+1. CF-S 规格、方案和任务。CF-C 部署契约、验收清单、Docker README。
+2. CF-R 采集与页面协议恢复及 Chromium 连续投递回归。CF-H 历史恢复专项测试。
+3. CF-D Fleet 应用编排与单测。CF-F 本机安全清理、Docker 适配与测试。CF-V 登记文件测试及删除提示。
+4. CF-U 总台 JS、CSS 和 Chromium 交互测试。

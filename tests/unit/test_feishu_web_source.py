@@ -1734,3 +1734,52 @@ async def test_real_services_format_filter_edit_recall_and_media(rig, tmp_path, 
             await src.stop()
             assert not client.is_closed
     assert not list(tmp_path.iterdir())
+
+
+async def test_live_page_navigation_keeps_sender_and_recovers_after_assistant_reply(rig, tmp_path, monkeypatch):
+    pool = shared_pool(rig)
+    monkeypatch.setattr(web, "_default_pool", pool)
+    source = await rig.start(sessions=None, pool=pool, own_account_ids=frozenset({"own"}))
+    original = source._page
+    sender = web.FeishuBrowserTab(tmp_path / "profile")
+    try:
+        target = await sender.start(2)
+        await rig.parser.feed(row("before"))
+        observer = rig.parser.edges[0]
+        observer.poll = AsyncMock(side_effect=async_api.Error(
+            "JSHandle.evaluate: Execution context was destroyed, most likely because of a navigation"
+        ))
+        await until(lambda: RECONNECT in rig.statuses)
+        original.close.assert_awaited_once()
+        assert len(rig.parser.edges) == 1 and not target.close.called
+        await sender.release(2)
+        await until(lambda: rig.statuses == [ONLINE, RECONNECT, ONLINE])
+        assert source._page is not original and rig.parser.requests
+        assert await sender.start(2) is target
+        await rig.parser.feed(row("own", sender_id="own"), row("after"))
+        assert [call.args[0].native_msg_id for call in rig.callbacks.on_message.await_args_list] == [
+            "before", "after",
+        ]
+        assert len(rig.sessions) == 1 and not rig.sessions[0].close.called
+    finally:
+        await sender.close(2)
+
+
+@pytest.mark.parametrize("stalls", [1, 2])
+async def test_history_timeout_keeps_healthy_observer_and_shared_browser(rig, stalls):
+    rig.hooks.state = web.RecoveryState(rig.clock - 10, rig.clock - 5)
+    rig.parser.rows = [row("missed", rig.clock - 3)]
+
+    async def blocked_viewport():
+        if len(rig.parser.requests) == 1:
+            rig.parser.edges[-1].events.append(row("buffered", rig.clock))
+        if len(rig.parser.requests) <= stalls:
+            raise TimeoutError()
+
+    rig.parser.during_history = blocked_viewport
+    await rig.start()
+    await rig.parser.feed(row("live", rig.clock + 1))
+    expected = (["missed"] if stalls == 1 else []) + ["buffered", "live"]
+    assert [call.args[0].native_msg_id for call in rig.callbacks.on_message.await_args_list] == expected
+    assert len(rig.sessions) == 1 and rig.statuses == [ONLINE]
+    assert len(rig.parser.requests) == 2 and rig.parser.requests[0] == rig.parser.requests[1]
