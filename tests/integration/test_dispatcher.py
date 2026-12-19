@@ -381,6 +381,27 @@ async def test_terminal_failure_and_durable_private_alert(lab: Lab, outcome: Exc
     assert len(lab.sender.calls) == 1
 
 
+@pytest.mark.parametrize("code", [
+    "existing_draft", "editor_not_ready", "placeholder_missing", "upload_modal_present",
+    "chat_not_writable", "draft_verification_failed", "send_button_disabled", "identity_changed",
+    "existing_draft " + SECRET,
+])
+async def test_draft_diagnostics_reach_only_private_dead_letter_and_alert(lab: Lab, code: str) -> None:
+    task = await lab.enqueue()
+    lab.sender.outcomes.append(SendRejected("draft: " + code))
+    await lab.dispatcher().dispatch_due()
+    saved = await lab.read(task)
+    assert saved.status == Status.DEAD_LETTER and len(lab.sender.calls) == 1
+    assert len(lab.alerts) == 1 and saved.error_reason in lab.alerts[0]
+    if SECRET in code:
+        assert saved.error_reason == "rejected: adapter failure"
+        assert SECRET not in lab.alerts[0]
+    else:
+        assert saved.error_reason.startswith(f"rejected: draft: {code} ")
+    if code == "existing_draft":
+        assert "目标群存在未发送残留草稿，已跳过发送，请人工检查清空" in lab.alerts[0]
+
+
 @pytest.mark.parametrize("error_type", [RuntimeError, SendOutcomeUnknown])
 async def test_unlabelled_adapter_error_is_private(lab: Lab, caplog, error_type) -> None:
     task = await lab.enqueue()
