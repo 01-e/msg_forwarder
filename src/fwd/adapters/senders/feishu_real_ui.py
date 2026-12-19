@@ -49,7 +49,7 @@ from fwd.adapters.senders.feishu_real_acct import (
 from fwd.adapters.sources.feishu_web_source import FeishuBrowserTab
 
 if TYPE_CHECKING:
-    from playwright.async_api import JSHandle, Locator
+    from playwright.async_api import JSHandle, Locator, Page
 
 _LOG = structlog.get_logger(__name__)
 _POST = ".lark__editor-container--post"
@@ -63,6 +63,9 @@ _REEDIT = ".lark__editor--reedit"
 _MENU = ".message-menu-item[role='menuitem']"
 _DRAFT_CONTROL_S = 5.0
 _IMAGE_PREVIEW_S = 8.0
+_RECALL_MENU_S = 4.0
+_RECALL_CLICK_S = 3.0
+_RECALL_CONFIRM_S = 5.0
 _INLINE_CAPTION = r"""editor => {
     const lines = [...editor.querySelectorAll(":scope > .ace-line")];
     const image = lines.findIndex(line => line.querySelector("img"));
@@ -267,9 +270,26 @@ class PlaywrightFeishuSession(_PersistentBrowser):
         self._confirmation: _Confirmation | None = None
         self._recall_control: tuple[str, Locator] | None = None
         self._confirmation_ms = confirmation_ms
+        self._discarded: Page | None = None
+
+    async def discard_sender_page(self) -> None:
+        # The pool replaces a closed page at the next lease. Never close the
+        # shared context, or carry a JSHandle into a different document.
+        self._discarded = self.page
+        self._draft = None
+        self._confirmation = None
+        self._recall_control = None
+        self._chat = ""
+        if not self.page.is_closed():
+            await self.page.close()
 
     async def navigate(self, url: str) -> None:
         self.ui.trust(url)
+        if self.page is self._discarded:
+            # Closing may itself time out. Do not reuse an unverified page.
+            await self.discard_sender_page()
+            raise RuntimeError("Sender page retired")
+        self._discarded = None
         self._chat = ""
         self._draft = None
         self._recall_control = None
@@ -574,7 +594,7 @@ class PlaywrightFeishuSession(_PersistentBrowser):
             or (self._draft.prior is not None) != edit
         ):
             raise WebDenied()
-        await self._draft.button.click()
+        await self._draft.button.click(timeout=_DRAFT_CONTROL_S * 1000)
 
     async def publish(self, bubble: Bubble) -> None:
         if self._draft is None or self._draft.bubble != bubble:
@@ -744,42 +764,61 @@ class PlaywrightFeishuSession(_PersistentBrowser):
         _, info = await self._row(mid)
         return info["recall"]
 
+    @asynccontextmanager
+    async def _recall_step(self, seconds: float) -> AsyncIterator[None]:
+        try:
+            async with timeout(seconds):
+                yield
+        except (Exception, CancelledError):
+            self._recall_control = None
+            # Only dismiss a visible message menu on this sender page. Never
+            # accept an unfamiliar dialog or change the contents of a draft.
+            with suppress(PlaywrightError, TimeoutError):
+                async with timeout(0.5):
+                    if await self.page.locator(_MENU).filter(visible=True).count():
+                        await self.page.keyboard.press("Escape")
+            raise
+
     async def prepare_recall(self, mid: str) -> None:
         self._recall_control = None
-        row, info = await self._row(mid)
-        if info["recall"] or info["editing"]:
-            raise WebDenied()
-        self._recall_control = mid, await self._menu(row, "recall")
+        async with self._recall_step(_RECALL_MENU_S):
+            row, info = await self._row(mid)
+            if info["recall"] or info["editing"]:
+                raise WebDenied()
+            self._recall_control = mid, await self._menu(row, "recall")
 
     async def recall(self, mid: str) -> None:
         prepared, self._recall_control = self._recall_control, None
-        _, info = await self._row(mid)
-        if info["recall"]:
-            return
-        if prepared is None or prepared[0] != mid or not await prepared[1].is_visible():
-            raise RuntimeError("Prepared recall menu no longer available")
-        await prepared[1].click()
+        async with self._recall_step(_RECALL_CLICK_S):
+            _, info = await self._row(mid)
+            if info["recall"]:
+                await self.page.keyboard.press("Escape")
+                return
+            if prepared is None or prepared[0] != mid or not await prepared[1].is_visible():
+                raise RuntimeError("Prepared recall menu no longer available")
+            await prepared[1].click()
 
     async def confirm_recall(self, mid: str) -> None:
-        await self._bound()
-        handle = await self.page.wait_for_function(
-            script(
-                "p",
-                """
-                const e = evidence();
-                const records = e.chat === p.chat && e.account === p.account
-                    ? readRows(p.chat).filter(({info}) => info.id === p.mid &&
-                        info.author === p.account && info.committed && info.recall) : [];
-                return records.length === 1;
-                """,
-            ),
-            arg={
-                "mid": mid,
-                "chat": self._chat,
-                "account": self.profile.expected_account_id,
-            },
-        )
-        await handle.dispose()
+        async with self._recall_step(_RECALL_CONFIRM_S):
+            await self._bound()
+            handle = await self.page.wait_for_function(
+                script(
+                    "p",
+                    """
+                    const e = evidence();
+                    const records = e.chat === p.chat && e.account === p.account
+                        ? readRows(p.chat).filter(({info}) => info.id === p.mid &&
+                            info.author === p.account && info.committed && info.recall) : [];
+                    return records.length === 1;
+                    """,
+                ),
+                arg={
+                    "mid": mid,
+                    "chat": self._chat,
+                    "account": self.profile.expected_account_id,
+                },
+            )
+            await handle.dispose()
 
     async def close(self) -> bool:
         try:

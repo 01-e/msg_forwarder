@@ -23,6 +23,7 @@ from structlog.testing import capture_logs
 
 from fwd.adapters.feishu_dom import EDITOR, LOGIN, SCROLLER, TRIGGER
 from fwd.adapters.media.media_manager import MediaManager
+from fwd.adapters.senders import feishu_real_ui
 from fwd.adapters.senders.feishu_real_acct import (
     AccountProfile,
     Bubble,
@@ -1859,3 +1860,63 @@ async def test_shared_sender_recovers_source_document_and_forwards_three_message
     finally:
         await source.stop()
         await sender.close()
+
+
+@pytest.mark.parametrize("step", ["menu", "click", "confirm"])
+async def test_recall_step_timeout_clears_sender_menu(site, tmp_path, monkeypatch, step):
+    page, _ = site
+    session = PlaywrightFeishuSession(profile(tmp_path), ui())
+    session.page = page
+    await session.open_conversation(ConversationTarget(url=HOME, conversation_id=GROUP))
+    await page.evaluate('''() => {
+        fixture.insert(6, 1);
+        document.addEventListener("contextmenu", () => {
+            const entry = document.querySelector('[data-menu-id$="-RECALL"]');
+            entry.removeAttribute("aria-disabled");
+            entry.onclick = () => {};
+        });
+    }''')
+    name = "_RECALL_" + step.upper() + "_S"
+    monkeypatch.setattr(feishu_real_ui, name, 0.35)
+    if step == "menu":
+        original = session._menu
+
+        async def stall(*args):
+            await original(*args)
+            await asyncio.Future()
+
+        monkeypatch.setattr(session, "_menu", stall)
+        op = session.prepare_recall
+    else:
+        await session.prepare_recall(mid(1))
+        if step == "click":
+            await page.evaluate('''() => {
+                document.querySelector('[data-menu-id$="-RECALL"]').setAttribute("aria-disabled", "true");
+            }''')
+            op = session.recall
+        else:
+            await session.recall(mid(1))
+            op = session.confirm_recall
+    async with asyncio.timeout(2):
+        with pytest.raises(TimeoutError):
+            await op(mid(1))
+    assert session._recall_control is None
+    assert await page.get_by_role("menuitem").count() == 0
+    assert not await session.is_recalled(mid(1))
+
+
+async def test_discard_sender_page_drops_stale_ticket_only(site, tmp_path):
+    source, png = site
+    page = await source.context.new_page()
+    await page.goto(HOME)
+    await page.evaluate(INSTALL, site_arguments(png))
+    session = PlaywrightFeishuSession(profile(tmp_path), ui())
+    session.page = page
+    await session.open_conversation(ConversationTarget(url=HOME, conversation_id=GROUP))
+    await session.prepare(Bubble("unsent", ()))
+    await session.ticket()
+    assert session._confirmation is not None
+    await session.discard_sender_page()
+    assert session._confirmation is session._draft is None
+    assert page.is_closed() and not source.is_closed()
+    assert await source.evaluate("typeof fixture") == "object"
