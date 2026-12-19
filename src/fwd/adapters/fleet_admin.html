@@ -8,71 +8,92 @@
   <script src="/console.js" defer></script>
 </head>
 <body>
-<header>
-  <div class="wrap bar">
-    <svg viewBox="0 0 36 36" width="36" height="36" aria-hidden="true"><rect width="36" height="36" rx="10" fill="#62dfbd"/><path d="M10 26V10H26M10 18H22" stroke="#102e32" fill="none" stroke-width="4"/><circle cx="25" cy="25" r="2.5" fill="#102e32"/></svg>
-    <strong>Fleet Admin</strong><span class="brand">消息转发 · 运维总控台</span>
-    <span id="engine" class="badge">正在连接</span>
-    <button id="guide">开户指南</button>
+<header class="bar">
+  <svg viewBox="0 0 36 36" width="34" height="34" aria-hidden="true"><rect width="36" height="36" rx="10" fill="#62dfbd"/><path d="M10 26V10H26M10 18H22" stroke="#102e32" fill="none" stroke-width="4"/><circle cx="25" cy="25" r="2.5" fill="#102e32"/></svg>
+  <strong>Fleet Admin</strong><span class="brand">消息转发管理中心</span>
+  <span id="engine" class="badge">正在连接</span>
+  <div class="tools">
+    <button id="settings" disabled><svg viewBox="0 0 24 24"><path d="m12 2 9 5v10l-9 5-9-5V7zM3 7l9 5 9-5M12 12v10M7.5 4.5l9 5"/></svg>默认镜像</button>
+    <button id="guide"><svg viewBox="0 0 24 24"><path d="M12 6Q7 3 2 5v14q5-2 10 1 5-3 10-1V5q-5-2-10 1v14"/></svg>开户指南</button>
+    <button id="refresh"><svg viewBox="0 0 24 24"><path d="M20 10a8 8 0 1 0-1 7M20 4v6h-6"/></svg>刷新状态</button>
   </div>
 </header>
-<main class="wrap">
-  <div class="heading">
-    <h1>客户实例管理</h1><span id="time"></span>
-    <button id="refresh">刷新状态</button>
-  </div>
-  <div id="warning" role="alert" hidden></div>
-  <section class="panel forms" aria-label="开户与配置">
-    <form id="create">
-      <label for="name">客户标识或备注名</label>
-      <div class="pair"><input id="name" maxlength="48" placeholder="例如 张三商贸" required autocomplete="off"><button class="primary" disabled>＋ 新增客户</button></div>
-      <small>自动分配端口和独立目录，完成后即可进入转发总台。</small>
-    </form>
-    <form id="defaults">
-      <label for="image">默认镜像</label>
-      <div class="pair"><input id="image" maxlength="384" required spellcheck="false" autocomplete="off"><button disabled>保存默认镜像</button></div>
-      <small id="saved">仅用于以后新增的客户。</small>
-    </form>
-  </section>
-  <div id="notice" role="status" hidden></div>
-  <div class="tools">
-    <div id="filters" aria-label="按状态筛选">
-      <button data-filter="all" aria-pressed="true">全部</button>
-      <button data-filter="on">运行中</button>
-      <button data-filter="off">已停止</button>
-      <button data-filter="attention">待处理</button>
+<div id="warning" role="alert" hidden></div>
+<main>
+  <aside>
+    <div class="sidebar-head">
+      <button id="add" class="primary" disabled>＋ 新增客户</button>
+      <label class="search"><svg viewBox="0 0 24 24"><circle cx="10" cy="10" r="7"/><path d="m15 15 6 6"/></svg>
+        <input type="search" id="search" aria-label="搜索客户" placeholder="搜索客户名、项目或端口">
+      </label>
+      <div id="filters" role="group" aria-label="按状态筛选">
+        <button data-filter="all" aria-pressed="true">全部</button>
+        <button data-filter="on">运行中</button>
+        <button data-filter="off">已停止</button>
+        <button data-filter="attention">待处理</button>
+      </div>
     </div>
-    <input type="search" id="search" aria-label="搜索客户" placeholder="搜索客户名、项目或端口">
-  </div>
-  <section id="list" aria-label="客户列表" aria-busy="true"></section>
-  <div id="empty" class="panel" hidden></div>
+    <section id="list" aria-label="客户列表" aria-busy="true"></section>
+    <div id="empty" hidden></div>
+    <footer><span id="count"></span><span id="time"></span></footer>
+  </aside>
+  <section id="workspace" aria-label="实例工作区">
+    <div id="controls" hidden>
+      <div class="identity">
+        <div class="row"><h1></h1><span id="status" class="badge"></span></div>
+        <div class="meta">
+          <span>端口 <b id="port"></b></span>
+          <span>镜像 <b id="version"></b></span>
+          <span>内存 <b id="memory"></b></span>
+          <details><summary>实例详情</summary>
+            <dl><dt>项目名</dt><dd id="project"></dd><dt>运行目录</dt><dd id="directory"></dd></dl>
+          </details>
+        </div>
+      </div>
+      <div class="actions">
+        <button data-action="restart">重启</button>
+        <button data-action="toggle"></button>
+        <button data-action="update">更新镜像</button>
+        <button class="danger" data-action="delete">删除实例</button>
+        <a id="open" target="_blank" rel="noopener noreferrer" aria-label="新标签页独立打开转发总台">独立打开<svg viewBox="0 0 24 24"><path d="M13 4h7v7M20 4 10 14M9 5H4v15h15v-5"/></svg></a>
+      </div>
+    </div>
+    <div id="feedback" hidden></div>
+    <div id="notice" role="status" hidden></div>
+    <div id="stage">
+      <div id="placeholder" role="status">
+        <svg viewBox="0 0 48 48" aria-hidden="true"><rect x="5" y="6" width="38" height="14" rx="4"/><rect x="5" y="28" width="38" height="14" rx="4"/><path d="M12 13h1m-1 22h1m12-22h10M25 35h10"/></svg>
+        <h2 id="stateTitle">正在读取客户实例…</h2>
+        <p id="hint"></p>
+        <div class="row"><button id="next" class="primary" hidden></button><button id="clean" class="danger" hidden>删除实例</button></div>
+      </div>
+    </div>
+  </section>
 </main>
 <template id="card">
-  <article class="panel">
-    <div class="row">
+  <article>
+    <button class="client">
       <span class="avatar"></span>
-      <div class="identity"><h2></h2><code class="project"></code></div>
-      <span class="badge"></span>
-    </div>
-    <dl>
-      <dt>主机端口</dt><dd class="port"></dd><dt>内存占用</dt><dd class="memory"></dd>
-      <dt>当前镜像</dt><dd class="version wide"></dd>
-      <dt>运行目录</dt><dd class="directory wide"></dd>
-    </dl>
-    <p class="feedback" hidden></p>
-    <div class="actions">
-      <a target="_blank" rel="noopener noreferrer">打开转发总台 ↗</a>
-      <button data-action="restart">重启实例</button>
-      <button data-action="toggle"></button>
-      <button data-action="update">更新镜像</button>
-      <button class="danger" data-action="delete">删除实例</button>
-    </div>
+      <span class="label"><strong></strong><span class="badge"></span></span>
+      <span class="port"></span>
+    </button>
   </article>
 </template>
 <dialog id="modal" aria-labelledby="title">
   <form id="confirm">
     <h2 id="title"></h2>
     <div class="modal-body">
+      <div id="create" hidden>
+        <label for="name">客户标识或备注名</label>
+        <input id="name" maxlength="48" placeholder="例如 张三商贸" autocomplete="off">
+        <small>系统会分配独立端口和数据目录，并启动转发服务。</small>
+        <p id="saved"></p>
+      </div>
+      <div id="defaults" hidden>
+        <label for="image">镜像地址（含版本）</label>
+        <input id="image" maxlength="384" spellcheck="false" autocomplete="off">
+        <small>仅用于之后新增的客户，已有实例保持当前版本。</small>
+      </div>
       <p id="details"></p>
       <div id="upgrade" hidden>
         <label for="newImage">目标镜像（含版本）</label>
