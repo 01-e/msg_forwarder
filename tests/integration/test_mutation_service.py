@@ -80,7 +80,7 @@ class Sender:
         self.calls: list[tuple[str, ForwardTarget, str]] = []
         self.payloads: dict[str, SourceMessage] = {}
         self.edit_error: Exception | None = None
-        self.recall_error: Exception | None = None
+        self.recall_error: BaseException | None = None
         self.visible: SourceMessage | None = None
         self.edits = 0
         self.entered = asyncio.Event()
@@ -116,6 +116,7 @@ class Sender:
 class Scenario:
     def __init__(self, path: Path) -> None:
         self.path = path
+        self.now = 1_800_000_000_000
         self.sender = Sender()
         self.alerts: list[str] = []
         self.restart()
@@ -125,7 +126,7 @@ class Scenario:
         fallback = AsyncMock()
         fallback.send_alert.side_effect = OSError("backup offline")
         self.service = MutationService(
-            self.store, resolve_sender=lambda target: self.sender,
+            self.store, resolve_sender=lambda target: self.sender, clock_ms=lambda: self.now,
             alerts=AlertService(self.store, primary=self, fallback=fallback),
         )
 
@@ -356,6 +357,7 @@ async def test_unknown_fallback_recall_resumes_withdrawal_before_replacing(scena
     assert sync.pending and original.downstream_msg_id == RECEIPT and not scenario.alerts
     scenario.restart()
     scenario.sender.edit_error = scenario.sender.recall_error = None
+    scenario.now += 5_000
     await scenario.service.recover_pending()
     _, sync, (original, new) = await scenario.state()
     assert not sync.pending and original.error_reason == "image unavailable"
@@ -478,3 +480,81 @@ async def test_offline_admin_alert_survives_restart(scenario, monkeypatch):
     _, sync, (original,) = await scenario.state()
     assert not sync.pending and "同步撤回失败" in original.error_reason
     assert scenario.sender.calls == [("recall", TARGET, RECEIPT)]
+
+
+@pytest.mark.parametrize("error", [MutationOutcomeUnknown, OSError])
+@pytest.mark.parametrize("fallback", [False, True])
+async def test_unknown_recall_backoff_survives_restart_and_stops(scenario, error, fallback):
+    await scenario.seed()
+    await scenario.transition(DeliveryStatus.DEGRADED)
+    scenario.sender.recall_error = error("token=private-canary")
+    if fallback:
+        scenario.sender.capabilities = replace(scenario.sender.capabilities, supports_inline_edit=False)
+        await scenario.service.on_edit(EDIT)
+    else:
+        await scenario.recall()
+    call = ("recall", TARGET, RECEIPT)
+    for attempts, delay in enumerate((5000, 10000, 20000), 1):
+        assert scenario.sender.calls == [call] * attempts
+        scenario.restart()
+        scenario.now += delay - 1
+        await scenario.service.recover_pending()
+        assert scenario.sender.calls == [call] * attempts
+        _, sync, (task,) = await scenario.state()
+        assert sync.pending and task.downstream_msg_id == RECEIPT
+        assert not scenario.alerts
+        scenario.now += 1
+        await asyncio.gather(scenario.service.recover_pending(), scenario.service.recover_pending())
+    scenario.restart()
+    scenario.now += 600_000
+    await scenario.service.recover_pending()
+    _, sync, (task,) = await scenario.state()
+    assert scenario.sender.calls == [call] * 4
+    assert not sync.pending and sync.delivery_task_id == task.task_id
+    assert task.downstream_msg_id == RECEIPT and task.status == DeliveryStatus.DEGRADED
+    assert task.retry_count == task.next_retry_at_ms == 0
+    assert task.error_reason.startswith("image unavailable")
+    assert "已停止重试" in task.error_reason and "mutation:" not in task.error_reason
+    assert len(scenario.alerts) == 1 and "已停止重试" in scenario.alerts[0]
+    assert "private-canary" not in repr((scenario.alerts, task.error_reason))
+
+
+async def test_new_recall_supersedes_cooling_edit_withdrawal(scenario):
+    await scenario.seed()
+    await scenario.transition(DeliveryStatus.SUCCESS)
+    scenario.sender.recall_error = MutationOutcomeUnknown()
+    await scenario.service.on_edit(replace(EDIT, raw_text="miss"))
+    _, old, _ = await scenario.state()
+    assert old.pending
+    scenario.sender.recall_error = None
+    await scenario.recall()
+    _, sync, (task,) = await scenario.state()
+    assert not sync.pending and sync.revision > old.revision
+    assert not task.error_reason and not scenario.alerts
+    assert scenario.sender.calls == [("recall", TARGET, RECEIPT)] * 2
+
+
+async def test_legacy_real_recall_polls_without_holding_sender_and_preserves_receipt(scenario):
+    target = replace(TARGET, sender_type=SenderType.FEISHU_REAL_ACCOUNT)
+    await scenario.seed(replace(RULE, targets=(target,)))
+    await scenario.transition(DeliveryStatus.SUCCESS)
+    # Cancellation after marking withdrawal simulates a pending pre-upgrade task.
+    scenario.sender.recall_error = asyncio.CancelledError()
+    with pytest.raises(asyncio.CancelledError):
+        await scenario.recall()
+    scenario.restart()
+    scenario.sender.recall_error = MutationOutcomeUnknown()
+    await scenario.service.recover_pending()
+    for _ in range(2):
+        scenario.now += 2_000
+        await scenario.service.recover_pending()
+    assert scenario.sender.calls == [("recall", target, RECEIPT)] * 2
+    scenario.sender.recall_error = None
+    scenario.now += 2_000
+    await scenario.service.recover_pending()
+    async with scenario.store.transaction() as repo:
+        (sync,) = await repo.list_target_syncs("uid")
+        (task,) = await repo.tasks_for_message("uid")
+    assert not sync.pending and sync.delivery_task_id is None
+    assert task.downstream_msg_id == RECEIPT and not task.error_reason
+    assert not scenario.alerts and len(scenario.sender.calls) == 3
