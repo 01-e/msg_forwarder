@@ -1304,11 +1304,14 @@ def test_activity_filters_copy_and_health(tmp_path, port, page):
         page.add_init_script("navigator.clipboard.writeText = async text => {window.copied = text}")
         page.goto(url + "/#activity")
         page.locator("#auto").uncheck()
+        page.set_viewport_size({"width": 390, "height": 844})
         expect(page.get_by_role("tab")).to_have_count(4)
         expect(page.locator("#tab-deliveries")).to_have_attribute("aria-selected", "true")
         deliveries = page.locator("#delivery-rows")
         expect(deliveries).to_contain_text("1.24 秒")
         expect(deliveries).not_to_contain_text(key)
+        assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+        assert deliveries.locator("tr").first.evaluate("row => getComputedStyle(row).display") == "grid"
         expect(page.locator("#failed-total")).to_have_class("bad-ink")
         expect(page.locator("#issues")).to_have_text("1")
         page.locator("#delivery-filter").select_option("failed")
@@ -1324,10 +1327,12 @@ def test_activity_filters_copy_and_health(tmp_path, port, page):
         page.locator("#copy-logs").click()
         copied = page.evaluate("window.copied")
         assert "ERROR" in copied and "dispatcher" in copied and "WARN" not in copied and key not in copied
+        assert "monospace" in page.locator("#log-rows").evaluate("el => getComputedStyle(el).fontFamily")
         page.locator("#tab-sessions").click()
         expect(page.locator("#applied")).to_be_visible()
         page.locator("#tab-alerts").click()
         expect(page.locator("#alert-rows")).to_contain_text("投递失败")
+        assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
         snapshot["alerts"] = {"total": 0, "items": []}
         snapshot["overview"]["failed_today"] = 0
         snapshot["doctor"]["paths"]["logs"]["readable"] = False
@@ -1347,7 +1352,9 @@ def test_advanced_preserves_other_file_drafts(tmp_path, port, page):
     with serve(tmp_path, port) as (url, _):
         page.goto(url + "/#advanced")
         expect(page.locator("#maintenance")).not_to_have_attribute("open", "")
+        page.set_viewport_size({"width": 390, "height": 844})
         expect(field(page, "env.FEISHU_MEMORY_LIMIT_BYTES")).to_be_hidden()
+        assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
         expect(field(page, "webhooks.0.webhook_url")).to_have_value("")
         field(page, "env.ADMIN_FEISHU_WEBHOOK_URL").fill("https://example.invalid/alerts")
         page.get_by_role("button", name="添加Webhook 绑定").click()
@@ -1361,3 +1368,6 @@ def test_advanced_preserves_other_file_drafts(tmp_path, port, page):
         expect(page.get_by_role("button", name="保存环境配置")).to_be_enabled()
         expect(page.get_by_role("button", name="保存部署配置")).to_be_disabled()
         assert "ADMIN_FEISHU_WEBHOOK_URL" not in (tmp_path / ".env").read_text(encoding="utf-8")
+        page.locator("#maintenance > summary").click()
+        expect(field(page, "env.FEISHU_MEMORY_LIMIT_BYTES")).to_be_visible()
+        assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")

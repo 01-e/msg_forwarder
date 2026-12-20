@@ -164,7 +164,8 @@ function renderDeliveries() {
 function ruleRow(item) {
   const row = element("tr");
   const route = element("td", routeText(item), "route");
-  route.append(element("small", item.rule));
+  const rule = configState.model?.rules.data?.rules?.find(row => row.rule_id === item.rule);
+  route.append(element("small", rule?.rule_name || item.rule));
   const filters = element("td", "含 " + item.include + " · 排 " + item.exclude);
   const images = item.images ? "允许图片" : "仅文本";
   filters.append(element("small", "发言人白 " + item.allow_speakers + " / 黑 " + item.block_speakers + " · " + images));
@@ -183,12 +184,16 @@ function entry(label, trailing) {
   return row;
 }
 
+function visibleAccount(id) {
+  return internalKey.test(id) ? senderName(id) : accountLabel(id);
+}
+
 function sessionList(id, items) {
   byId(id).replaceChildren(...(items.length ? items.map((item) => {
     const health = item.enabled === false ? pill("停用", "neutral") : statePill(item.state);
     const name = id === "source-rows"
       ? configState.model?.rules.data?.sources?.find(row => row.source_id === item.name)?.source_name
-      : senderName(item.name);
+      : visibleAccount(item.name);
     const row = entry(element("strong", name || item.name), health);
     row.append(element("time", item.at_ms === null ? "暂无变更事件" : dateText(item.at_ms)));
     return row;
@@ -212,7 +217,8 @@ function renderDoctor(doctor) {
   }));
   byId("channel-rows").replaceChildren(...doctor.channels.map((channel) => {
     const row = entry(element("span", channelNames[channel.channel]), element("strong", countFormat.format(channel.count), "numeric"));
-    if (channel.bindings.length) row.append(element("small", channel.bindings.join(" · "), "subline"));
+    const bindings = channel.channel === REAL_ACCOUNT ? channel.bindings.map(visibleAccount) : channel.bindings;
+    if (bindings.length) row.append(element("small", bindings.join(" · "), "subline"));
     return row;
   }));
   byId("env-rows").replaceChildren(...Object.entries(doctor.env).map(([name, present]) =>
@@ -356,7 +362,7 @@ byId("copy-logs").addEventListener("click", async () => {
   } catch {
     const selection = window.getSelection();
     selection.selectAllChildren(byId("log-rows"));
-    if (document.execCommand("copy")) {
+    if (document.execCommand?.("copy")) {
       selection.removeAllRanges();
       configToast("已复制 " + rows.length + " 条日志");
     } else {
@@ -554,7 +560,6 @@ function configButtons() {
   const model = configState.model;
   const section = model?.rules;
   const dirty = configState.dirty.size > 0;
-
   const otherDirty = [...configState.dirty].some(name => name !== "rules");
   const save = byId("config-save");
   const cold = editingLines();
@@ -595,8 +600,8 @@ function configButtons() {
   const sectionNames = {rules: "规则", deployment: "部署", env: "环境"};
   status.textContent = dirty ? "尚未保存：" + [...configState.dirty].map(name => sectionNames[name]).join("、")
     : "保存写入文件，应用后规则生效。";
-  byId("settings-status").textContent = dirty ? status.textContent :
-    "管理员告警与运行环境一同保存，账号与通道和部署参数一同保存。保存后重启服务生效。";
+  byId("settings-status").textContent = (dirty ? status.textContent + "。 " : "") +
+    "保存环境配置会同时保存管理员告警和运行环境。保存部署配置会同时保存账号、通道和部署参数。重启服务后生效。";
   const banner = byId("restart-status");
   const restarting = configState.pending === "restart" || configState.pending === "save-restart";
   banner.hidden = !model?.restart_error && !restarting;
@@ -1909,7 +1914,8 @@ async function refreshColdGate() {
     model.cold_locked = current.cold_locked;
     model.rules.editable = current.rules.editable;
     model.deployment.editable = current.deployment?.editable ?? false;
-    renderCold();
+    model.env.editable = current.env?.editable ?? false;
+    renderConfig();
     if (chatPicker.wizard && !model.cold_locked) wizardError();
     updateWizardControls();
   }
@@ -2268,7 +2274,7 @@ function renderDeployment(section) {
       if (!rows.length) accounts.append(element("p", "暂无真人发送账号", "pane-sub"));
       rows.forEach((account, index) => {
         const summary = element("div", undefined, "config-record-head");
-        const name = account.$id ? senderName(account.$id) : "新账号";
+        const name = account.$id ? visibleAccount(account.$id) : "新账号";
         summary.append(element("strong", name), removeRecordButton(label, rows, index, key, name));
         accounts.append(summary);
       });
@@ -2535,7 +2541,10 @@ async function readConfig(reset = false) {
       chatPicker.webhooks.clear();
     }
     keepConfig(snapshot, reset);
-    if (inColdMode()) await refreshProfiles(snapshot.token);
+    if (inColdMode()) {
+      await refreshProfiles(snapshot.token);
+      if (latestSnapshot) render(latestSnapshot);
+    }
     if (reset) {
       configToast("已重新读取磁盘配置。");
       if (inColdMode()) void refresh();
