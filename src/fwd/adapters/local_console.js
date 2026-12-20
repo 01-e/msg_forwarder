@@ -9,8 +9,8 @@ const channelNames = {
 const stateNames = {
   SUCCESS: ["成功", "good"],
   DEGRADED: ["降级成功", "caution"],
-  DEAD_LETTER: ["失败", "bad"],
-  RETRY_WAIT: ["待重试", "caution"],
+  DEAD_LETTER: ["死信", "caution"],
+  RETRY_WAIT: ["失败 · 待重试", "bad"],
   PENDING: ["待发送", "neutral"],
   SENDING: ["发送中", "neutral"],
   CANCELLED: ["已取消", "neutral"],
@@ -96,42 +96,74 @@ function statePill(state) {
   return pill(...(stateNames[state] || ["未知", "neutral"]));
 }
 
-function tableRows(id, emptyId, list, build, emptyText) {
+function tableRows(id, emptyId, list, emptyText) {
   const body = byId(id);
-  body.replaceChildren(...list.map(build));
+  body.replaceChildren(...list);
   body.closest(".table-wrap").hidden = list.length === 0;
   const empty = byId(emptyId);
   empty.textContent = emptyText;
   empty.hidden = list.length !== 0;
 }
 
+let latestSnapshot;
+
+function routeText(item) {
+  const data = configState.model?.rules.data;
+  const source = data?.sources?.find(row => row.source_id === item.source);
+  const rule = data?.rules?.find(row => row.rule_id === item.rule);
+  const target = (rule ? [rule] : data?.rules || []).filter(row => row.source_id === item.source)
+    .flatMap(row => row.targets || []).find(row => row.target_id === item.target && row.sender_type === item.channel);
+  return displayText((source?.source_name || item.source) + " → " + (target?.target_name || item.target));
+}
+
+function reasonText(reason) {
+  return displayText((reason || "未提供详细原因，请查看运行日志。")
+    .replaceAll("send_outcome_unknown:", "发送结果待确认：")
+    .replaceAll("account offline:", "发送账号离线：")
+    .replaceAll("retryable:", "发送未成功：")
+    .replaceAll("rejected:", "投递被拒绝：")
+    .replaceAll("send interrupted", "发送中断")
+    .replaceAll("original send outcome unconfirmed", "原消息发送结果未知")
+    .replaceAll("unclassified adapter failure", "通道出现未知错误"));
+}
+
 function deliveryRow(item) {
   const row = element("tr");
-  const route = element("td", item.source + " → " + item.target, "route");
   const outcome = element("td");
   outcome.append(statePill(item.status));
-  if (item.error_reason) outcome.append(element("small", item.error_reason, "failure"));
-  const elapsedCell = element("td", undefined, "numeric");
-  if (item.elapsed_ms === null) {
-    elapsedCell.textContent = "—";
-  } else {
-    elapsedCell.append(element("span", (item.elapsed_ms / 1000).toFixed(2) + " s", "latency-chip"));
+  const summary = [channelNames[item.channel] || "未知通道"];
+  if (item.elapsed_ms !== null) summary.push((item.elapsed_ms / 1000).toFixed(2) + " 秒");
+  const sync = {EDITED: "编辑", RECALLED: "撤回"}[item.sync];
+  if (sync) summary.push(sync + (item.sync_pending ? "待同步" : "同步已结束"));
+  const detail = element("td", summary.join(" · "));
+  if (failedDelivery(item) || item.error_reason) {
+    detail.append(element("small", reasonText(item.error_reason), failedDelivery(item) ? "failure" : "muted"));
   }
-  const sync = {EDITED: "编辑", RECALLED: "撤回"}[item.sync] || "—";
-  row.append(
-    element("td", dateText(item.at_ms), "numeric"),
-    route,
-    element("td", channelNames[item.channel] || "未知"),
-    outcome,
-    elapsedCell,
-    element("td", item.sync_pending ? sync + " · 待同步" : sync),
-  );
+  row.append(element("td", dateText(item.at_ms), "numeric"), outcome,
+    element("td", routeText(item), "route"), detail);
   return row;
+}
+
+function failedDelivery(item) {
+  return ["RETRY_WAIT", "DEAD_LETTER"].includes(item.status);
+}
+
+function renderDeliveries() {
+  if (!latestSnapshot) return;
+  const {deliveries, overview} = latestSnapshot;
+  const query = byId("delivery-search").value.trim().toLocaleLowerCase();
+  const failed = byId("delivery-filter").value;
+  const rows = deliveries.filter(item => !failed || failedDelivery(item)).map(deliveryRow)
+    .filter(row => !query || row.textContent.toLocaleLowerCase().includes(query));
+  byId("delivery-count").textContent = "显示 " + rows.length + " / " + deliveries.length + " 条";
+  tableRows("delivery-rows", "delivery-empty", rows,
+    overview.database !== "ready" ? "等待可读的投递数据库。" :
+    deliveries.length ? "没有符合当前条件的投递记录。" : "收到第一条投递任务后，记录会显示在这里。");
 }
 
 function ruleRow(item) {
   const row = element("tr");
-  const route = element("td", item.source + " → " + item.target, "route");
+  const route = element("td", routeText(item), "route");
   route.append(element("small", item.rule));
   const filters = element("td", "含 " + item.include + " · 排 " + item.exclude);
   const images = item.images ? "允许图片" : "仅文本";
@@ -154,7 +186,10 @@ function entry(label, trailing) {
 function sessionList(id, items) {
   byId(id).replaceChildren(...(items.length ? items.map((item) => {
     const health = item.enabled === false ? pill("停用", "neutral") : statePill(item.state);
-    const row = entry(element("strong", item.name), health);
+    const name = id === "source-rows"
+      ? configState.model?.rules.data?.sources?.find(row => row.source_id === item.name)?.source_name
+      : senderName(item.name);
+    const row = entry(element("strong", name || item.name), health);
     row.append(element("time", item.at_ms === null ? "暂无变更事件" : dateText(item.at_ms)));
     return row;
   }) : [element("li", "暂无会话", "muted")]));
@@ -185,19 +220,19 @@ function renderDoctor(doctor) {
 }
 
 function renderLogs() {
-  const level = byId("log-level").value.toLowerCase();
+  const level = byId("log-level").value;
   const query = byId("log-search").value.trim().toLocaleLowerCase();
-  const shown = logItems.filter((item) => {
-    const matchesLevel = !level || item.level === level || (level === "error" && item.level === "critical");
-    return matchesLevel && (!query || (item.event + " " + (item.logger || "")).toLocaleLowerCase().includes(query));
-  });
-  byId("log-rows").replaceChildren(...shown.map((item) => {
-    const row = element("li");
-    const message = element("span", item.event);
-    if (item.logger) message.append(element("small", item.logger, "subline"));
-    row.append(element("time", dateText(item.timestamp)), element("strong", item.level.toUpperCase(), item.level), message);
-    return row;
-  }));
+  const shown = logItems.filter(item => !level || ["warning", "warn", "error", "critical"].includes(item.level))
+    .map(item => {
+      const row = element("li");
+      const message = element("span", item.event);
+      if (item.logger) message.append(element("small", item.logger, "subline"));
+      const label = item.level === "warning" ? "WARN" : item.level.toUpperCase();
+      row.append(element("time", dateText(item.timestamp)), element("strong", label, item.level), message);
+      return row;
+    }).filter(row => !query || row.textContent.toLocaleLowerCase().includes(query));
+  byId("log-rows").replaceChildren(...shown);
+  byId("copy-logs").disabled = !shown.length;
   const empty = byId("log-empty");
   empty.hidden = shown.length > 0;
   empty.textContent = logState === "missing" ? "守护进程创建日志文件后，记录会显示在这里。"
@@ -242,9 +277,9 @@ function render(snapshot) {
   byId("latest-log").textContent = last ? dateText(last.timestamp) + "  " + displayText(last.event)
     : snapshot.logs.state === "unavailable" ? "日志暂不可读" : "暂无日志记录";
 
-  tableRows("delivery-rows", "delivery-empty", snapshot.deliveries, deliveryRow,
-    hasData ? "收到第一条投递任务后，记录会显示在这里。" : "等待可读的投递数据库。");
-  tableRows("rule-rows", "rule-empty", snapshot.rules, ruleRow,
+  latestSnapshot = snapshot;
+  renderDeliveries();
+  tableRows("rule-rows", "rule-empty", snapshot.rules.map(ruleRow),
     hasData ? "尚无已应用的规则。" : "等待可读的规则数据库。");
   byId("rule-count").textContent = hasData ? "显示 " + snapshot.rules.length + " / " + overview.routes_total + " 条线路" : "";
   sessionList("source-rows", snapshot.sessions.sources);
@@ -253,7 +288,7 @@ function render(snapshot) {
   const alerts = snapshot.alerts;
   const alertEmpty = byId("alert-empty");
   alertEmpty.hidden = alerts.total > 0;
-  alertEmpty.textContent = hasData ? "告警队列为空，运行平稳。" : "待读取告警队列。";
+  alertEmpty.textContent = hasData ? "当前没有待处理告警。" : "待读取告警队列。";
   setPill(byId("alert-state"), ...(hasData
     ? (alerts.total ? [countFormat.format(alerts.total) + " 条待处理", "caution"] : ["正常", "good"])
     : ["待检查", "neutral"]));
@@ -263,7 +298,15 @@ function render(snapshot) {
     return row;
   }));
 
-  renderDoctor(snapshot.doctor);
+  const doctor = snapshot.doctor;
+  renderDoctor(doctor);
+  const unhealthy = !hasData || doctor.config_state === "unavailable" || snapshot.logs.state === "unavailable" ||
+    Object.values(doctor.paths).some(path => !path.exists || !path.readable || !path.writable);
+  setPill(byId("health"), ...(unhealthy ? ["需检查", "caution"] : ["环境正常", "good"]));
+  const issues = byId("issues");
+  issues.hidden = !alerts.total && !unhealthy;
+  issues.textContent = alerts.total ? countFormat.format(alerts.total) : "!";
+  issues.title = unhealthy ? "环境自检需关注" : "待处理告警";
   logItems = snapshot.logs.items;
   logState = snapshot.logs.state;
   byId("log-state").textContent = logState === "missing" ? "日志文件未创建"
@@ -302,11 +345,30 @@ async function refresh() {
 }
 
 byId("refresh").addEventListener("click", refresh);
+byId("delivery-filter").addEventListener("change", renderDeliveries);
+byId("delivery-search").addEventListener("input", renderDeliveries);
+byId("copy-logs").addEventListener("click", async () => {
+  const rows = [...byId("log-rows").children];
+  const text = rows.map(row => [...row.children].map(cell => cell.innerText.replaceAll("\n", " ")).join(" ")).join("\n");
+  try {
+    await navigator.clipboard.writeText(text);
+    configToast("已复制 " + rows.length + " 条日志");
+  } catch {
+    const selection = window.getSelection();
+    selection.selectAllChildren(byId("log-rows"));
+    if (document.execCommand("copy")) {
+      selection.removeAllRanges();
+      configToast("已复制 " + rows.length + " 条日志");
+    } else {
+      configToast("浏览器未允许复制，已选中日志，请手动复制。", "error");
+    }
+  }
+});
 byId("log-level").addEventListener("change", renderLogs);
 byId("log-search").addEventListener("input", renderLogs);
 
 const configState = {
-  tab: "rules", model: null, drafts: {}, dirty: new Set(), busy: false, toast: null,
+  model: null, drafts: {}, dirty: new Set(), busy: false, toast: null,
   pending: null, appliedAt: "", invalid: null, filter: "", openRows: new WeakSet(), entitiesOpen: false,
 };
 const chatPicker = {wizard: null, bindings: [], webhooks: new Map(), discovered: new Map(), loading: "", checking: false};
@@ -478,27 +540,34 @@ function keepConfig(snapshot, reset = false) {
     }
   }
   renderConfig();
+  if (latestSnapshot) render(latestSnapshot);
 }
 
-function draftChanged() {
-  configState.dirty.add(configState.tab);
+function draftChanged(path = "rules") {
+  const group = path.split(".")[0];
+  const deploymentField = group === "feishu_home_url" || deploymentGroups.some(([key]) => key === group);
+  configState.dirty.add(group === "env" ? "env" : deploymentField ? "deployment" : "rules");
   configButtons();
 }
 
 function configButtons() {
   const model = configState.model;
-  const section = model?.[configState.tab];
+  const section = model?.rules;
   const dirty = configState.dirty.size > 0;
-  const rules = configState.tab === "rules";
+
   const otherDirty = [...configState.dirty].some(name => name !== "rules");
   const save = byId("config-save");
   const cold = editingLines();
-  save.textContent = cold ? "保存并生效" : rules ? "保存规则" : configState.tab === "env" ? "保存环境配置" : "保存部署配置";
-  save.disabled = configState.busy || !section?.editable || (cold && chatPicker.loading) ||
-    (!rules && !configState.dirty.has(configState.tab));
-  byId("config-apply").hidden = !rules || cold;
+  save.textContent = cold ? "保存并生效" : "保存规则";
+  save.disabled = configState.busy || !section?.editable || (cold && chatPicker.loading);
+  for (const button of document.querySelectorAll("[data-save]")) {
+    const name = button.dataset.save;
+    button.disabled = configState.busy || !model?.[name].editable || !configState.dirty.has(name);
+    markBusy(button, configState.pending === "save-" + name);
+  }
+  byId("config-apply").hidden = cold;
   const combined = byId("save-restart");
-  combined.hidden = !rules || !model?.restart_available;
+  combined.hidden = !model?.restart_available;
   combined.disabled = configState.busy || otherDirty || !section?.editable;
   markBusy(combined, configState.pending === "save-restart");
   byId("config-apply").disabled = configState.busy || dirty || !model?.rules.editable;
@@ -525,7 +594,9 @@ function configButtons() {
   const status = byId("config-status");
   const sectionNames = {rules: "规则", deployment: "部署", env: "环境"};
   status.textContent = dirty ? "尚未保存：" + [...configState.dirty].map(name => sectionNames[name]).join("、")
-    : rules ? "保存写入文件，应用后规则生效。" : "配置保存后，通过重启服务生效。";
+    : "保存写入文件，应用后规则生效。";
+  byId("settings-status").textContent = dirty ? status.textContent :
+    "管理员告警与运行环境一同保存，账号与通道和部署参数一同保存。保存后重启服务生效。";
   const banner = byId("restart-status");
   const restarting = configState.pending === "restart" || configState.pending === "save-restart";
   banner.hidden = !model?.restart_error && !restarting;
@@ -899,7 +970,7 @@ function updateFlow(dirty) {
   byId("login-step").hidden = !single;
   byId("line-progress").hidden = !single || (ready && hasLines);
   const bar = byId("apply-step");
-  const showManagement = !byId("cold-advanced").hidden && byId("cold-advanced").open;
+  const showManagement = !byId("cold-advanced").hidden && byId("maintenance").open && byId("cold-advanced").open;
   bar.hidden = !dirty || (!editingLines() && !showManagement);
   const save = byId("cold-save");
   const slot = configState.model.mode === "cold" && !dirty ? byId("line-step") : bar;
@@ -1165,7 +1236,7 @@ function renderCold() {
   byId("apply-step").hidden = !visible;
   byId("editor").hidden = visible || !byId("activity").hidden;
   byId("config-restart-wrap").hidden = configState.model?.mode === "cold";
-  byId("advanced-rules").hidden = !inColdMode() || configState.model.mode === "cold";
+
   if (!inColdMode()) return;
   const draft = coldDraft();
   const section = configState.model.rules;
@@ -1907,7 +1978,7 @@ function configField([name, caption, type = "text", fallback = ""], row, hidden,
       configState.invalid = null;
     }
     if (onChange) onChange(row[name]);
-    draftChanged();
+    draftChanged(path);
   });
   container.append(element("span", caption), control);
   return container;
@@ -1931,12 +2002,21 @@ function newConfigRecord(fields) {
   return Object.fromEntries(fields.map(([key, , , fallback = ""]) => [key, structuredClone(fallback)]));
 }
 
+function removeRecordButton(title, rows, index, base, label) {
+  return configButton("删除" + title, "config-delete", () => {
+    if (!window.confirm("从草稿删除" + title + "「" + label + "」？保存后写入文件。")) return;
+    rows.splice(index, 1);
+    draftChanged(base);
+    renderConfig();
+  });
+}
+
 function configRows(title, rows, fields, protectedFields, base) {
   const section = element("section", undefined, "config-group");
   const head = element("div", undefined, "config-group-title");
   head.append(element("h3", title), configButton("添加" + title, "config-add", () => {
     rows.push(newConfigRecord(fields));
-    draftChanged();
+    draftChanged(base);
     renderConfig();
     focusField(base + "." + (rows.length - 1) + "." + fields[0][0]);
   }));
@@ -1946,12 +2026,7 @@ function configRows(title, rows, fields, protectedFields, base) {
     const item = element("div", undefined, "config-record");
     const heading = element("div", undefined, "config-record-head");
     const label = displayText(row.$id || row.target_id || row.source_id || row.customer_id || ("新" + title));
-    heading.append(element("strong", label), configButton("删除" + title, "config-delete", () => {
-      if (!window.confirm("从草稿删除" + title + "「" + label + "」？保存后写入文件。")) return;
-      rows.splice(index, 1);
-      draftChanged();
-      renderConfig();
-    }));
+    heading.append(element("strong", label), removeRecordButton(title, rows, index, base, label));
     item.append(heading, configLayout(fields, row, protectedFields(row), true, base + "." + index));
     section.append(item);
   });
@@ -2142,56 +2217,94 @@ function ruleList(draft, section) {
   return list;
 }
 
-function renderConfig() {
-  renderCold();
-  configButtons();
-  const parent = byId("config-fields");
-  const tab = configState.tab;
-  const section = configState.model?.[tab];
-  byId("editor-count").textContent = "";
-  for (const button of document.querySelectorAll("[data-config-tab]")) {
-    button.setAttribute("aria-pressed", String(button.dataset.configTab === tab));
-    button.disabled = configState.busy;
-  }
-  parent.replaceChildren();
-  if (!section) {
-    parent.append(element("p", configState.busy ? "读取配置中…" : "可重新读取配置。", "empty"));
-    return;
-  }
-  if (!section.editable) {
-    parent.append(element("p", section.error || "该配置由命令行管理。", "empty"));
-    return;
-  }
-  const draft = configState.drafts[tab];
-  if (tab === "rules") {
-    parent.append(ruleList(draft, section));
-    return;
-  }
-  if (tab === "env") {
-    const groups = new Map();
-    for (const [name, field] of Object.entries(section.fields)) {
-      const title = name.startsWith("ADMIN_") ? "管理员告警（可选）" : "运行环境与投递凭据";
-      if (!groups.has(title)) {
-        const group = element("section", undefined, "config-group");
-        const grid = element("div", undefined, "config-grid");
-        group.append(element("h3", title), element("p", name.startsWith("ADMIN_")
-          ? "告警全空时仅记本地日志。Webhook 和 SMTP 可分别启用，两者均启用时飞书优先。"
-          : "回执签名密钥留空时保留原值，尚无密钥时自动生成。其他已配置密钥留空保留原值。", "field-help"), grid);
-        parent.append(group);
-        groups.set(title, grid);
-      }
-      const row = {[name]: draft[name] ?? (field.secret ? "" : field.value)};
-      groups.get(title).append(configField([name, name, field.secret ? "secret" : "text"], row,
-        field.secret && field.is_set, field.editable, value => { draft[name] = value; }, "env." + name));
+const fieldNames = {
+  ADMIN_FEISHU_WEBHOOK_URL: "飞书告警机器人 Webhook", ADMIN_SMTP_HOST: "SMTP 服务器",
+  ADMIN_SMTP_PORT: "端口", ADMIN_SMTP_TLS_MODE: "加密方式（implicit / starttls）",
+  ADMIN_SMTP_USERNAME: "登录账号", ADMIN_SMTP_PASSWORD: "密码或授权码",
+  ADMIN_EMAIL_FROM: "发件邮箱", ADMIN_EMAIL_TO: "收件邮箱",
+  FEISHU_MEMORY_LIMIT_BYTES: "浏览器内存阈值（字节）", FEISHU_APP_ID: "应用 ID",
+  FEISHU_APP_SECRET: "应用密钥", FEISHU_RECEIPT_HMAC_KEY: "回执签名密钥",
+  FEISHU_WEB_HOME_URL: "飞书消息页备用入口", FEISHU_SENDER_ACCOUNT_ID: "默认发送账号",
+  FEISHU_DELIVERY_TARGET_ID: "默认投递目标", FEISHU_DELIVERY_WEBHOOK_URL: "默认投递 Webhook",
+  FWD_LOG_PATH: "日志路径", FWD_MEDIA_ROOT: "媒体目录", FWD_DEPLOYMENT: "部署文件", FWD_DB_PATH: "数据库路径",
+};
+
+function renderEnvironment(section) {
+  const draft = configState.drafts.env;
+  const groups = new Map();
+  for (const [name, field] of Object.entries(section.fields)) {
+    const admin = name.startsWith("ADMIN_");
+    const title = !admin ? "应用凭据与运行参数" : name === "ADMIN_FEISHU_WEBHOOK_URL" ? "飞书机器人" : "SMTP 邮件告警";
+    if (!groups.has(title)) {
+      const group = element("section", undefined, "config-group");
+      const grid = element("div", undefined, "config-grid");
+      group.append(element("h4", title), grid);
+      byId(admin ? "notifications" : "runtime-fields").append(group);
+      groups.set(title, grid);
     }
-    return;
+    const row = {[name]: draft[name] ?? (field.secret ? "" : field.value)};
+    const label = configField([name, fieldNames[name] || name, field.secret ? "secret" : "text"], row,
+      field.secret && field.is_set, field.editable, value => { draft[name] = value; }, "env." + name);
+    label.title = name;
+    groups.get(title).append(label);
   }
-  const protection = protectionMap(tab, section);
+  byId("runtime-fields").prepend(element("p",
+    "已配置的密钥留空保留原值。回执签名密钥尚未设置时自动生成。", "field-help"));
+}
+
+function renderDeployment(section) {
+  const draft = configState.drafts.deployment;
+  const protection = protectionMap("deployment", section);
+  const parent = byId("deployment-fields");
   const home = element("div", undefined, "config-group");
   home.append(configField(["feishu_home_url", "飞书消息页入口（可选）"], draft, false, true, undefined, "feishu_home_url"));
   parent.append(home);
   for (const [key, label, , fields] of deploymentGroups) {
-    parent.append(configRows(label, draft[key] ||= [], fields, row => protectedFor(tab, key, row, protection), key));
+    const rows = draft[key] ||= [];
+    const group = configRows(label, rows, fields, row => protectedFor("deployment", key, row, protection), key);
+    if (key === "real_accounts") {
+      const accounts = element("section", undefined, "config-group");
+      accounts.append(element("h3", "真人发送账号"));
+      if (!rows.length) accounts.append(element("p", "暂无真人发送账号", "pane-sub"));
+      rows.forEach((account, index) => {
+        const summary = element("div", undefined, "config-record-head");
+        const name = account.$id ? senderName(account.$id) : "新账号";
+        summary.append(element("strong", name), removeRecordButton(label, rows, index, key, name));
+        accounts.append(summary);
+      });
+      byId("channels").append(accounts);
+    }
+    (key === "webhooks" ? byId("channels") : parent).append(group);
+  }
+}
+
+function renderConfig() {
+  renderCold();
+  configButtons();
+  const advanced = !byId("engineering").hidden;
+  const model = configState.model;
+  byId("settings").hidden = !advanced;
+  byId("settings-status").hidden = !advanced;
+  byId("editor-count").hidden = advanced;
+  byId("editor-count").textContent = "";
+  byId("advanced-rules").hidden = !advanced;
+  byId("rule-panel").hidden = advanced && model?.mode === "cold";
+  (advanced ? byId("management") : byId("main-rules")).append(byId("rule-panel"));
+  const parent = byId("config-fields");
+  const section = model?.rules;
+  const fallback = configState.busy ? "读取配置中…" : "可重新读取配置。";
+  parent.replaceChildren(section?.editable ? ruleList(configState.drafts.rules, section)
+    : element("p", section ? section.error || "该配置由命令行管理。" : fallback, "empty"));
+  for (const [name, common, technical, build] of [
+    ["env", "notifications", "runtime-fields", renderEnvironment],
+    ["deployment", "channels", "deployment-fields", renderDeployment],
+  ]) {
+    const data = model?.[name];
+    for (const id of [common, technical]) {
+      byId(id).replaceChildren();
+      if (!data?.editable) byId(id).append(element("p", data ? data.error || "该配置由命令行管理。" : fallback, "empty"));
+    }
+    if (advanced && data?.editable) build(data);
   }
 }
 
@@ -2354,7 +2467,7 @@ function precheck(tab) {
 
 function focusField(path, invalid = false) {
   const match = /^rules\.(\d+)\./.exec(path);
-  if (match && configState.tab === "rules") {
+  if (match) {
     const row = configState.drafts.rules.rules[Number(match[1])];
     if (row && (!configState.openRows.has(row) || configState.filter)) {
       configState.openRows.add(row);
@@ -2362,7 +2475,7 @@ function focusField(path, invalid = false) {
       renderConfig();
     }
   }
-  const control = [...document.querySelectorAll("#config-fields [data-path]")].find(item => item.dataset.path === path);
+  const control = [...document.querySelectorAll("#editor [data-path]")].find(item => item.dataset.path === path);
   if (!control) return;
   for (let parent = control.parentElement; parent; parent = parent.parentElement) {
     if (parent.tagName === "DETAILS") parent.open = true;
@@ -2455,10 +2568,9 @@ function activeLineCount(data) {
     sources.has(rule.source_id)).length;
 }
 
-async function changeConfig(action, lineSave = false) {
+async function changeConfig(action, lineSave = false, tab = "rules") {
   if (configState.busy || !configState.model) return;
   const {model} = configState;
-  const tab = lineSave ? "rules" : configState.tab;
   const hot = lineSave && model.mode === "companion";
   if (lineSave && !canSaveCold()) return;
   const restarting = action === "restart" || action === "save-restart";
@@ -2488,7 +2600,7 @@ async function changeConfig(action, lineSave = false) {
   }
   configState.invalid = null;
   configState.busy = true;
-  configState.pending = lineSave ? "line-save" : action;
+  configState.pending = lineSave ? "line-save" : tab === "rules" ? action : "save-" + tab;
   renderConfig();
   const revisions = Object.fromEntries(["deployment", "rules", "env"].map(name => [name, model[name].revision]));
   let saved = false;
@@ -2560,15 +2672,12 @@ async function changeConfig(action, lineSave = false) {
   }
 }
 
-for (const button of document.querySelectorAll("[data-config-tab]")) {
-  button.addEventListener("click", () => {
-    if (configState.busy) return;
-    advancedTab = button.dataset.configTab;
-    configState.tab = advancedTab;
-    configError();
-    renderConfig();
-  });
+for (const button of document.querySelectorAll("[data-save]")) {
+  button.addEventListener("click", () => changeConfig("save", false, button.dataset.save));
 }
+byId("maintenance").addEventListener("toggle", () => {
+  if (inColdMode()) updateColdControls();
+});
 byId("config-reload").addEventListener("click", () => readConfig(true));
 byId("config-save").addEventListener("click", () => changeConfig("save"));
 byId("config-apply").addEventListener("click", () => changeConfig("apply"));
@@ -2617,7 +2726,28 @@ byId("wizard-back").addEventListener("click", () => {
   renderWizard();
 });
 
-let advancedTab = "deployment";
+const recordTabs = [...document.querySelectorAll(".record-tabs button")];
+function selectRecord(id) {
+  for (const tab of recordTabs) {
+    const active = tab.getAttribute("aria-controls") === id;
+    tab.setAttribute("aria-selected", String(active));
+    tab.tabIndex = active ? 0 : -1;
+    byId(tab.getAttribute("aria-controls")).hidden = !active;
+  }
+}
+recordTabs.forEach((tab, index) => {
+  tab.addEventListener("click", () => selectRecord(tab.getAttribute("aria-controls")));
+  tab.addEventListener("keydown", event => {
+    const next = {ArrowRight: index + 1, ArrowLeft: index - 1, Home: 0, End: recordTabs.length - 1}[event.key];
+    if (typeof next !== "number") return;
+    event.preventDefault();
+    const target = recordTabs.at(next % recordTabs.length);
+    target.focus();
+    target.click();
+  });
+});
+byId("view-logs").addEventListener("click", () => selectRecord("journal"));
+
 function currentSection() {
   const hash = location.hash.slice(1);
   const record = ["deliveries", "applied", "sessions", "alerts", "doctor", "journal"].includes(hash);
@@ -2627,20 +2757,17 @@ function currentSection() {
   byId("engineering").hidden = !advanced;
   byId("editor").hidden = activity;
   byId("activity").hidden = !activity;
-  byId("advanced-tabs").hidden = !advanced;
   byId("editor-title").textContent = advanced ? "高级设置" : "转发规则";
-  configState.tab = advanced ? advancedTab : "rules";
   const activeHash = advanced ? "#advanced" : activity ? "#activity" : "#rules";
   for (const link of document.querySelectorAll("nav a")) {
     if (link.hash === activeHash) link.setAttribute("aria-current", "page");
     else link.removeAttribute("aria-current");
   }
-  if (record) {
-    byId(hash).open = true;
-    byId(hash).scrollIntoView({block: "start"});
+  if (activity) {
+    selectRecord(hash === "applied" ? "sessions" : hash === "doctor" ? "alerts" : record ? hash : "deliveries");
   }
   renderConfig();
-  if (!record) window.scrollTo(0, 0);
+  window.scrollTo(0, 0);
 }
 window.addEventListener("hashchange", currentSection);
 currentSection();
