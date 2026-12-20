@@ -140,7 +140,7 @@
           </dl>
           <div class="latest">
             <strong>最近日志</strong><span id="latest-log">读取中</span>
-            <a href="#journal">查看日志</a>
+            <a href="#journal" id="view-logs">查看日志</a>
           </div>
         </div>
       </section>
@@ -162,12 +162,39 @@
           </div>
           <button class="action-btn" id="config-reload" type="button">重新读取配置</button>
         </header>
-        <div class="panel">
-          <div id="advanced-tabs" class="sub-tabs" hidden>
-            <button data-config-tab="deployment" type="button">部署与通道</button>
-            <button data-config-tab="env" type="button">环境与告警</button>
-            <button id="advanced-rules" data-config-tab="rules" type="button" hidden>完整规则表单</button>
-          </div>
+        <p id="settings-status" class="muted" role="status" hidden></p>
+        <div id="settings" hidden>
+          <section class="panel settings-card">
+            <header><h3>管理员告警</h3><button type="button" class="action-btn" data-save="env" disabled>保存环境配置</button></header>
+            <p class="field-help">告警全空时仅记本地日志。飞书和 SMTP 可分别启用，两者均启用时飞书优先。</p>
+            <div id="notifications"></div>
+          </section>
+          <section class="panel settings-card">
+            <header><h3>常用账号与通道维护</h3><button type="button" class="action-btn" data-save="deployment" disabled>保存部署配置</button></header>
+            <div id="channels"></div>
+          </section>
+          <details id="maintenance" class="panel">
+            <summary>工程维护配置 · 普通交付无需修改</summary>
+            <section class="settings-card">
+              <header><h3>部署参数</h3><button type="button" class="action-btn" data-save="deployment" disabled>保存部署配置</button></header>
+              <div id="deployment-fields"></div>
+            </section>
+            <section class="settings-card">
+              <header><h3>运行环境</h3><button type="button" class="action-btn" data-save="env" disabled>保存环境配置</button></header>
+              <div id="runtime-fields"></div>
+            </section>
+            <div id="management"></div>
+            <details id="cold-advanced" hidden class="panel">
+              <summary>客户、采集源与账号高级管理</summary>
+              <div class="detail-body">
+                <div id="cold-entities" class="columns"></div>
+              </div>
+            </details>
+          </details>
+        </div>
+        <div id="main-rules"></div>
+        <div id="rule-panel" class="panel">
+          <h3 id="advanced-rules" hidden>完整规则表单</h3>
           <div id="config-fields">
             <p class="empty">正在读取规则…</p>
           </div>
@@ -181,115 +208,66 @@
           </footer>
         </div>
       </section>
-      <details id="cold-advanced" hidden class="panel">
-        <summary>客户、采集源与账号高级管理</summary>
-        <div class="detail-body">
-          <div id="cold-entities" class="columns"></div>
-        </div>
-      </details>
       <section id="activity" hidden aria-labelledby="activity-title">
-        <header class="section-head">
-          <h2 id="activity-title">运行记录</h2>
-        </header>
         <div class="panel records">
-          <details id="deliveries" open>
-            <summary>最近投递</summary>
-            <div class="detail-body">
-              <div class="table-wrap">
-                <table>
-                  <thead>
-                    <tr><th>时间</th><th>来源 → 目标</th><th>通道</th><th>结果</th><th>耗时</th><th>同步</th>
-                    </tr>
-                  </thead>
-                  <tbody id="delivery-rows">
-                  </tbody>
-                </table>
-              </div>
-              <p id="delivery-empty" class="empty">
-              </p>
+          <div class="record-tabs" role="tablist" aria-label="运行记录" id="activity-title">
+            <button role="tab" id="tab-deliveries" aria-controls="deliveries">投递流水</button>
+            <button role="tab" id="tab-journal" aria-controls="journal">运行日志</button>
+            <button role="tab" id="tab-sessions" aria-controls="sessions">会话与线路状态</button>
+            <button role="tab" id="tab-alerts" aria-controls="alerts">告警与环境自检<span id="issues" hidden></span></button>
+          </div>
+          <section role="tabpanel" id="deliveries" aria-labelledby="tab-deliveries">
+            <div class="record-tools actions">
+              <select id="delivery-filter" aria-label="投递状态"><option value="">全部</option><option value="failed">仅看失败与死信</option></select>
+              <input type="search" id="delivery-search" aria-label="搜索投递流水" placeholder="搜索群名、通道或失败原因">
+              <span id="delivery-count" class="muted"></span>
             </div>
-          </details>
-          <details id="applied">
-            <summary>已应用线路 <span id="rule-count" class="muted"></span>
-            </summary>
-            <div class="detail-body">
-              <div class="table-wrap">
-                <table>
-                  <thead>
-                    <tr><th>来源 → 目标</th><th>通道</th><th>过滤条件</th><th>状态</th>
-                    </tr>
-                  </thead>
-                  <tbody id="rule-rows">
-                  </tbody>
-                </table>
-              </div>
-              <p id="rule-empty" class="empty">
-              </p>
+            <div class="table-wrap">
+              <table>
+                <thead><tr><th>时间</th><th>状态</th><th>来源群 → 目标群</th><th>投递摘要</th></tr></thead>
+                <tbody id="delivery-rows"></tbody>
+              </table>
             </div>
-          </details>
-          <details id="sessions">
-            <summary>采集与发送会话</summary>
-            <div class="detail-body columns">
-              <div>
-                <h3>采集源</h3>
-                <ul id="source-rows" class="entry-list">
-                </ul>
-              </div>
-              <div>
-                <h3>发送账号</h3>
-                <ul id="account-rows" class="entry-list">
-                </ul>
-              </div>
+            <p id="delivery-empty" class="empty"></p>
+          </section>
+          <section role="tabpanel" id="journal" aria-labelledby="tab-journal" hidden>
+            <div class="record-tools actions">
+              <select id="log-level" aria-label="日志级别"><option value="">全部</option><option value="warning">警告与错误</option></select>
+              <input type="search" id="log-search" aria-label="搜索日志" placeholder="搜索事件或模块">
+              <span id="log-state" class="muted"></span>
+              <button type="button" class="action-btn" id="copy-logs" disabled>一键复制日志</button>
             </div>
-          </details>
-          <details id="alerts">
-            <summary>管理员告警 <span id="alert-state"></span>
-            </summary>
-            <div class="detail-body">
-              <p id="alert-empty" class="empty">
-              </p>
-              <ol id="alert-rows" class="entry-list">
-              </ol>
+            <p id="log-empty" class="empty"></p>
+            <ol id="log-rows" class="log-list"></ol>
+          </section>
+          <section role="tabpanel" id="sessions" aria-labelledby="tab-sessions" hidden>
+            <div class="columns">
+              <section><h3>采集源</h3><ul id="source-rows" class="entry-list"></ul></section>
+              <section><h3>代发账号</h3><ul id="account-rows" class="entry-list"></ul></section>
             </div>
-          </details>
-          <details id="journal">
-            <summary>运行日志</summary>
-            <div class="detail-body">
-              <div class="actions">
-                <label>日志级别 <select id="log-level"><option value="">全部</option><option value="debug">DEBUG</option><option value="info">INFO</option><option value="warning">WARNING</option><option value="error">ERROR / CRITICAL</option></select></label>
-                <input type="search" id="log-search" aria-label="搜索日志" placeholder="搜索事件或模块"><span id="log-state" class="muted"></span>
-              </div>
-              <p id="log-empty" class="empty">
-              </p>
-              <ol id="log-rows" class="log-list">
-              </ol>
+            <h3 id="applied">已应用线路 <span id="rule-count" class="muted"></span></h3>
+            <div class="table-wrap">
+              <table>
+                <thead><tr><th>来源群 → 目标群</th><th>通道</th><th>过滤条件</th><th>状态</th></tr></thead>
+                <tbody id="rule-rows"></tbody>
+              </table>
             </div>
-          </details>
-          <details id="doctor">
-            <summary>环境自检</summary>
-            <div class="detail-body">
-              <p>
-                <span id="config-state"></span> <span id="config-format"></span> <code id="config-path"></code>
-              </p>
-              <div class="columns">
-                <div>
-                  <h3>路径权限</h3>
-                  <ul id="path-rows" class="entry-list">
-                  </ul>
-                </div>
-                <div>
-                  <h3>通道绑定</h3>
-                  <ul id="channel-rows" class="entry-list">
-                  </ul>
-                </div>
-                <div>
-                  <h3>环境变量</h3>
-                  <ul id="env-rows" class="entry-list">
-                  </ul>
-                </div>
-              </div>
+            <p id="rule-empty" class="empty"></p>
+          </section>
+          <section role="tabpanel" id="alerts" aria-labelledby="tab-alerts" hidden>
+            <h3>管理员告警 <span id="alert-state"></span></h3>
+            <p id="alert-empty" class="empty"></p>
+            <ol id="alert-rows" class="entry-list"></ol>
+            <h3 id="doctor">环境自检 <span id="health"></span></h3>
+            <p class="config-info">
+              <span id="config-state"></span> <span id="config-format"></span> <code id="config-path"></code>
+            </p>
+            <div class="columns">
+              <section><h3>路径权限</h3><ul id="path-rows" class="entry-list"></ul></section>
+              <section><h3>通道绑定</h3><ul id="channel-rows" class="entry-list"></ul></section>
+              <section><h3>环境变量</h3><ul id="env-rows" class="entry-list"></ul></section>
             </div>
-          </details>
+          </section>
         </div>
       </section>
     </main>

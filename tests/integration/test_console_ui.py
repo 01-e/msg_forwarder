@@ -441,6 +441,7 @@ def test_cold_console_deletes_only_unreferenced_customers_and_shows_one_error(tm
     with serve(tmp_path, port, cold=True) as (url, _):
         page.goto(url)
         page.get_by_role("link", name="高级设置").click()
+        page.locator("#maintenance > summary").click()
         page.get_by_text("客户、采集源与账号高级管理", exact=True).click()
         referenced = page.get_by_role("button", name="删除客户 Fixture")
         referenced.click()
@@ -619,6 +620,7 @@ feishu_profiles:
             expect(page.get_by_role("button", name="编辑")).to_be_disabled()
             expect(page.get_by_role("button", name="删除")).to_be_disabled()
             page.get_by_role("link", name="高级设置").click()
+            page.locator("#maintenance > summary").click()
             page.get_by_text("客户、采集源与账号高级管理", exact=True).click()
             expect(page.get_by_role("switch", name="Fixture 客户启用")).to_be_disabled()
 
@@ -691,7 +693,7 @@ def test_empty_console_layout_optional_environment_and_rule_application(tmp_path
         assert shadows == [".panel:not(#activity .panel)", ".primary-btn:enabled"]
         expect(page.get_by_role("button", name="新增规则")).to_be_visible()
         expect(page.get_by_role("button", name="重启服务", exact=True)).to_be_disabled()
-        expect(page.get_by_role("button", name="环境与告警")).to_be_hidden()
+        expect(page.locator("#notifications")).to_be_hidden()
         page.set_viewport_size({"width": 390, "height": 844})
         assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
         assert page.locator("style, script:not([src]), [style]").count() == 0
@@ -700,11 +702,13 @@ def test_empty_console_layout_optional_environment_and_rule_application(tmp_path
             "el.getAttributeNames().some(name => name.startsWith('on')))"
         )
         page.get_by_role("link", name="高级设置").click()
-        page.get_by_role("button", name="环境与告警").click()
+        expect(page.locator("#maintenance")).not_to_have_attribute("open", "")
+        expect(page.locator("#notifications")).to_be_visible()
+        page.locator("#maintenance > summary").click()
         expect(page.get_by_text("告警全空时仅记本地日志", exact=False)).to_be_visible()
         memory = field(page, "env.FEISHU_MEMORY_LIMIT_BYTES")
         memory.fill("bad")
-        page.get_by_role("button", name="保存环境配置").click()
+        page.locator("#maintenance").get_by_role("button", name="保存环境配置").click()
         expect(memory).to_be_focused()
         expect(memory).to_have_attribute("aria-invalid", "true")
         assert not (tmp_path / ".env").exists()
@@ -714,7 +718,7 @@ def test_empty_console_layout_optional_environment_and_rule_application(tmp_path
         expect(page.locator("#config-apply")).to_be_disabled()
         page.get_by_role("link", name="高级设置").click()
         expect(memory).to_have_value("800000000")
-        page.get_by_role("button", name="保存环境配置").click()
+        page.locator("#maintenance").get_by_role("button", name="保存环境配置").click()
         expect(page.locator("#config-toast")).to_contain_text("配置已保存")
         assert "FEISHU_RECEIPT_HMAC_KEY=" in (tmp_path / ".env").read_text(encoding="utf-8")
         page.get_by_role("link", name="运行与规则").click()
@@ -729,7 +733,8 @@ def test_empty_console_layout_optional_environment_and_rule_application(tmp_path
         page.get_by_role("link", name="运行记录").click()
         expect(page.locator("#overview")).to_be_visible()
         page.get_by_role("link", name="查看日志").click()
-        expect(page.locator("#journal")).to_have_attribute("open", "")
+        expect(page.locator("#journal")).to_be_visible()
+        expect(page.locator("#tab-journal")).to_have_attribute("aria-selected", "true")
         assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
 
 
@@ -740,6 +745,7 @@ def test_config_reload_reports_one_error_and_recovers(tmp_path, port, page, cold
         page.goto(url)
         if cold:
             page.get_by_role("link", name="高级设置").click()
+            page.locator("#maintenance > summary").click()
             page.get_by_text("客户、采集源与账号高级管理", exact=True).click()
         reload_button = page.locator("#config-reload")
         expect(reload_button).to_be_enabled()
@@ -814,7 +820,8 @@ def test_running_console_filters_same_chat_and_keeps_conflict_off_disk(tmp_path,
     page.on("request", lambda req: requests.append(req) if req.url.endswith("/api/config/rules") else None)
     with serve(tmp_path, port, companion=True) as (url, _):
         page.goto(url + "/#advanced")
-        page.get_by_role("button", name="完整规则表单").click()
+        page.locator("#maintenance > summary").click()
+        expect(page.locator("#advanced-rules")).to_be_visible()
         page.locator(".rule-item summary").first.click()
         target = field(page, "rules.0.targets.0.target_id")
         target_list = page.locator("#" + target.get_attribute("list"))
@@ -885,7 +892,8 @@ def test_restart_waits_for_new_daemon_and_reloads_configuration(tmp_path, port, 
     with serve(tmp_path, port, companion=True) as (url, process):
         page.goto(url)
         page.get_by_role("link", name="高级设置").click()
-        page.get_by_role("button", name="完整规则表单").click()
+        page.locator("#maintenance > summary").click()
+        expect(page.locator("#advanced-rules")).to_be_visible()
         expect(page.get_by_role("button", name="新增规则")).to_be_visible()
         before = page.request.get(url + "/api/config").json()
         if populated:
@@ -1245,10 +1253,13 @@ def test_console_navigation_and_generated_references(tmp_path, port, page):
         expect(page.locator("#engineering")).to_contain_text("配置版本")
         expect(page.locator("#engineering button")).to_have_count(0)
         expect(page.locator(".mast")).not_to_contain_text("SQLite")
+        expect(page.locator("#channels")).to_be_visible()
+        expect(page.locator("#notifications")).to_be_visible()
+        page.locator("#maintenance > summary").click()
         page.locator("#cold-advanced summary").click()
-        for tab in ("部署与通道", "环境与告警", "完整规则表单"):
-            page.get_by_role("button", name=tab).click()
-            if tab == "完整规则表单":
+        for section in ("deployment-fields", "runtime-fields", "advanced-rules"):
+            expect(page.locator("#" + section)).to_be_visible()
+            if section == "advanced-rules":
                 page.locator(".rule-item > summary").click()
                 page.locator(".entity-group > summary").click()
                 expect(field(page, "rules.0.source_id")).to_have_value(source["source_id"])
@@ -1264,3 +1275,99 @@ def test_console_navigation_and_generated_references(tmp_path, port, page):
         sent = request.value.post_data_json["data"]["rules"][0]
         assert sent == {**rule, "status": "DISABLED"}
         expect(page.locator("#cold-save")).to_be_enabled()
+
+
+def test_activity_filters_copy_and_health(tmp_path, port, page):
+    seed_rules(tmp_path)
+    with serve(tmp_path, port) as (url, _):
+        snapshot = page.request.get(url + "/api/snapshot").json()
+        snapshot["overview"].update(database="ready", failed_today=1, routes_total=1)
+        for path in snapshot["doctor"]["paths"].values():
+            path.update(exists=True, readable=True, writable=True)
+        key = "src_12345678-aaaa-bbbb-cccc-000000000000"
+        snapshot["deliveries"] = [
+            dict(source=key, target="通知群", channel="FEISHU_WEBHOOK", status=status,
+                 at_ms=1765000000000, elapsed_ms=elapsed, error_reason=reason, sync=None, sync_pending=False)
+            for status, elapsed, reason in [
+                ("SUCCESS", 1240, ""), ("RETRY_WAIT", None, "retryable: 网络超时"),
+                ("DEAD_LETTER", None, "rejected: 无发送权限"),
+            ]
+        ]
+        snapshot["logs"] = {"state": "ready", "invalid": 0, "items": [
+            dict(level=level, logger="dispatcher", event=level + " " + key, timestamp=None)
+            for level in ["info", "warning", "error", "critical"]
+        ]}
+        snapshot["alerts"] = {"total": 1, "items": [
+            dict(category="DEAD_LETTER", message="投递失败", at_ms=1765000000000)
+        ]}
+        page.route("**/api/snapshot", lambda route: route.fulfill(json=snapshot))
+        page.add_init_script("navigator.clipboard.writeText = async text => {window.copied = text}")
+        page.goto(url + "/#activity")
+        page.locator("#auto").uncheck()
+        page.set_viewport_size({"width": 390, "height": 844})
+        expect(page.get_by_role("tab")).to_have_count(4)
+        expect(page.locator("#tab-deliveries")).to_have_attribute("aria-selected", "true")
+        deliveries = page.locator("#delivery-rows")
+        expect(deliveries).to_contain_text("1.24 秒")
+        expect(deliveries).not_to_contain_text(key)
+        assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+        assert deliveries.locator("tr").first.evaluate("row => getComputedStyle(row).display") == "grid"
+        expect(page.locator("#failed-total")).to_have_class("bad-ink")
+        expect(page.locator("#issues")).to_have_text("1")
+        page.locator("#delivery-filter").select_option("failed")
+        expect(deliveries.locator("tr")).to_have_count(2)
+        page.locator("#delivery-search").fill("权限")
+        expect(deliveries.locator("tr")).to_have_count(1)
+        expect(deliveries).to_contain_text("死信")
+        expect(deliveries).to_contain_text("投递被拒绝")
+        page.locator("#tab-deliveries").press("ArrowRight")
+        page.locator("#log-level").select_option("warning")
+        expect(page.locator("#log-rows li")).to_have_count(3)
+        page.locator("#log-search").fill("ERROR")
+        page.locator("#copy-logs").click()
+        copied = page.evaluate("window.copied")
+        assert "ERROR" in copied and "dispatcher" in copied and "WARN" not in copied and key not in copied
+        assert "monospace" in page.locator("#log-rows").evaluate("el => getComputedStyle(el).fontFamily")
+        page.locator("#tab-sessions").click()
+        expect(page.locator("#applied")).to_be_visible()
+        page.locator("#tab-alerts").click()
+        expect(page.locator("#alert-rows")).to_contain_text("投递失败")
+        assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+        snapshot["alerts"] = {"total": 0, "items": []}
+        snapshot["overview"]["failed_today"] = 0
+        snapshot["doctor"]["paths"]["logs"]["readable"] = False
+        page.locator("#refresh").click()
+        expect(page.locator("#issues")).to_have_text("!")
+        expect(page.locator("#health")).to_contain_text("需检查")
+        snapshot["doctor"]["paths"]["logs"]["readable"] = True
+        page.locator("#refresh").click()
+        expect(page.locator("#issues")).to_be_hidden()
+        expect(page.locator("#health")).to_contain_text("环境正常")
+        expect(page.locator("#failed-total")).not_to_have_class("bad-ink")
+        expect(page.locator("#alert-total")).not_to_have_class("bad-ink")
+
+
+def test_advanced_preserves_other_file_drafts(tmp_path, port, page):
+    seed_rules(tmp_path)
+    with serve(tmp_path, port) as (url, _):
+        page.goto(url + "/#advanced")
+        expect(page.locator("#maintenance")).not_to_have_attribute("open", "")
+        page.set_viewport_size({"width": 390, "height": 844})
+        expect(field(page, "env.FEISHU_MEMORY_LIMIT_BYTES")).to_be_hidden()
+        assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+        expect(field(page, "webhooks.0.webhook_url")).to_have_value("")
+        field(page, "env.ADMIN_FEISHU_WEBHOOK_URL").fill("https://example.invalid/alerts")
+        page.get_by_role("button", name="添加Webhook 绑定").click()
+        field(page, "webhooks.1.target_id").fill("news")
+        field(page, "webhooks.1.webhook_url").fill("https://example.invalid/news")
+        with page.expect_request("**/api/config/deployment") as request:
+            page.get_by_role("button", name="保存部署配置").click()
+        assert request.value.post_data_json["data"]["webhooks"][1]["target_id"] == "news"
+        expect(page.locator("#config-toast")).to_contain_text("配置已保存")
+        expect(field(page, "env.ADMIN_FEISHU_WEBHOOK_URL")).to_have_value("https://example.invalid/alerts")
+        expect(page.get_by_role("button", name="保存环境配置")).to_be_enabled()
+        expect(page.get_by_role("button", name="保存部署配置")).to_be_disabled()
+        assert "ADMIN_FEISHU_WEBHOOK_URL" not in (tmp_path / ".env").read_text(encoding="utf-8")
+        page.locator("#maintenance > summary").click()
+        expect(field(page, "env.FEISHU_MEMORY_LIMIT_BYTES")).to_be_visible()
+        assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
