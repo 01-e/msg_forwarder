@@ -37,6 +37,7 @@ from fwd.ports.sender_adapter import (
     SendOutcomeUnknown,
     SendRejected,
     SendRetryable,
+    send_error_summary,
 )
 
 if TYPE_CHECKING:
@@ -70,6 +71,14 @@ _CAPS = SenderCapabilities(
 
 class WebDenied(Exception):
     """Definitive refusal, wrong identity or invalid configuration."""
+
+
+class DraftDenied(WebDenied):
+    """A local pre-publication check failed. Only fixed codes may leave the adapter."""
+
+    def __init__(self, code: str, detail: str = "") -> None:
+        self.code = code
+        super().__init__(detail or code.replace("_", " "))
 
 
 class LoginRequired(Exception):
@@ -243,6 +252,11 @@ class BrowserSession(Protocol):
     async def close(self) -> bool:
         """Release owned resources and return whether the original root exited."""
         ...
+
+
+@runtime_checkable
+class _SenderPageRecovery(Protocol):
+    async def discard_sender_page(self) -> None: ...
 
 
 @runtime_checkable
@@ -669,6 +683,8 @@ class _Operation:
     account: _Account
     possible: bool = False
     stage: str = "preflight"
+    step: str = ""
+    leased_session: BrowserSession | None = None
 
 
 class FeishuRealAccountSender:
@@ -857,6 +873,23 @@ class FeishuRealAccountSender:
         if await session.conversation() != chat:
             raise WebDenied()
 
+    async def _discard_failed_page(self, op: _Operation) -> None:
+        session = op.leased_session
+        if not (
+            isinstance(session, _PersistentBrowser)
+            and session.shared_tab is not None
+            and isinstance(session, _SenderPageRecovery)
+            and (op.step.startswith("recall_") or op.stage == "publication")
+        ):
+            return
+        try:
+            # Still inside the account lock and the sender's navigation lease.
+            async with asyncio.timeout(2):
+                await session.discard_sender_page()
+        except Exception as exc:
+            _LOG.warning("Feishu sender page cleanup failed", step=op.step,
+                         error_type=type(exc).__name__)
+
     async def _operation(
         self,
         target: ForwardTarget,
@@ -881,15 +914,23 @@ class FeishuRealAccountSender:
                     if self._closed or account.isolated:
                         raise WebDenied()
                     result = await action(op)
+            except asyncio.CancelledError:
+                await self._discard_failed_page(op)
+                raise
             except Exception as exc:
+                await self._discard_failed_page(op)
                 if op.possible:
                     failure: Exception = (
                         MutationOutcomeUnknown if mutation else SendOutcomeUnknown
                     )(op.stage + ": unconfirmed")
                 elif isinstance(exc, WebDenied):
-                    failure = (MutationRejected if mutation else SendRejected)(
-                        op.stage + ": rejected"
-                    )
+                    if not mutation and isinstance(exc, DraftDenied):
+                        failure = SendRejected("draft: " + exc.code)
+                        _LOG.warning("Feishu draft rejected", reason=send_error_summary(failure))
+                    else:
+                        failure = (MutationRejected if mutation else SendRejected)(
+                            op.stage + ": rejected"
+                        )
                 elif mutation:
                     failure = MutationOutcomeUnknown(op.stage + ": unavailable")
                 elif isinstance(exc, LoginRequired):
@@ -900,10 +941,13 @@ class FeishuRealAccountSender:
                     failure = SendRetryable(op.stage + ": unavailable")
                 if mutation:
                     _LOG.warning(
-                        "Feishu Web mutation unavailable", stage=op.stage,
+                        "Feishu Web mutation unavailable", stage=op.stage, step=op.step,
                         outcome="rejected" if isinstance(failure, MutationRejected) else "unconfirmed",
                         error_type=type(exc).__name__,
                     )
+                elif op.stage == "publication":
+                    _LOG.warning("Feishu publication unconfirmed", step=op.step,
+                                 error_type=type(exc).__name__)
             else:
                 if account.session is not None:
                     await self._maintain(account, max(0, deadline - self._clock()))
@@ -936,6 +980,7 @@ class FeishuRealAccountSender:
         op.stage = "navigation"
         self._ui.trust(dest.url)
         session = await self._open(op.account)
+        op.leased_session = session
         await self._sample(op.account)
         if isinstance(session, _ConversationNavigator):
             await session.open_conversation(dest)
@@ -943,6 +988,50 @@ class FeishuRealAccountSender:
             await session.navigate(dest.url)
         await self._verify(session, op.account, dest.conversation_id)
         return session
+
+    async def _prepare_send(
+        self, op: _Operation, dest: ConversationTarget, session: BrowserSession, bubble: Bubble,
+    ) -> tuple[BrowserSession, str]:
+        rebuilt = False
+        while True:
+            op.stage = "draft"
+            try:
+                await self._verify(session, op.account, dest.conversation_id)
+                await session.prepare(bubble)
+                ticket = await session.ticket()
+                await self._verify(session, op.account, dest.conversation_id)
+                return session, ticket
+            except (Exception, asyncio.CancelledError) as exc:
+                if isinstance(session, _DraftRecovery):
+                    with suppress(Exception):
+                        async with asyncio.timeout(3):
+                            await session.abort_draft()
+                if isinstance(exc, WebDenied) and not isinstance(exc, DraftDenied):
+                    raise DraftDenied("identity_changed") from None
+                if (
+                    rebuilt or op.possible or not isinstance(exc, DraftDenied)
+                    or exc.code not in {
+                        "editor_not_ready", "placeholder_missing", "send_button_disabled",
+                        "existing_draft", "upload_modal_present",
+                    }
+                    or not isinstance(session, _PersistentBrowser) or session.shared_tab is None
+                    or not isinstance(session, _SenderPageRecovery)
+                ):
+                    raise
+                rebuilt = True
+                tenant = _origin(session.page.url)
+                _LOG.warning("Feishu rebuilding sender before publication", reason=exc.code)
+                async with asyncio.timeout(2):
+                    await session.discard_sender_page()
+                await self._release(op.account)
+                # Keep the account lock. Reacquire a page through the pool and
+                # verify the original destination before staging anything again.
+                try:
+                    session = await self._visit(op, dest)
+                    if not isinstance(session, _PersistentBrowser) or _origin(session.page.url) != tenant:
+                        raise WebDenied()
+                except WebDenied:
+                    raise DraftDenied("identity_changed") from None
 
     async def send(self, target: ForwardTarget, message: SourceMessage) -> str:
         async def receipt(op: _Operation) -> str:
@@ -962,23 +1051,12 @@ class FeishuRealAccountSender:
             for bubble in bubbles:
                 if ids:
                     await self._sleep(self._interval)
-                op.stage = "draft"
-                await self._verify(session, op.account, dest.conversation_id)
-                try:
-                    await session.prepare(bubble)
-                    ticket = await session.ticket()
-                    await self._verify(session, op.account, dest.conversation_id)
-                except (Exception, asyncio.CancelledError):
-                    # A cancelled ticket or final identity check can leave an
-                    # autosaved draft. Never run this after entering publication.
-                    if isinstance(session, _DraftRecovery):
-                        with suppress(Exception):
-                            async with asyncio.timeout(3):
-                                await session.abort_draft()
-                    raise
+                session, ticket = await self._prepare_send(op, dest, session, bubble)
                 op.stage = "publication"
                 op.possible = True
+                op.step = "publish_click"
                 await session.publish(bubble)
+                op.step = "publish_confirm"
                 mid = await session.confirm(
                     ticket, op.account.profile.expected_account_id, dest.conversation_id
                 )
@@ -1045,25 +1123,34 @@ class FeishuRealAccountSender:
     async def recall(self, target: ForwardTarget, downstream_msg_id: str) -> None:
         async def withdraw(op: _Operation) -> None:
             op.stage = "recall receipt"
+            op.step = "recall_receipt"
             dest, receipt = self._history(target, downstream_msg_id)
+            op.step = "recall_navigation"
             session = await self._visit(op, dest)
             op.stage = "recall"
             rejected = False
             for mid in receipt.ids:
+                op.step = "recall_verify"
                 await self._verify(session, op.account, dest.conversation_id)
+                op.step = "recall_probe"
                 if await session.is_recalled(mid):
                     continue
                 try:
+                    op.step = "recall_menu"
                     await session.prepare_recall(mid)
                 except WebDenied:
                     rejected = True
                     continue
+                op.step = "recall_recheck"
                 await self._verify(session, op.account, dest.conversation_id)
                 op.possible = True
+                op.step = "recall_click"
                 await session.recall(mid)
+                op.step = "recall_confirm"
                 await session.confirm_recall(mid)
                 op.possible = False
             if rejected:
+                op.step = "recall_menu_denied"
                 raise WebDenied()
 
         await self._operation(target, withdraw, mutation=True)

@@ -2646,6 +2646,12 @@ window.addEventListener("hashchange", currentSection);
 currentSection();
 readConfig();
 
+// The server only permits framing by the configured Fleet origin.
+if (window.parent !== window && document.referrer) {
+  document.documentElement.classList.add("embedded");
+  window.parent.postMessage("fwd:ready", new URL(document.referrer).origin);
+}
+
 setInterval(() => {
   if (document.visibilityState !== "visible") return;
   if (configState.model?.mode === "cold") refreshColdGate();

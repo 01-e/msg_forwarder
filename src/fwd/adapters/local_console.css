@@ -379,3 +379,30 @@ button:disabled, .sub-tabs button:disabled, .cold-console button:disabled {
   .rule-tools input { width: 100%; }
   .editor-footer .actions { margin-left: 0; }
 }
+
+/* Keep the console navigation and service health inside the selected workspace. */
+.embedded { --accent: #00745f; --accent-bg: #e6f6f1; }
+.embedded .mast { color: var(--ink); background: white; border-bottom: 1px solid var(--line); }
+.embedded .mast h1 { display: none; }
+.embedded .wrap { width: min(1400px, calc(100% - 48px)); }
+.embedded .mast-row { min-height: 48px; padding: 0; }
+.embedded .mast .tabs { margin: 0; gap: 24px; }
+.embedded .mast .tabs a {
+  padding: 12px 0; color: var(--muted); background: none;
+  border-radius: 0; border-bottom: 3px solid transparent;
+}
+.embedded .mast .tabs a:hover, .embedded .mast .tabs a[aria-current] {
+  color: var(--accent); border-color: currentColor;
+}
+.embedded .mast :focus-visible { outline-color: var(--accent); }
+.embedded #service-state { font-size: 13px; color: var(--muted); }
+.embedded #service-state[data-tone="good"]::before { background: #0e9972; }
+.embedded .cold-heading { margin-top: 22px; }
+.embedded .cold-heading h2 { font-size: 19px; }
+.embedded .primary-btn:enabled:hover { background: #005844; border-color: #005844; }
+@media (max-width: 820px) {
+  .embedded .wrap { width: calc(100% - 28px); }
+  .embedded .mast .tabs { order: 0; width: auto; flex: 1; gap: 10px; }
+  .embedded .mast .tabs a { white-space: nowrap; flex: none; font-size: 13px; }
+  .embedded #service-state { font-size: 12px; gap: 4px; }
+}

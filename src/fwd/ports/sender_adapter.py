@@ -34,6 +34,16 @@ class SendOutcomeUnknown(Exception):
 # These diagnostics are produced by the adapters themselves. Remote response text
 # and third-party exception arguments are never part of a delivery diagnostic.
 _STATUS_STAGES = frozenset({"business_code", "http_status", "token", "upload", "send"})
+_DRAFT_REJECTIONS = {
+    "draft: existing_draft": "目标群存在未发送残留草稿，已跳过发送，请人工检查清空",
+    "draft: editor_not_ready": "目标群编辑器未就绪",
+    "draft: placeholder_missing": "无法确认目标群输入框为空",
+    "draft: upload_modal_present": "目标群存在未关闭的上传窗口",
+    "draft: chat_not_writable": "目标群当前不可发言",
+    "draft: draft_verification_failed": "草稿内容校验失败",
+    "draft: send_button_disabled": "发送按钮不可用",
+    "draft: identity_changed": "账号、租户或目标会话校验失败",
+}
 _SEND_STAGES = _STATUS_STAGES | {
     "account", "connect", "connection_timeout", "destination", "empty_message",
     "invalid_asset", "invalid_payload", "invalid_receipt", "legacy_webhook",
@@ -61,6 +71,8 @@ def send_error_summary(error: SendRetryable | SendRejected | SendAccountOffline 
     """Read only recognized stage names and numeric protocol status codes."""
     if error.args:
         stage = error.args[0]
+        if isinstance(error, SendRejected) and type(stage) is str and stage in _DRAFT_REJECTIONS:
+            return f"{stage} {_DRAFT_REJECTIONS[stage]}"
         if type(stage) is str and stage in _SEND_STAGES:
             if len(error.args) == 2 and stage in _STATUS_STAGES and type(error.args[1]) is int:
                 return f"{stage} ({error.args[1]})"

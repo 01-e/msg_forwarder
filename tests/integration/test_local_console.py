@@ -697,3 +697,39 @@ def test_console_assets_separate_disabled_and_busy_button_states_and_surface_err
     assert 'classList.toggle("is-loading", busy)' in js
     assert "function failConfig(error)" in js
     assert 'configToast(title + "：" + error.message, "error")' in js
+
+
+@pytest.mark.parametrize("host", ["127.0.0.1", "localhost"])
+def test_only_fleet_can_embed_console_home(tmp_path, monkeypatch, host):
+    view = console_view(tmp_path)
+    monkeypatch.delenv("FWD_FLEET_EMBED_PORT", raising=False)
+
+    def policy(parent, path="/", extra="", dest="iframe"):
+        fields = f"Sec-Fetch-Dest: {dest}\r\nReferer: {parent}/\r\n{extra}"
+        headers, _ = http(view, request(path=path, host=f"{host}:8765", extra=fields))
+        assert b"Access-Control-Allow-Origin" not in headers
+        assert b"connect-src 'self'" in headers
+        return headers
+
+    parent = f"http://{host}:8700"
+    headers = policy(parent)
+    assert f"frame-ancestors {parent}\r\n".encode() in headers
+    assert b"X-Frame-Options" not in headers
+    for blocked in [
+        policy("http://example.invalid:8700"),
+        policy(parent + ".example.invalid"),
+        policy(parent, "/console.js"),
+        policy(parent, "/api/snapshot"),
+        policy(parent, dest="document"),
+        policy(parent, extra=f"Referer: {parent}/\r\n"),
+        policy(parent, extra="Sec-Fetch-Site: cross-site\r\n"),
+    ]:
+        assert b"frame-ancestors 'none'" in blocked
+        assert b"X-Frame-Options: DENY" in blocked
+    monkeypatch.setenv("FWD_FLEET_EMBED_PORT", "8888")
+    assert b"frame-ancestors 'none'" in policy(parent)
+    custom = f"http://{host}:8888"
+    assert f"frame-ancestors {custom}".encode() in policy(custom)
+    for port in ("", "*", "0", "65536", "8700; frame-src *"):
+        monkeypatch.setenv("FWD_FLEET_EMBED_PORT", port)
+        assert b"frame-ancestors 'none'" in policy(parent)

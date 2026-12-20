@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+import re
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
@@ -36,6 +37,19 @@ _LOG = logging.getLogger(__name__)
 _QUEUED = {DeliveryStatus.PENDING, DeliveryStatus.RETRY_WAIT}
 _DELIVERED = {DeliveryStatus.SUCCESS, DeliveryStatus.DEGRADED}
 _WITHDRAWING = "\n[mutation: withdrawal requested]"
+_RECALL_BACKOFF_MS = (5_000, 10_000, 20_000)
+# Extend the existing withdrawal marker rather than consuming the original
+# delivery's retry count. A legacy marker has no recorded failures.
+_RECALL_RETRY = re.compile(r"\n\[recall retry: (\d{1,19}) (\d{1,2}) (\d{1,19})\]\Z")
+
+
+def _withdrawal_state(delivery: DeliveryTask, sync: TargetSync) -> tuple[str, int, int]:
+    reason = delivery.error_reason.removesuffix(_WITHDRAWING)
+    if reason != delivery.error_reason and (saved := _RECALL_RETRY.search(reason)):
+        reason = reason[:saved.start()]
+        if int(saved[1]) == sync.revision:
+            return reason, int(saved[2]), int(saved[3])
+    return reason, 0, 0
 
 
 @dataclass(frozen=True)
@@ -371,6 +385,9 @@ class MutationService:
             sender_type=delivery.sender_type,
             sender_account_id=delivery.sender_account_id,
         )
+        reason, failures, due = _withdrawal_state(delivery, sync)
+        if due and self._now() < due:
+            return
         sender = self._sender(original)
         receipt = delivery.downstream_msg_id
         if (
@@ -399,37 +416,52 @@ class MutationService:
                 marked = replace(delivery, error_reason=delivery.error_reason + _WITHDRAWING)
                 await _update_task(repo, delivery, marked)
                 delivery = marked
+        unknown = False
         failed = not (receipt and sender.capabilities.supports_recall)
         if receipt and sender.capabilities.supports_recall:
             try:
+                # The real-account adapter verifies each signed bubble against
+                # the original account/chat and skips existing tombstones.
                 await sender.recall(original, receipt)
             except MutationRejected:
                 failed = True
             except (MutationOutcomeUnknown, OSError):
-                return
+                unknown = True
         async with self._store.transaction() as repo:
             if await repo.get_target_sync(sync.msg_uid, sync.sender_type, sync.target_id) != sync:
                 return
             now = self._now()
-            reason = delivery.error_reason.removesuffix(_WITHDRAWING)
-            if failed:
-                reason = (reason + "\n同步撤回失败").strip()
-            await _update_task(repo, delivery, replace(delivery, error_reason=reason, updated_at_ms=now))
-            history = await repo.tasks_for_message(sync.msg_uid)
-            sync, match = await _current_match(repo, sync, self._identify_destination, history)
-            await self._replace_delivery(
-                repo, sync, match, history, delivery.task_id if failed else None, replacement=True,
-            )
-            if not failed:
+            if unknown and failures < len(_RECALL_BACKOFF_MS):
+                due = now + _RECALL_BACKOFF_MS[failures]
+                marker = f"\n[recall retry: {sync.revision} {failures + 1} {due}]"
+                await _update_task(
+                    repo, delivery, replace(delivery, error_reason=reason + marker + _WITHDRAWING)
+                )
                 return
+            failure = "同步撤回失败（结果未确认，已停止重试）" if unknown else "同步撤回失败"
+            if failed or unknown:
+                reason = (reason + "\n" + failure).strip()
+            await _update_task(repo, delivery, replace(delivery, error_reason=reason, updated_at_ms=now))
+            if unknown:
+                # No replacement on an indeterminate withdrawal. Keep the
+                # receipt and commit the terminal state and admin alert together.
+                await _finish(repo, sync, delivery.task_id)
+            else:
+                history = await repo.tasks_for_message(sync.msg_uid)
+                sync, match = await _current_match(repo, sync, self._identify_destination, history)
+                await self._replace_delivery(
+                    repo, sync, match, history, delivery.task_id if failed else None, replacement=True,
+                )
+                if not failed:
+                    return
             event = AlertEvent(
                 category=AlertCategory.RECALL_FAILED,
                 occurred_at_ms=now,
                 customer_id=delivery.customer_id,
-                text=mask_text(f"同步撤回失败 customer_id={delivery.customer_id} task_id={delivery.task_id}"),
+                text=mask_text(f"{failure} customer_id={delivery.customer_id} task_id={delivery.task_id}"),
             )
             event_key = await self._alerts.record(repo, event)
-        _LOG.warning("同步撤回失败 task_id=%s", delivery.task_id)
+        _LOG.warning("%s task_id=%s", failure, delivery.task_id)
         try:
             await self._alerts.after_commit(event_key)
         except Exception as exc:

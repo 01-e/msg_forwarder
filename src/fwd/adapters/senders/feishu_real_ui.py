@@ -19,6 +19,7 @@ from fwd.adapters.feishu_dom import (
     CHAT,
     DRAFT,
     EDITOR,
+    GENERIC_ORIGINS,
     LOGIN,
     ROWS,
     SCROLLER,
@@ -40,6 +41,7 @@ from fwd.adapters.senders.feishu_real_acct import (
     BrowserSessionFactory,
     Bubble,
     ConversationTarget,
+    DraftDenied,
     LoginRequired,
     WebDenied,
     _PersistentBrowser,
@@ -49,7 +51,7 @@ from fwd.adapters.senders.feishu_real_acct import (
 from fwd.adapters.sources.feishu_web_source import FeishuBrowserTab
 
 if TYPE_CHECKING:
-    from playwright.async_api import JSHandle, Locator
+    from playwright.async_api import JSHandle, Locator, Page
 
 _LOG = structlog.get_logger(__name__)
 _POST = ".lark__editor-container--post"
@@ -63,6 +65,9 @@ _REEDIT = ".lark__editor--reedit"
 _MENU = ".message-menu-item[role='menuitem']"
 _DRAFT_CONTROL_S = 5.0
 _IMAGE_PREVIEW_S = 8.0
+_RECALL_MENU_S = 4.0
+_RECALL_CLICK_S = 3.0
+_RECALL_CONFIRM_S = 5.0
 _INLINE_CAPTION = r"""editor => {
     const lines = [...editor.querySelectorAll(":scope > .ace-line")];
     const image = lines.findIndex(line => line.querySelector("img"));
@@ -262,21 +267,43 @@ class PlaywrightFeishuSession(_PersistentBrowser):
         super().__init__(profile, shared_tab=shared_tab)
         self.ui = ui
         self._chat = ""
+        self._tenant = ""
         self._draft: _Draft | None = None
         self._unsubmitted: dict[str, bytes] = {}
         self._confirmation: _Confirmation | None = None
         self._recall_control: tuple[str, Locator] | None = None
         self._confirmation_ms = confirmation_ms
+        self._discarded: Page | None = None
+
+    async def discard_sender_page(self) -> None:
+        # The pool replaces a closed page at the next lease. Never close the
+        # shared context, or carry a JSHandle into a different document.
+        self._discarded = self.page
+        self._draft = None
+        self._confirmation = None
+        self._recall_control = None
+        self._chat = ""
+        if not self.page.is_closed():
+            await self.page.close()
 
     async def navigate(self, url: str) -> None:
         self.ui.trust(url)
+        if self.page is self._discarded:
+            # Closing may itself time out. Do not reuse an unverified page.
+            await self.discard_sender_page()
+            raise RuntimeError("Sender page retired")
+        self._discarded = None
         self._chat = ""
+        self._tenant = ""
         self._draft = None
         self._recall_control = None
         await self._discard_confirmation()
         if self.page.url != url:
             await self.page.goto(url, wait_until="domcontentloaded")
         await self._check_location()
+        self._tenant = feishu_origin(self.page.url)
+        if feishu_origin(url) not in GENERIC_ORIGINS and feishu_origin(url) != self._tenant:
+            raise DraftDenied("identity_changed")
 
     async def _check_location(self) -> None:
         try:
@@ -286,6 +313,8 @@ class PlaywrightFeishuSession(_PersistentBrowser):
         if await self.page.locator(LOGIN).is_visible():
             raise LoginRequired()
         self.ui.trust(self.page.url)
+        if self._tenant and feishu_origin(self.page.url) != self._tenant:
+            raise DraftDenied("identity_changed")
 
     def _root(self) -> Locator:
         return (
@@ -321,9 +350,10 @@ class PlaywrightFeishuSession(_PersistentBrowser):
             not native_id(self._chat)
             or info["chat"] != self._chat
             or info["account"] != self.profile.expected_account_id
-            or not info["scroll"]
         ):
-            raise WebDenied()
+            raise DraftDenied("identity_changed")
+        if not info["scroll"]:
+            raise DraftDenied("editor_not_ready")
         if not info["online"]:
             raise RuntimeError("Feishu is disconnected")
         return self._chat
@@ -344,7 +374,7 @@ class PlaywrightFeishuSession(_PersistentBrowser):
 
     async def _set_text(self, editor: Locator, value: str, *, clear: bool) -> None:
         if await editor.count() != 1 or not await editor.is_editable():
-            raise WebDenied()
+            raise DraftDenied("editor_not_ready")
         if clear:
             await editor.press("Control+a")
             await editor.press("Backspace")
@@ -361,7 +391,7 @@ class PlaywrightFeishuSession(_PersistentBrowser):
         )
         # Slate can leave trailing newlines after its zero-width placeholders are removed.
         if _normalize_newlines(actual).rstrip("\n") != expected.rstrip("\n"):
-            raise WebDenied("draft verification failed")
+            raise DraftDenied("draft_verification_failed")
 
     async def _upload(self, opener: Locator, bubble: Bubble) -> None:
         await self._bound()
@@ -400,7 +430,7 @@ class PlaywrightFeishuSession(_PersistentBrowser):
         await self._upload(opener, bubble)
         await self._wait_images(draft, len(bubble.files))
         if expected and await draft.evaluate(_INLINE_CAPTION) != expected:
-            raise WebDenied("mixed draft verification failed")
+            raise DraftDenied("draft_verification_failed", "mixed draft verification failed")
 
     @staticmethod
     def _fingerprint(text: str) -> bytes:
@@ -429,15 +459,78 @@ class PlaywrightFeishuSession(_PersistentBrowser):
         self._unsubmitted.pop(chat, None)
         self._draft = None
 
+    @staticmethod
+    async def _occupied(draft: Locator) -> bool:
+        return bool(await draft.evaluate(
+            r"""(el, placeholder) => {
+                const copy = el.cloneNode(true);
+                copy.querySelectorAll(placeholder).forEach(node => node.remove());
+                return !!copy.querySelector("img") ||
+                    !!copy.textContent.replace(/[\u200b-\u200d\u2060\ufeff\n\r]/g, "");
+            }""", _PLACEHOLDER,
+        ))
+
+    async def _dismiss_upload(self, modal: Locator) -> None:
+        if await modal.count() != 1:
+            raise DraftDenied("upload_modal_present")
+        await self.page.keyboard.press("Escape")
+        try:
+            await modal.wait_for(state="hidden", timeout=350)
+        except PlaywrightTimeoutError:
+            await self._bound()
+            if not await modal.count():
+                return
+            cancel = modal.locator(".ud__modal__footer__btns").get_by_role(
+                "button", name=re.compile(r"^(取消|Cancel)$", re.IGNORECASE)
+            )
+            if not await cancel.count():
+                cancel = modal.locator(".ud__modal__close")
+            await cancel.click(timeout=800)
+            await modal.wait_for(state="hidden", timeout=800)
+
+    async def _reset_composer(self, draft: Locator, modal: Locator) -> None:
+        """Empty only the verified destination's normal composer before a new send."""
+        reason = "editor_not_ready"
+        try:
+            async with timeout(4):
+                await self._bound()
+                had_upload = bool(await modal.count())
+                if had_upload:
+                    reason = "upload_modal_present"
+                    await self._dismiss_upload(modal)
+                    await self._bound()
+                if await draft.count() != 1 or not await draft.is_editable():
+                    raise DraftDenied("editor_not_ready")
+                occupied = await self._occupied(draft)
+                if occupied:
+                    reason = "existing_draft"
+                    await draft.focus()
+                    await self._bound()
+                    await draft.press("Control+a")
+                    await draft.press("Backspace")
+                if occupied or had_upload:
+                    await draft.locator(_PLACEHOLDER).wait_for(state="attached", timeout=1000)
+                if await modal.count():
+                    raise DraftDenied("upload_modal_present")
+                if await draft.locator(_PLACEHOLDER).count() != 1:
+                    raise DraftDenied("placeholder_missing")
+                if occupied or had_upload:
+                    await self._bound()
+                    if await self._occupied(draft):
+                        raise DraftDenied("existing_draft")
+                    _LOG.warning("auto_cleared_residual_draft", upload=had_upload, draft=occupied)
+        except (PlaywrightError, TimeoutError):
+            raise DraftDenied(reason) from None
+
     async def prepare(self, bubble: Bubble) -> None:
         conversation = await self._bound()
         if not (await inspect_chat(self.page))["chatable"]:
-            raise WebDenied()
+            raise DraftDenied("chat_not_writable")
         await self._discard_confirmation()
         self._draft = None
         text = _publication_text(bubble.text)
         if not text and not bubble.files:
-            raise WebDenied("empty message after removing leading line breaks")
+            raise DraftDenied("draft_verification_failed", "empty message after removing leading line breaks")
         async with _draft_step("locating the active message list"):
             await (
                 self._root()
@@ -447,16 +540,8 @@ class PlaywrightFeishuSession(_PersistentBrowser):
         editor = self._root().locator(EDITOR)
         draft = editor.locator(DRAFT)
         upload_modal = self.page.locator(_UPLOAD_MODAL).filter(visible=True)
-        # A previous navigation may have interrupted cleanup. A new session
-        # cannot establish ownership and must leave any existing draft intact.
-        await self.abort_draft()
-        if (
-            await draft.count() != 1
-            or await draft.locator(_PLACEHOLDER).count() != 1
-            or await draft.locator("img").count() != 0
-            or await upload_modal.count()
-        ):
-            raise WebDenied("existing draft")
+        self._unsubmitted.pop(conversation, None)
+        await self._reset_composer(draft, upload_modal)
         use_post = bool(bubble.files and (text or len(bubble.files) > 1))
         standalone_upload = bool(bubble.files) and not use_post
         if use_post and not await self._root().locator(EDITOR + _POST).count():
@@ -502,12 +587,20 @@ class PlaywrightFeishuSession(_PersistentBrowser):
                 button = upload_modal.locator(".ud__modal__footer__btns").get_by_role(
                     "button", name=re.compile(r"^(发送|Send)$", re.IGNORECASE)
                 )
-            async with _draft_step("locating the submit control"):
-                await button.wait_for()
+            try:
+                async with _draft_step("locating the submit control"):
+                    await button.wait_for()
+            except PlaywrightTimeoutError:
+                if standalone_upload:
+                    raise
+                raise DraftDenied("send_button_disabled") from None
             if await button.count() != 1 or not await button.is_enabled():
-                raise WebDenied()
+                raise DraftDenied("send_button_disabled")
         except (Exception, CancelledError) as exc:
-            if text and not bubble.files and not isinstance(exc, WebDenied):
+            if text and not bubble.files and (
+                not isinstance(exc, WebDenied)
+                or isinstance(exc, DraftDenied) and exc.code == "send_button_disabled"
+            ):
                 # Timeout or navigation can replace the editor. A locator may
                 # now point at a different draft, so only clear an exact match.
                 with suppress(Exception, CancelledError):
@@ -543,12 +636,12 @@ class PlaywrightFeishuSession(_PersistentBrowser):
     async def ticket(self) -> str:
         await self._bound()
         if self._draft is None or self._confirmation is not None:
-            raise WebDenied()
+            raise DraftDenied("editor_not_ready")
         draft = self._draft
         if draft.image_scope is not None:
             await self._wait_images(draft.image_scope, len(draft.bubble.files))
         if not await draft.button.is_enabled():
-            raise WebDenied()
+            raise DraftDenied("send_button_disabled")
         prior = draft.prior
         token = secrets.token_hex(24)
         handle = await draft.button.evaluate_handle(
@@ -574,7 +667,7 @@ class PlaywrightFeishuSession(_PersistentBrowser):
             or (self._draft.prior is not None) != edit
         ):
             raise WebDenied()
-        await self._draft.button.click()
+        await self._draft.button.click(timeout=_DRAFT_CONTROL_S * 1000)
 
     async def publish(self, bubble: Bubble) -> None:
         if self._draft is None or self._draft.bubble != bubble:
@@ -744,42 +837,61 @@ class PlaywrightFeishuSession(_PersistentBrowser):
         _, info = await self._row(mid)
         return info["recall"]
 
+    @asynccontextmanager
+    async def _recall_step(self, seconds: float) -> AsyncIterator[None]:
+        try:
+            async with timeout(seconds):
+                yield
+        except (Exception, CancelledError):
+            self._recall_control = None
+            # Only dismiss a visible message menu on this sender page. Never
+            # accept an unfamiliar dialog or change the contents of a draft.
+            with suppress(PlaywrightError, TimeoutError):
+                async with timeout(0.5):
+                    if await self.page.locator(_MENU).filter(visible=True).count():
+                        await self.page.keyboard.press("Escape")
+            raise
+
     async def prepare_recall(self, mid: str) -> None:
         self._recall_control = None
-        row, info = await self._row(mid)
-        if info["recall"] or info["editing"]:
-            raise WebDenied()
-        self._recall_control = mid, await self._menu(row, "recall")
+        async with self._recall_step(_RECALL_MENU_S):
+            row, info = await self._row(mid)
+            if info["recall"] or info["editing"]:
+                raise WebDenied()
+            self._recall_control = mid, await self._menu(row, "recall")
 
     async def recall(self, mid: str) -> None:
         prepared, self._recall_control = self._recall_control, None
-        _, info = await self._row(mid)
-        if info["recall"]:
-            return
-        if prepared is None or prepared[0] != mid or not await prepared[1].is_visible():
-            raise RuntimeError("Prepared recall menu no longer available")
-        await prepared[1].click()
+        async with self._recall_step(_RECALL_CLICK_S):
+            _, info = await self._row(mid)
+            if info["recall"]:
+                await self.page.keyboard.press("Escape")
+                return
+            if prepared is None or prepared[0] != mid or not await prepared[1].is_visible():
+                raise RuntimeError("Prepared recall menu no longer available")
+            await prepared[1].click()
 
     async def confirm_recall(self, mid: str) -> None:
-        await self._bound()
-        handle = await self.page.wait_for_function(
-            script(
-                "p",
-                """
-                const e = evidence();
-                const records = e.chat === p.chat && e.account === p.account
-                    ? readRows(p.chat).filter(({info}) => info.id === p.mid &&
-                        info.author === p.account && info.committed && info.recall) : [];
-                return records.length === 1;
-                """,
-            ),
-            arg={
-                "mid": mid,
-                "chat": self._chat,
-                "account": self.profile.expected_account_id,
-            },
-        )
-        await handle.dispose()
+        async with self._recall_step(_RECALL_CONFIRM_S):
+            await self._bound()
+            handle = await self.page.wait_for_function(
+                script(
+                    "p",
+                    """
+                    const e = evidence();
+                    const records = e.chat === p.chat && e.account === p.account
+                        ? readRows(p.chat).filter(({info}) => info.id === p.mid &&
+                            info.author === p.account && info.committed && info.recall) : [];
+                    return records.length === 1;
+                    """,
+                ),
+                arg={
+                    "mid": mid,
+                    "chat": self._chat,
+                    "account": self.profile.expected_account_id,
+                },
+            )
+            await handle.dispose()
 
     async def close(self) -> bool:
         try:

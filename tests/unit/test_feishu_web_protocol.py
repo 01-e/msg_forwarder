@@ -23,6 +23,7 @@ from structlog.testing import capture_logs
 
 from fwd.adapters.feishu_dom import EDITOR, LOGIN, SCROLLER, TRIGGER
 from fwd.adapters.media.media_manager import MediaManager
+from fwd.adapters.senders import feishu_real_ui
 from fwd.adapters.senders.feishu_real_acct import (
     AccountProfile,
     Bubble,
@@ -57,7 +58,12 @@ from fwd.domain.models import (
     SourceMessage,
     SourceType,
 )
-from fwd.ports.sender_adapter import SendOutcomeUnknown, SendRejected, SendRetryable
+from fwd.ports.sender_adapter import (
+    MutationOutcomeUnknown,
+    SendOutcomeUnknown,
+    SendRejected,
+    SendRetryable,
+)
 
 pytestmark = pytest.mark.asyncio(loop_scope="module")
 
@@ -912,11 +918,11 @@ async def test_native_send_requires_correlated_replacement(site, tmp_path, mode)
                     await sender.send(TARGET, replace(payload, raw_text="Unsubmitted"))
                 session.ticket = original
                 if mode == "operator":
-                    with pytest.raises(SendRejected, match="draft"):
-                        await sender.send(TARGET, payload)
+                    # Aborting the failed attempt still preserves unrelated input.
+                    # Only preparing the next delivery may reset the composer.
                     assert await draft.inner_text() == "Manual draft"
-                    return
-                assert await draft.inner_text() == ""
+                else:
+                    assert await draft.inner_text() == ""
             next_receipt = await sender.send(TARGET, replace(payload, raw_text="Next message"))
             assert _decode(KEY, TARGET, next_receipt).ids == [mid(3 if mode == "assistant" else 2)]
         elif mode != "correlated":
@@ -1774,7 +1780,7 @@ async def test_sidebar_preview_reads_virtual_groups_users_and_assistant_without_
     assert await page.evaluate("window.clicks") == 1
 
 
-async def test_autosaved_draft_after_navigation_recovers_only_in_own_chat(site, tmp_path):
+async def test_autosaved_draft_resets_in_each_verified_destination(site, tmp_path):
     page, _ = site
     session = PlaywrightFeishuSession(profile(tmp_path), ui())
     session.page = page
@@ -1782,14 +1788,71 @@ async def test_autosaved_draft_after_navigation_recovers_only_in_own_chat(site, 
     await session.open_conversation(target)
     await session.prepare(Bubble("Unsubmitted", ()))
     await session.open_conversation(ConversationTarget(url=HOME, conversation_id=OTHER_GROUP))
-    with pytest.raises(WebDenied, match="existing draft"):
+    with capture_logs() as logs:
         await session.prepare(Bubble("Another chat", ()))
+    assert [entry["event"] for entry in logs] == ["auto_cleared_residual_draft"]
+    assert await page.locator(".chatEditor [contenteditable=true]").inner_text() == "Another chat"
     await session.open_conversation(target)
     await session.prepare(Bubble("Next message", ()))
     assert await page.locator(".chatEditor [contenteditable=true]").inner_text() == "Next message"
 
 
-async def test_shared_sender_recovers_source_document_and_forwards_three_messages(site, tmp_path, monkeypatch):
+@pytest.mark.parametrize("residual", ["text", "image", "mixed", "escape", "cancel"])
+async def test_restarted_sender_clears_residual_before_first_publication(site, tmp_path, residual):
+    page, png = site
+    dest = ConversationTarget(url=HOME, conversation_id=GROUP)
+    previous = PlaywrightFeishuSession(profile(tmp_path), ui())
+    previous.page = page
+    await previous.open_conversation(dest)
+    files = ({"name": "sample.png", "mimeType": "image/png", "buffer": png},)
+    await previous.prepare(Bubble(
+        "private-canary" if residual in {"text", "mixed"} else "",
+        () if residual == "text" else files,
+    ))
+    draft = page.locator(EDITOR).locator(feishu_real_ui.DRAFT)
+    modal = page.locator(feishu_real_ui._UPLOAD_MODAL)
+    if residual in {"escape", "cancel", "image"}:
+        assert await modal.is_visible()
+        if residual == "image":
+            await modal.evaluate("""el => {
+                const draft = document.querySelector(".chatEditor [contenteditable=true]");
+                draft.replaceChildren(el.querySelector("img"));
+                el.remove();
+            }""")
+        elif residual == "escape":
+            await modal.evaluate("""el => document.addEventListener("keydown", event => {
+                if (event.key === "Escape") el.remove();
+            }, {once: true})""")
+        else:
+            await modal.get_by_role("button", name="取消").evaluate(
+                "el => el.onclick = () => el.closest('.file-upload-reconfirm-modal').remove()"
+            )
+            await draft.evaluate("el => el.textContent = 'private-canary'")
+    if residual in {"image", "mixed"}:
+        assert await draft.locator("img").count() == 1
+
+    # A fresh process has no fingerprint or handle for the restored composer.
+    session = PlaywrightFeishuSession(profile(tmp_path), ui())
+    session.page = page
+    await session.open_conversation(dest)
+    assert not session._unsubmitted
+    bubble = Bubble("Only the new message", ())
+    with capture_logs() as logs:
+        await session.prepare(bubble)
+        assert not await modal.count() and not await draft.locator("img").count()
+        assert await draft.inner_text() == bubble.text
+        ticket = await session.ticket()
+        await session.publish(bubble)
+        assert await session.confirm(ticket, ME, GROUP) == mid(1)
+    assert await page.locator(".messageItem-wrapper").count() == 1
+    assert "private-canary" not in repr(logs)
+    assert [(e["event"], e["log_level"]) for e in logs] == [("auto_cleared_residual_draft", "warning")]
+
+
+@pytest.mark.parametrize("intermediate", [False, True])
+async def test_shared_sender_recovers_source_document_and_forwards_three_messages(
+    site, tmp_path, monkeypatch, intermediate,
+):
     page, png = site
     await page.context.add_init_script(
         "document.addEventListener('DOMContentLoaded', () => (" + INSTALL + ")(" + json.dumps(site_arguments(png)) + "));"
@@ -1801,6 +1864,11 @@ async def test_shared_sender_recovers_source_document_and_forwards_three_message
     async def new_page():
         # The first independent sender tab invalidates the source JSHandle.
         target = await page.context.new_page()
+        if intermediate:
+            await page.add_init_script("""
+                history.replaceState(null, "", "/intermediate");
+                setTimeout(() => history.replaceState(null, "", "/next/messenger/"), 600);
+            """)
         await page.reload()
         await page.evaluate('''author => {
             fixture.insert(6, 1, {author, text:"first"});
@@ -1859,3 +1927,381 @@ async def test_shared_sender_recovers_source_document_and_forwards_three_message
     finally:
         await source.stop()
         await sender.close()
+
+
+@pytest.mark.parametrize("step", ["menu", "click", "confirm"])
+async def test_recall_step_timeout_clears_sender_menu(site, tmp_path, monkeypatch, step):
+    page, _ = site
+    session = PlaywrightFeishuSession(profile(tmp_path), ui())
+    session.page = page
+    await session.open_conversation(ConversationTarget(url=HOME, conversation_id=GROUP))
+    await page.evaluate('''() => {
+        fixture.insert(6, 1);
+        document.addEventListener("contextmenu", () => {
+            const entry = document.querySelector('[data-menu-id$="-RECALL"]');
+            entry.removeAttribute("aria-disabled");
+            entry.onclick = () => {};
+        });
+    }''')
+    name = "_RECALL_" + step.upper() + "_S"
+    monkeypatch.setattr(feishu_real_ui, name, 0.35)
+    if step == "menu":
+        original = session._menu
+
+        async def stall(*args):
+            await original(*args)
+            await asyncio.Future()
+
+        monkeypatch.setattr(session, "_menu", stall)
+        op = session.prepare_recall
+    else:
+        await session.prepare_recall(mid(1))
+        if step == "click":
+            await page.evaluate('''() => {
+                document.querySelector('[data-menu-id$="-RECALL"]').setAttribute("aria-disabled", "true");
+            }''')
+            op = session.recall
+        else:
+            await session.recall(mid(1))
+            op = session.confirm_recall
+    async with asyncio.timeout(2):
+        with pytest.raises(TimeoutError):
+            await op(mid(1))
+    assert session._recall_control is None
+    assert await page.get_by_role("menuitem").count() == 0
+    assert not await session.is_recalled(mid(1))
+
+
+async def test_discard_sender_page_drops_stale_ticket_only(site, tmp_path):
+    source, png = site
+    page = await source.context.new_page()
+    await page.goto(HOME)
+    await page.evaluate(INSTALL, site_arguments(png))
+    session = PlaywrightFeishuSession(profile(tmp_path), ui())
+    session.page = page
+    await session.open_conversation(ConversationTarget(url=HOME, conversation_id=GROUP))
+    await session.prepare(Bubble("unsent", ()))
+    await session.ticket()
+    assert session._confirmation is not None
+    await session.discard_sender_page()
+    assert session._confirmation is session._draft is None
+    assert page.is_closed() and not source.is_closed()
+    assert await source.evaluate("typeof fixture") == "object"
+
+
+@pytest.mark.parametrize("failure", ["recall_menu", "recall_confirm", "publish_confirm"])
+async def test_sender_rebuilds_only_failed_tab(site, tmp_path, monkeypatch, failure):
+    source, png = site
+    account = profile(tmp_path)
+    tabs = []
+
+    async def new_page():
+        page = await source.context.new_page()
+        await page.goto(HOME)
+        await page.evaluate(INSTALL, site_arguments(png))
+        if tabs:
+            # A fresh document can already show the prior recall as committed.
+            await page.evaluate("me => fixture.insert(8, 1, {author:me, recall:true})", ME)
+        tabs.append(page)
+        return page
+
+    context = SimpleNamespace(
+        start=AsyncMock(), page=AsyncMock(return_value=source), new_page=new_page,
+        close=AsyncMock(return_value=True), root_process=AsyncMock(return_value=RootProcess(1, 1)),
+    )
+    pool = feishu_web_source.FeishuBrowserPool(SimpleNamespace(create=lambda _: context))
+    monkeypatch.setattr(feishu_web_source, "_default_pool", pool)
+    owner = pool.attach(account.user_data_dir)
+    generation = await owner.acquire(5)
+    assert await generation.page() is source
+    sender = FeishuRealAccountSender(
+        accounts={TARGET.sender_account_id: account},
+        targets={(TARGET.target_id, TARGET.sender_account_id): ConversationTarget(
+            url=HOME, conversation_id=GROUP,
+        )},
+        ui=ui(), media_root=tmp_path, memory_probe=SimpleNamespace(rss=AsyncMock(return_value=0)),
+    )
+    msg = SourceMessage(
+        msg_uid="first", source_id="sample", source_created_ms=CREATED, ingested_at_ms=CREATED,
+        updated_at_ms=CREATED, raw_text="First", msg_type=MessageType.TEXT,
+    )
+    try:
+        receipt = await sender.send(TARGET, msg)
+        session = sender._accounts[TARGET.sender_account_id].session
+        method = {"recall_menu": "prepare_recall", "recall_confirm": "confirm_recall",
+                  "publish_confirm": "confirm"}[failure]
+        with capture_logs() as logs, monkeypatch.context() as patch:
+            patch.setattr(session, method, AsyncMock(side_effect=TimeoutError("token=private-canary")))
+            if failure == "publish_confirm":
+                with pytest.raises(SendOutcomeUnknown):
+                    await sender.send(TARGET, replace(msg, msg_uid="ambiguous", raw_text="Uncertain"))
+            else:
+                with pytest.raises(MutationOutcomeUnknown):
+                    await sender.recall(TARGET, receipt)
+        assert any(entry.get("step") == failure for entry in logs)
+        assert "private-canary" not in repr(logs)
+        assert tabs[0].is_closed() and not source.is_closed()
+        assert not owner.sending.locked() and not owner.navigation.locked()
+        assert generation.leases == 1 and not generation.retired.done()
+        async with asyncio.timeout(6):
+            next_receipt = await sender.send(TARGET, replace(msg, msg_uid="next", raw_text="Next"))
+        assert _decode(KEY, TARGET, next_receipt).ids == [mid(2)]
+        assert len(tabs) == 2 and not tabs[1].is_closed()
+        if failure == "recall_confirm":
+            probe = AsyncMock(wraps=session.is_recalled)
+            monkeypatch.setattr(session, "is_recalled", probe)
+            monkeypatch.setattr(session, "prepare_recall", AsyncMock(side_effect=AssertionError))
+            await sender.recall(TARGET, receipt)
+            probe.assert_awaited_once_with(mid(1))
+        assert await source.evaluate("typeof fixture") == "object"
+        context.close.assert_not_awaited()
+    finally:
+        await sender.close()
+        await owner.release(generation, 5)
+        await pool.detach(owner, 5)
+
+
+@pytest.mark.parametrize("fault", [
+    "existing_draft", "editor_not_ready", "placeholder_missing", "upload_modal_present",
+    "chat_not_writable", "draft_verification_failed", "send_button_disabled", "identity_changed",
+    "persistent", "draft_stalled", "persistent_draft",
+])
+async def test_draft_diagnostics_and_single_page_recovery(site, tmp_path, monkeypatch, fault):
+    source, png = site
+    account = profile(tmp_path)
+    pages = []
+    retry = fault in {"editor_not_ready", "placeholder_missing", "send_button_disabled", "draft_stalled"}
+
+    async def new_page():
+        page = await source.context.new_page()
+        await page.goto(HOME)
+        await page.evaluate(INSTALL, site_arguments(png))
+        pages.append(page)
+        return page
+
+    context = SimpleNamespace(
+        start=AsyncMock(), page=AsyncMock(return_value=source), new_page=new_page,
+        close=AsyncMock(return_value=True), root_process=AsyncMock(return_value=RootProcess(1, 1)),
+    )
+    pool = feishu_web_source.FeishuBrowserPool(SimpleNamespace(create=lambda _: context))
+    monkeypatch.setattr(feishu_web_source, "_default_pool", pool)
+    owner = pool.attach(account.user_data_dir)
+    generation = await owner.acquire(5)
+    assert await generation.page() is source
+    sender = FeishuRealAccountSender(
+        accounts={TARGET.sender_account_id: account},
+        targets={(TARGET.target_id, TARGET.sender_account_id): ConversationTarget(
+            url=HOME, conversation_id=GROUP,
+        )},
+        ui=ui(), media_root=tmp_path, memory_probe=SimpleNamespace(rss=AsyncMock(return_value=0)),
+    )
+    msg = SourceMessage(
+        msg_uid="one", source_id="sample", source_created_ms=CREATED, ingested_at_ms=CREATED,
+        updated_at_ms=CREATED, raw_text="New message", msg_type=MessageType.TEXT,
+    )
+    prepare = PlaywrightFeishuSession.prepare
+    inspect = feishu_real_ui.inspect_chat
+
+    async def cause(session, bubble):
+        if len(pages) == 1 or fault in {"persistent", "persistent_draft", "upload_modal_present"}:
+            page = session.page
+            draft = page.locator(EDITOR).locator(feishu_real_ui.DRAFT)
+            if fault in {"existing_draft", "draft_stalled", "persistent_draft"}:
+                assert not session._unsubmitted
+                await draft.evaluate("el => el.textContent = 'private-canary'")
+                if fault != "existing_draft":
+                    await draft.evaluate("""el => el.addEventListener("keydown", event => {
+                        if (event.key === "Backspace") event.preventDefault();
+                    })""")
+            elif fault in {"editor_not_ready", "persistent"}:
+                await draft.evaluate("el => el.remove()")
+            elif fault == "placeholder_missing":
+                await draft.evaluate("el => el.replaceChildren()")
+            elif fault == "upload_modal_present":
+                # The sample dialog has no dismissal handler, so both Escape
+                # and Cancel fail. Neither attempt may click its send button.
+                files = ({"name": "sample.png", "mimeType": "image/png", "buffer": png},)
+                await prepare(session, Bubble("", files))
+                assert await page.locator(feishu_real_ui._UPLOAD_MODAL).is_visible()
+            elif fault in {"identity_changed", "chat_not_writable"}:
+                await draft.evaluate("el => el.textContent = 'private-canary'")
+
+                async def changed(p):
+                    state = await inspect(p)
+                    return dict(state, account=AUTHOR) if fault == "identity_changed" else dict(state, chatable=False)
+
+                monkeypatch.setattr(feishu_real_ui, "inspect_chat", changed)
+            elif fault == "draft_verification_failed":
+                await draft.evaluate("""el => el.addEventListener("beforeinput", event => {
+                    event.preventDefault();
+                    event.stopImmediatePropagation();
+                    el.textContent = "partial";
+                }, {capture: true, once: true})""")
+            elif fault == "send_button_disabled":
+                await page.locator(".chatEditor .toolbar-item-submit-button button").evaluate(
+                    "el => el.disabled = true"
+                )
+        await prepare(session, bubble)
+
+    monkeypatch.setattr(PlaywrightFeishuSession, "prepare", cause)
+    try:
+        with capture_logs() as logs:
+            if retry or fault == "existing_draft":
+                receipt = await sender.send(TARGET, msg)
+                assert _decode(KEY, TARGET, receipt).ids == [mid(1)]
+                if retry:
+                    assert len(pages) == 2 and pages[0].is_closed()
+                else:
+                    assert len(pages) == 1 and not pages[0].is_closed()
+                    assert [e["event"] for e in logs] == ["auto_cleared_residual_draft"]
+            else:
+                code = {"persistent": "editor_not_ready", "persistent_draft": "existing_draft"}.get(fault, fault)
+                with pytest.raises(SendRejected, match=f"draft: {code}"):
+                    await sender.send(TARGET, msg)
+                rebuilt = fault in {"persistent", "persistent_draft", "upload_modal_present"}
+                assert len(pages) == (2 if rebuilt else 1)
+                assert sum(e["event"] == "Feishu rebuilding sender before publication" for e in logs) == int(rebuilt)
+                assert code in repr(logs)
+                assert not await pages[-1].locator(".messageItem-wrapper").count()
+        assert "private-canary" not in repr(logs)
+        if fault == "persistent_draft":
+            assert "请人工检查清空" in repr(logs)
+        if fault in {"identity_changed", "chat_not_writable", "persistent_draft"}:
+            assert await pages[-1].locator(EDITOR).locator(feishu_real_ui.DRAFT).inner_text() == "private-canary"
+        assert not source.is_closed() and not owner.navigation.locked() and not owner.sending.locked()
+        assert generation.leases == 1
+    finally:
+        await sender.close()
+        await owner.release(generation, 5)
+        await pool.detach(owner, 5)
+
+
+@pytest.mark.parametrize("transition", ["settles", "fallback", "foreign", "wrong-account"])
+async def test_source_resume_trusted_intermediate_path(site, transition):
+    page, png = site
+    protocol = PlaywrightFeishuPageProtocol()
+    await protocol.open_chat(page, OTHER_GROUP)
+    await page.context.add_init_script(
+        "document.addEventListener('DOMContentLoaded', () => (" + INSTALL + ")(" + json.dumps(site_arguments(png)) + "));"
+    )
+    await page.reload()
+    await page.evaluate("history.replaceState(null, '', '/intermediate')")
+    if transition == "foreign":
+        await page.route("https://other.feishu.cn/**", lambda route: route.fulfill(body="other"))
+        await page.goto("https://other.feishu.cn/intermediate")
+        with pytest.raises(SourceError, match="feishu_tenant_mismatch"):
+            await protocol.resume_chat(page)
+        assert page.url == "https://other.feishu.cn/intermediate"
+        return
+    if transition == "settles":
+        await page.evaluate("""() => {
+            window.sameDocument = true;
+            setTimeout(() => history.replaceState(null, "", "/next/messenger/"), 200);
+        }""")
+    if transition == "wrong-account":
+        protocol._account = AUTHOR
+        with pytest.raises(SourceError, match="feishu_account_identity_mismatch"):
+            await protocol.resume_chat(page)
+        assert protocol._account == AUTHOR
+        return
+    async with asyncio.timeout(6):
+        await protocol.resume_chat(page)
+    assert page.url == HOME and await protocol.probe(page) == "ready"
+    assert await page.evaluate("!!window.sameDocument") == (transition == "settles")
+    assert (await feishu_real_ui.inspect_chat(page))["chat"] == OTHER_GROUP
+
+
+async def test_source_observer_precedes_history_sender_and_reentrant_recall(site, tmp_path, monkeypatch):
+    page, _ = site
+    directory = profile(tmp_path).user_data_dir
+    context = SimpleNamespace(
+        start=AsyncMock(), page=AsyncMock(return_value=page), new_page=page.context.new_page,
+        close=AsyncMock(return_value=True), root_process=AsyncMock(return_value=RootProcess(1, 1)),
+    )
+    pool = feishu_web_source.FeishuBrowserPool(SimpleNamespace(create=lambda _: context))
+    monkeypatch.setattr(feishu_web_source, "_default_pool", pool)
+    sender = feishu_web_source.FeishuBrowserTab(directory)
+    observing, proceed = asyncio.Event(), asyncio.Event()
+    calls = []
+    parser = PlaywrightFeishuPageProtocol()
+    observer = SimpleNamespace(poll=AsyncMock(return_value=()), close=AsyncMock())
+
+    async def install(p):
+        observing.set()
+        await proceed.wait()
+        calls.append("installed")
+        return observer
+
+    async def poll():
+        observer.poll.side_effect = None
+        return (Recall(mid(1), CREATED + 100),)
+
+    async def recall(**kwargs):
+        await feishu_web_source.wait_for_profile(directory)
+        await sender.start(3)
+        calls.append("recalled")
+        await sender.release(3)
+
+    observer.poll.side_effect = poll
+    monkeypatch.setattr(parser, "observe", install)
+    hooks = SimpleNamespace(
+        read=AsyncMock(return_value=feishu_web_source.RecoveryState(CREATED, None)),
+        has_message=AsyncMock(return_value=True), session_changed=AsyncMock(),
+    )
+    source = FeishuWebSource(
+        parser=parser, media=SimpleNamespace(), recovery=hooks, pool=pool,
+        memory=SimpleNamespace(rss=AsyncMock(return_value=0)),
+    )
+    channel = SourceChannel(source_id="stream", source_type=SourceType.FEISHU_CHAT,
+                            target_endpoint=GROUP, auth_profile_path=str(directory))
+    starting = asyncio.create_task(source.start(channel, SimpleNamespace(on_recall=recall)))
+    try:
+        await asyncio.wait_for(observing.wait(), 5)
+        pending = asyncio.create_task(feishu_web_source.wait_for_profile(directory))
+        await asyncio.sleep(0.02)
+        assert not pending.done()
+        proceed.set()
+        await asyncio.wait_for(asyncio.gather(starting, pending), 5)
+        assert calls == ["installed", "recalled"]
+        assert not sender.profile.navigation.locked() and not page.is_closed()
+    finally:
+        proceed.set()
+        await source.stop()
+        await sender.close(5)
+
+
+async def test_idle_sender_rebinds_memory_and_page_after_rotation(site, tmp_path, monkeypatch):
+    source, _ = site
+    directory = profile(tmp_path).user_data_dir
+    sessions = [
+        SimpleNamespace(
+            start=AsyncMock(), new_page=source.context.new_page, page=AsyncMock(return_value=source),
+            close=AsyncMock(return_value=True), root_process=AsyncMock(return_value=RootProcess(pid, pid)),
+        )
+        for pid in (11, 22)
+    ]
+    pool = feishu_web_source.FeishuBrowserPool(SimpleNamespace(create=Mock(side_effect=sessions)))
+    monkeypatch.setattr(feishu_web_source, "_default_pool", pool)
+    owner = pool.attach(directory)
+    sender = feishu_web_source.FeishuBrowserTab(directory)
+    current = await owner.acquire(5)
+    try:
+        await current.page()
+        old = await sender.start(5)
+        assert await sender.root_identity() == (11, 11)
+        await sender.release(5)
+        current.retire("memory_restart")
+        await owner.release(current, 5)
+        assert sender.generation is sender.page is None
+        current = await owner.acquire(5)
+        await current.page()
+        assert await sender.root_identity() == (22, 22)
+        assert sender.generation is current and sender.page is None
+        new = await sender.start(5)
+        assert new is not old and new is not source
+        assert await sender.root_identity() == (22, 22)
+        sessions[0].root_process.assert_awaited_once()
+    finally:
+        await sender.close(5)
+        await owner.release(current, 5)
+        await pool.detach(owner, 5)

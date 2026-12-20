@@ -1145,6 +1145,7 @@ async def test_mutation_persisted_effects(scenario: Scenario, case: str) -> None
     else:
         if case == "recall_unknown":
             assert await scenario.pending() and not scenario.alerts
+            scenario.ms += 5_000
         await scenario.mutations.recover_pending()
         assert not await scenario.pending()
     if case == "fallback":
